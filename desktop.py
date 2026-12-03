@@ -17,6 +17,7 @@ import webbrowser
 
 from runtime_paths import library_root, resource_root
 from desktop_updates import ClientUpdater
+from favorite_transfer import MAX_FILE_BYTES, ZIP_SIGNATURE, ZIP_SUFFIX
 
 TITLE = "藏目 · ExHentai 资料库"
 WEBVIEW_HELP = "https://developer.microsoft.com/microsoft-edge/webview2/"
@@ -181,6 +182,20 @@ class DesktopApi:
         except Exception as error:
             return {"error": str(error)}
 
+    def _fetch_attachment(self, endpoint, timeout):
+        request = Request(self._session.base_url + endpoint, data=b"{}", method="POST", headers={"Content-Type": "application/json", "X-Catalog-Token": self._session.server.action_token})
+        try:
+            with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
+                body = response.read(MAX_FILE_BYTES + 1)
+                count = response.headers.get("X-Favorite-Record-Count")
+                share_info = json.loads(response.headers.get("X-Favorite-Share-Info", "null"))
+        except HTTPError as error:
+            with error:
+                raise ValueError(json.load(error).get("error", "文件导出失败。")) from error
+        if len(body) > MAX_FILE_BYTES:
+            raise ValueError("导出文件超过支持的大小。")
+        return body, int(count) if count is not None else None, share_info
+
     def _save_attachment(self, endpoint):
         if not isinstance(endpoint, str) or endpoint not in EXPORTS:
             raise ValueError("不支持的导出文件。")
@@ -193,6 +208,11 @@ class DesktopApi:
         try:
             import webview
             filename, file_type = EXPORTS[endpoint]
+            favorites_export = endpoint == "/api/maintenance/favorites-export"
+            if favorites_export:
+                body, count, share_info = self._fetch_attachment(endpoint, timeout=180)
+                if body.startswith(ZIP_SIGNATURE):
+                    filename, file_type = "favorites" + ZIP_SUFFIX, "收藏数压缩包 (*.zip)"
             selected = self._window.create_file_dialog(webview.FileDialog.SAVE, save_filename=filename, file_types=(file_type,))
             if not selected:
                 return {"cancelled": True}
@@ -207,17 +227,8 @@ class DesktopApi:
                     raise ValueError("请将导出文件保存到独立文件夹，避免覆盖程序或资料库文件。")
             if destination.is_relative_to(resource_root() / "static") or (getattr(sys, "frozen", False) and destination.is_relative_to(resource_root())):
                 raise ValueError("不能将导出文件保存到程序运行文件夹。")
-            request = Request(self._session.base_url + endpoint, data=b"{}", method="POST", headers={"Content-Type": "application/json", "X-Catalog-Token": self._session.server.action_token})
-            try:
-                with build_opener(ProxyHandler({})).open(request, timeout=60) as response:
-                    body = response.read(128*1024**2 + 1)
-                    count = response.headers.get("X-Favorite-Record-Count")
-                    share_info = json.loads(response.headers.get("X-Favorite-Share-Info", "null"))
-            except HTTPError as error:
-                with error:
-                    raise ValueError(json.load(error).get("error", "文件导出失败。")) from error
-            if len(body) > 128*1024**2:
-                raise ValueError("导出文件超过支持的大小。")
+            if not favorites_export:
+                body, count, share_info = self._fetch_attachment(endpoint, timeout=60)
             temporary = destination.with_name(destination.name + "." + secrets.token_hex(6) + ".partial")
             try:
                 with temporary.open("xb") as output:
@@ -227,7 +238,7 @@ class DesktopApi:
                 os.replace(temporary, destination)
             finally:
                 temporary.unlink(missing_ok=True)
-            return {"cancelled": False, "record_count": int(count) if count is not None else None, "share_info": share_info}
+            return {"cancelled": False, "record_count": count, "share_info": share_info, "filename": destination.name}
         finally:
             self._dialog_lock.release()
 

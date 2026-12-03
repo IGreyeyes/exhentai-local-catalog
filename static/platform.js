@@ -14,10 +14,11 @@
     }
     const blob = await response.blob(), url = URL.createObjectURL(blob), link = document.createElement("a");
     link.href = url;
-    link.download = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || filename;
+    const downloadName = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || filename;
+    link.download = downloadName;
     document.body.append(link);link.click();link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return {cancelled: false, record_count: response.headers.get("X-Favorite-Record-Count"), share_info: JSON.parse(response.headers.get("X-Favorite-Share-Info") || "null")};
+    return {cancelled: false, filename: downloadName, record_count: response.headers.get("X-Favorite-Record-Count"), share_info: JSON.parse(response.headers.get("X-Favorite-Share-Info") || "null")};
   };
   window.catalogExportLocation = () => desktop() ? "文件已保存到你选择的位置。" : "请在浏览器下载列表查看。";
   window.addEventListener("pywebviewready", () => {

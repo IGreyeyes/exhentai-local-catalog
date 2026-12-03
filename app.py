@@ -24,7 +24,7 @@ from maintenance import LibraryMaintenance, MaintenanceManager, recover_import
 from covers import CoverCache, CoverUnavailable, download_public_cover, normalize_cover_url
 from client_version import APP_VERSION
 from credentials import export_credentials, import_credentials
-from favorite_transfer import MAX_FILE_BYTES, snapshot_share_info
+from favorite_transfer import JSON_SUFFIX, MAX_FILE_BYTES, ZIP_SIGNATURE, ZIP_SUFFIX
 from collector_identity import MAX_IDENTITY_BYTES, parse_identity
 from cloud_sync import CloudSync, request_json
 from network_settings import NetworkSettings
@@ -698,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/maintenance/favorites-prepare":
                 if self.headers.get_content_type() not in {"application/octet-stream", "application/json"}:
-                    raise ValueError("请选择收藏数 JSON 文件。")
+                    raise ValueError("请选择收藏数 JSON 或 ZIP 文件。")
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= MAX_FILE_BYTES:
                     raise ValueError("收藏数文件须为 1 字节～128 MiB。")
@@ -796,10 +796,11 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/api/maintenance/favorites-export":
                     if payload:
                         raise ValueError("导出收藏数不接受额外选项。")
-                    body, count = manager.export_favorites()
+                    body, count, share_info = manager.export_favorites()
                     from datetime import datetime, timezone
-                    filename="favorites-"+datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ")+".ehfavorites.json"
-                    self.reply_attachment(body, filename, count, snapshot_share_info(body))
+                    suffix = ZIP_SUFFIX if body.startswith(ZIP_SIGNATURE) else JSON_SUFFIX
+                    filename = "favorites-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%SZ") + suffix
+                    self.reply_attachment(body, filename, count, share_info)
                     return
                 elif self.path == "/api/maintenance/favorites-import":
                     if set(payload) != {"prepared_id"}:

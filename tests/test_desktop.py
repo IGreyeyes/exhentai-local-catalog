@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.request import urlopen
-from favorite_transfer import snapshot_share_info
+from favorite_transfer import snapshot_parts, snapshot_share_info
 import hashlib
 import io
 import json
@@ -159,6 +159,27 @@ class DesktopTests(unittest.TestCase):
                 self.assertIn("error", api.save_attachment("/api/maintenance/favorites-export"))
             self.assertEqual(protected.read_bytes(), b"runtime sentinel")
         self.assertIn("error", api.save_attachment("https://example.com"))
+
+    def test_native_favorites_zip_uses_zip_save_dialog_and_extension(self):
+        self.start()
+        api = DesktopApi(self.session)
+        fake_webview = SimpleNamespace(FileDialog=SimpleNamespace(SAVE=30))
+        dialog_options = {}
+
+        def choose_file(*args, **options):
+            dialog_options.update(options)
+            return [str(self.root / "export")]
+
+        api._window = SimpleNamespace(
+            get_current_url=lambda: self.session.base_url, create_file_dialog=choose_file
+        )
+        with patch.dict("sys.modules", {"webview": fake_webview}), patch("favorite_transfer.MAX_JSON_EXPORT_BYTES", 1):
+            result = api.save_attachment("/api/maintenance/favorites-export")
+        self.assertEqual(dialog_options["save_filename"], "favorites.ehfavorites.zip")
+        self.assertEqual(result["filename"], "export.zip")
+        self.assertEqual(result["record_count"], 1)
+        payload, = snapshot_parts((self.root / result["filename"]).read_bytes())
+        self.assertEqual(payload["records"][0]["favorite_count"], 123)
 
     def test_update_bridge_rejects_remote_pages_and_persists_notes(self):
         self.start()

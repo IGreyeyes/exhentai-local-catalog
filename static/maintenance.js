@@ -34,14 +34,15 @@
     ui("favorites-share-title").value="";ui("favorites-share-body").value="";
     ui("favorites-share-copy-status").textContent="复制后按下方步骤发帖，并附上本次导出文件的 ZIP。";
   }
-  function renderShareInfo(info){
+  function renderShareInfo(info, archive){
     if(!info)return false;
     const shareDate=shareTime(info.exported_at).slice(0,10);
     const failures=Number(info.failure_count||0);
     const range=info.record_count?`${shareTime(info.oldest_checked_at)} ～ ${shareTime(info.newest_checked_at)}（UTC+8，北京时间 / 香港时间）`:"无成功收藏数记录";
     const failedRange=failures?`${shareTime(info.oldest_failed_at)} ～ ${shareTime(info.newest_failed_at)}（UTC+8，北京时间 / 香港时间）`:"无失败记录";
     ui("favorites-share-title").value=`收藏数分享｜${failures?`成功 ${number(info.record_count)} 条 + 失败 ${number(failures)} 条`:`${number(info.record_count)} 条`}｜${shareDate}`;
-    ui("favorites-share-body").value=`- 记录数量：${number(info.record_count)} 条成功收藏数\n- 抓取失败记录：${number(failures)} 条\n- 原抓取时间范围：${range}\n- 失败时间范围：${failedRange}\n- 导出时的客户端版本：v${info.client_version}\n- 分享日期：${shareDate}\n- 补充说明：（选填，发布前补充）\n\n附件：请将本次导出的 .ehfavorites.json 文件压缩为 ZIP 后上传。接收新版文件请使用 v1.2.8 或更高版本。`;
+    const attachment=archive?"请直接上传本次导出的收藏数 ZIP。接收方使用 v1.2.14 或更高版本检查并合并 ZIP。":"请将本次导出的 .ehfavorites.json 文件压缩为 ZIP 后上传。接收方解压后使用 v1.2.8 或更高版本检查并合并 JSON。";
+    ui("favorites-share-body").value=`- 记录数量：${number(info.record_count)} 条成功收藏数\n- 抓取失败记录：${number(failures)} 条\n- 原抓取时间范围：${range}\n- 失败时间范围：${failedRange}\n- 导出时的客户端版本：v${info.client_version}\n- 分享日期：${shareDate}\n- 补充说明：（选填，发布前补充）\n\n${attachment}`;
     ui("favorites-share-generated").hidden=false;ui("favorites-share-placeholder").hidden=true;
     ui("favorites-share-guide").open=true;
     if(!info.record_count)ui("favorites-share-copy-status").textContent=failures?`本次包含 ${number(failures)} 条失败记录，没有成功收藏数；失败时间和通用失败类型可一同迁移。`:"本次导出为 0 条，无原抓取时间范围。可先采集或合并收藏数，再导出分享。";
@@ -272,7 +273,8 @@
     if(catalogAction){catalogLocalError="";catalogConnectionError="";catalogRequest={kind:name,busy:true,create_backup:payload.create_backup!==false,started_at:new Date().toISOString(),message:name==="prepare"?"正在提交检查请求，完成后仍需确认应用。":payload.create_backup===false?"正在提交直接应用请求，本次不创建备份…":"正在提交应用请求，先完整备份旧版再切换…"};renderCatalog();}
     busy=true;controls();message(name==="stop"?"正在暂停采集并等待当前请求结束，请稍候…":"正在提交维护操作…");
     try{
-      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction?{signal:AbortSignal.timeout(15000)}:{})});
+      const timeout=prepareFavorites?15000+Math.ceil(payload.size/1024**2)*5000:15000;
+      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction?{signal:AbortSignal.timeout(timeout)}:{})});
       const result=await response.json();if(!response.ok){const error=new Error(result.error||"操作失败");error.rejected=true;throw error;}
       if(favoritesAction){if(prepareFavorites){favoritesTaskId=result.requested_id;favoritesFileKey=fileKey(payload);}favoritesLocalMessage=null;favoritesRequest=null;}
       if(name==="stop"){
@@ -362,8 +364,9 @@
       const result=await downloadAttachment("/api/maintenance/favorites-export","favorites.ehfavorites.json");
       if(result.cancelled)favoritesMessage("已取消导出，本次未生成分享信息。","info","导出已取消");
       else{
-        const ready=renderShareInfo(result.share_info);
-        favoritesMessage(`已导出 ${number(result.record_count)} 条成功收藏数和 ${number(result.share_info?.failure_count)} 条失败记录。${window.catalogExportLocation()}文件保留原始抓取与失败时间，成功记录保留原采集者。${ready?"下方已生成分享标题和正文，可复制到 GitHub。":"当前后台未提供分享信息，请重启应用后重新导出。"}`,"success","导出成功");
+        const archive=result.filename?.toLowerCase().endsWith(".zip");
+        const ready=renderShareInfo(result.share_info,archive);
+        favoritesMessage(`已导出 ${number(result.record_count)} 条成功收藏数和 ${number(result.share_info?.failure_count)} 条失败记录。${window.catalogExportLocation()}${archive?"此 ZIP 可在新版直接检查并合并。":""}文件保留原始抓取与失败时间，成功记录保留原采集者。${ready?"下方已生成分享标题和正文，可复制到 GitHub。":"当前后台未提供分享信息，请重启应用后重新导出。"}`,"success","导出成功");
       }
     }catch(error){favoritesMessage(error.message==="Failed to fetch"?"无法连接本地服务，收藏数未导出。":error.message,"error","导出失败");}
     finally{busy=false;controls();}

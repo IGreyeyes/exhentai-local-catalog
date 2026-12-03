@@ -20,7 +20,7 @@ import time
 from initialize_catalog import initialize
 from prepare_database import prepare, inspect_database
 from favorites import FavoriteStore
-from favorite_transfer import MAX_FILE_BYTES, export_snapshot, merge_snapshot, parse_snapshot, preview_snapshot
+from favorite_transfer import MAX_FILE_BYTES, ZIP_SIGNATURE, export_transfer, merge_transfer, preview_transfer
 from collector_identity import export_identity, parse_identity, read_identity, validate_collector
 from update_translations import check_latest, compare_version, latest_release, local_status, update
 from runtime_paths import helper_command, library_root, resource_root
@@ -36,7 +36,16 @@ def save_json(path, value):
         json.dump(value,output,ensure_ascii=False,indent=2)
         output.flush()
         os.fsync(output.fileno())
-    os.replace(temporary,path)
+    # A transient Windows sharing violation can prevent the atomic rename after fsync.
+    delays = (0.05, 0.1, 0.2, 0.4, 0.8)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
 
 
 def read_json(path, default=None):
@@ -172,9 +181,10 @@ class LibraryMaintenance:
         self.translation_local = {}
         self.translation_check_memory = None
         self.prepared_favorites_file = self.data/"prepared-favorites-import.json"
+        self.prepared_favorites_lock = threading.Lock()
 
     def export_favorites(self):
-        return export_snapshot(self.data/"favorites.sqlite3")
+        return export_transfer(self.data/"favorites.sqlite3")
 
     def collector_identity(self):
         return self.collector_identity_status()["collector_identity"]
@@ -199,32 +209,47 @@ class LibraryMaintenance:
         progress("切换采集身份前正在备份当前资料…")
         backup = self.backup(False, "采集身份切换前自动备份", progress)
         FavoriteStore(self.data/"favorites.sqlite3").set_collector_identity(identity, expected_id)
-        self.prepared_favorites_file.unlink(missing_ok=True)
+        self.clear_prepared_favorites()
         return {"identity": identity, "backup": backup, "message": "采集身份已迁移；已有记录的采集者 ID 保留，之后自行采集使用新身份。采集计划保持暂停。"}
 
     def stage_favorites(self, raw):
         if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_FILE_BYTES:
-            raise ValueError("请选择不超过 128 MiB 的收藏数文件。")
+            raise ValueError("请选择非空且不超过 128 MiB 的收藏数 JSON 或 ZIP 文件。")
         self.staging.mkdir(parents=True, exist_ok=True)
-        path = contained(self.staging/("favorites-"+secrets.token_hex(12)+".json"), self.staging)
+        suffix = ".zip" if raw.startswith(ZIP_SIGNATURE) else ".json"
+        path = contained(self.staging/("favorites-"+secrets.token_hex(12)+suffix), self.staging)
         with path.open("xb") as output:
             output.write(raw)
-        self.prepared_favorites_file.unlink(missing_ok=True)
+        self.clear_prepared_favorites()
         return str(path)
+
+    def read_staged_favorites(self, path):
+        with contained(path, self.staging).open("rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if 0 < size <= MAX_FILE_BYTES:
+                raw = source.read(size + 1)
+                if len(raw) == size:
+                    return raw
+        raise ValueError("暂存收藏数文件的大小不正确，请重新选择文件。")
 
     def prepare_favorites(self, path, task_id, progress=lambda message: None):
         path = contained(path, self.staging)
-        progress("正在校验收藏数文件并检查作品 ID…")
-        raw = path.read_bytes()
-        payload = parse_snapshot(raw)
-        progress("正在按采集者身份对比收藏数与原抓取时间…")
-        summary = preview_snapshot(self.data/"favorites.sqlite3", self.catalog_path, payload["records"], payload["failures"])
-        result = {"id": secrets.token_hex(12), "task_id": task_id, "stage": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "exported_at": payload["exported_at"], "summary": summary, "rules_version": 3}
-        save_json(self.prepared_favorites_file, result)
+        progress("正在校验收藏数文件，并按作品 ID 与采集者身份检查记录…")
+        raw = self.read_staged_favorites(path)
+        summary, exported_at = preview_transfer(self.data/"favorites.sqlite3", self.catalog_path, raw)
+        result = {"id": secrets.token_hex(12), "task_id": task_id, "stage": str(path), "sha256": hashlib.sha256(raw).hexdigest(), "exported_at": exported_at, "summary": summary, "rules_version": 3}
+        with self.prepared_favorites_lock:
+            save_json(self.prepared_favorites_file, result)
         return result
 
+    def clear_prepared_favorites(self):
+        # Windows can deny unlink or replacement while a status poll reads the file.
+        with self.prepared_favorites_lock:
+            self.prepared_favorites_file.unlink(missing_ok=True)
+
     def prepared_favorites(self):
-        result = read_json(self.prepared_favorites_file)
+        with self.prepared_favorites_lock:
+            result = read_json(self.prepared_favorites_file)
         if result and result.get("rules_version") == 3 and contained(result["stage"], self.staging).is_file():
             return result
         return None
@@ -233,17 +258,15 @@ class LibraryMaintenance:
         ready = self.prepared_favorites()
         if not ready or not isinstance(identifier, str) or not secrets.compare_digest(ready["id"], identifier):
             raise ValueError("请先选择并检查收藏数文件，再确认合并。")
-        path = contained(ready["stage"], self.staging)
-        raw = path.read_bytes()
+        raw = self.read_staged_favorites(ready["stage"])
         if hashlib.sha256(raw).hexdigest() != ready["sha256"]:
             raise ValueError("已检查的收藏数文件发生变化，请重新检查。")
-        payload = parse_snapshot(raw)
         progress("合并前正在备份当前收藏资料…")
         backup = self.backup(False, "收藏数合并前自动备份", progress)
         progress("正在按作品 ID、采集者身份和收藏数合并…")
-        summary = merge_snapshot(self.data/"favorites.sqlite3", payload["records"], payload["failures"])
+        summary = merge_transfer(self.data/"favorites.sqlite3", raw)
         on_merged()
-        self.prepared_favorites_file.unlink(missing_ok=True)
+        self.clear_prepared_favorites()
         failures = summary["failures"]
         return {"summary": summary, "backup": backup, "message": f"合并成功：成功收藏数新增 {summary['added']:,} 条，更新 {summary['updated']:,} 条，保留现有 {summary['kept']:,} 条；失败记录新增 {failures['added']:,} 条，更新 {failures['updated']:,} 条，跳过 {failures['kept']:,} 条。原抓取与失败时间已保留，当前采集计划保持暂停。"}
 
@@ -628,6 +651,7 @@ class MaintenanceManager:
         self.stopping=False
         self.pending_auto=None
         self.picker_lock=threading.Lock()
+        self.exporting_favorites = False
 
     def choose_directory(self,purpose,initial=""):
         if purpose not in {"backup","restore"}:raise ValueError("文件夹选择用途不正确。")
@@ -696,12 +720,21 @@ finally:
         with self.lock:
             if self.stopping or self.state.get("busy"):
                 raise ValueError("请等待维护完成后再导出收藏数。")
+            if self.exporting_favorites:
+                raise ValueError("正在导出收藏数，请等待本次导出完成。")
+            self.exporting_favorites = True
+        try:
             return self.engine.export_favorites()
+        finally:
+            with self.lock:
+                self.exporting_favorites = False
 
     def prepare_favorites_upload(self, raw):
         with self.lock:
             if self.stopping or self.state.get("busy"):
                 raise ValueError("请等待维护完成后再检查收藏数文件。")
+            if self.exporting_favorites:
+                raise ValueError("请等待收藏数导出完成后再检查文件。")
             path = self.engine.stage_favorites(raw)
             return self.start("favorites-prepare", favorites_path=path)
 
@@ -731,6 +764,9 @@ finally:
         with self.lock:
             if self.stopping:raise ValueError("服务正在停止，暂时不能启动维护。")
             if self.state.get("busy"):raise ValueError("已有维护任务正在运行，请等待完成。")
+            # Backups are read-only against the active library and may start automatically.
+            if self.exporting_favorites and kind != "backup":
+                raise ValueError("请等待收藏数导出完成后再启动此维护任务。")
             if kind not in {"backup","prepare","apply","prepare-restore","restore","translations-check","translations-update","favorites-prepare","favorites-import","collector-identity-import"}:raise ValueError("未知维护操作。")
             if kind == "collector-identity-import":
                 if not isinstance(identity, dict):raise ValueError("请先检查采集身份文件。")
@@ -810,6 +846,7 @@ finally:
     def reserve_stop(self):
         with self.lock:
             if self.state.get("busy"):raise ValueError("维护任务正在运行，请完成后再停止服务。")
+            if self.exporting_favorites:raise ValueError("收藏数正在导出，请完成后再停止服务。")
             if self.picker_lock.locked():raise ValueError("文件夹选择窗口已打开，请先完成选择再停止服务。")
             self.stopping=True
 

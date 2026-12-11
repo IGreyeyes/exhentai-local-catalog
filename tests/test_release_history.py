@@ -23,7 +23,11 @@ class ReleaseHistoryTests(unittest.TestCase):
         sections=version_sections(body)
         self.assertIn(APP_VERSION,sections)
         self.assertNotIn("历史更新概览",body)
-        self.assertEqual(set(sections),{APP_VERSION})
+        merged_versions = {item["version"] for item in bundled_history() if item.get("combined_in") == APP_VERSION}
+        self.assertEqual(set(sections),{APP_VERSION, *merged_versions})
+        announcement, included = announcement_notes(APP_VERSION, body)
+        self.assertEqual(set(included), set(sections))
+        self.assertEqual(announcement, body.strip())
         self.assertEqual(body.strip(), RELEASE_NOTES.strip())
         self.assertTrue(body.startswith(f"# v{APP_VERSION} · {RELEASE_TITLE}\n"))
         previous_failures = next(item for item in bundled_history() if item['version']=='1.2.12')

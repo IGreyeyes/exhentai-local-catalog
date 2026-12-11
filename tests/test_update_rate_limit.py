@@ -11,6 +11,7 @@ import unittest
 import desktop_updates as updates
 from client_version import APP_VERSION, PACKAGE_NAME, REPOSITORY
 from github_release_page import parse_latest_page, parse_package_asset
+from release_history import bundled_history
 
 NEXT_VERSION='.'.join([*APP_VERSION.split('.')[:2],str(int(APP_VERSION.split('.')[2])+1)])
 BASE=f'https://github.com/{REPOSITORY}'
@@ -112,7 +113,8 @@ class RateLimitUpdateTests(unittest.TestCase):
         self.tag='v'+APP_VERSION
         release=self.check()
         self.assertFalse(release['available'])
-        self.assertEqual(release['included_versions'],[APP_VERSION])
+        merged = [item['version'] for item in bundled_history() if item.get('combined_in') == APP_VERSION]
+        self.assertEqual(release['included_versions'],[APP_VERSION, *merged])
         self.assertEqual(len(self.requests),2)
         self.assertNotIn('url',release)
 

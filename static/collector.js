@@ -3,26 +3,68 @@
   let state=null,token="",actionBusy=false,pollBusy=false,settingsDirty=false;
   let preview=null,previewRevision=0,initialStatus=true,errorRowsKey="";
   let proxyTimer=null,proxySaving=null,savedProxy=null;
-  let scheduleReceivedAt=0;
+  let statusReceivedAt=0;
+  let verificationStartedAt=null,verificationUnconfirmed=false;
+  const verificationWaitSeconds=120;
   const ui=id=>document.getElementById(id);
   function acceptState(data){
-    state=data;scheduleReceivedAt=performance.now();render();
+    state=data;statusReceivedAt=performance.now();render();
   }
   ui("collector-interval").onchange=()=>{
     settingsDirty=true;invalidatePreview();render();
   };
   const labels={running:"采集中",paused:"已暂停",awaiting_next:"本轮已结束 · 等待继续",completed:"采集完成",completed_with_errors:"已处理完 · 有失败项",cancelled:"任务已结束",preparing:"正在准备"};
   function feedback(text,error=false){ui("collector-feedback").textContent=text;ui("collector-feedback").classList.toggle("error",error);}
+  function renderVerificationElapsed(){
+    const elapsed=ui("collector-verification-elapsed");
+    elapsed.hidden=verificationStartedAt===null;
+    if(!elapsed.hidden)elapsed.textContent=`已等待 ${Math.floor((performance.now()-verificationStartedAt)/1000)} 秒`;
+  }
   function scheduleFeedback(text,error=false){ui("collector-auto-pause-feedback").textContent=text;ui("collector-auto-pause-feedback").classList.toggle("error",error);}
   function savedScheduleFeedback(data){scheduleFeedback(data.auto_pause_enabled?`定时休息设置已保存：每连续采集 ${data.auto_pause_work_minutes} 分钟，休息 ${data.auto_pause_rest_minutes} 分钟后自动继续。`:"定时休息已关闭并保存，采集沿用原有节奏。");}
+  function rateLimitFeedback(text,error=false){
+    const box=ui("collector-auto-resume-rate-limit-feedback");
+    box.textContent=text;
+    box.classList.toggle("error",error);
+  }
+  function savedRateLimitFeedback(data){
+    rateLimitFeedback(data.auto_resume_rate_limit?"已开启并保存限流后自动继续。":"已关闭并保存限流后自动继续。遇到限流后需手动续采。");
+  }
+  function automaticRecoveryActive(){
+    return state?.job?.state==="running"&&["waiting","checking"].includes(state.rate_limit_recovery?.phase);
+  }
   function renderSchedule(){
     const schedule=state?.schedule,box=ui("collector-schedule-status");
-    box.hidden=!schedule||state?.job?.state!=="running";
+    box.hidden=!schedule||state?.job?.state!=="running"||automaticRecoveryActive();
     if(box.hidden)return;
-    const elapsed=(performance.now()-scheduleReceivedAt)/1000,remaining=Math.max(0,Math.ceil(schedule.remaining_seconds-elapsed));
+    const elapsed=(performance.now()-statusReceivedAt)/1000,remaining=Math.max(0,Math.ceil(schedule.remaining_seconds-elapsed));
     const resting=schedule.phase==="resting",minutes=Math.floor(remaining/60),seconds=String(remaining%60).padStart(2,"0");
     box.classList.toggle("resting",resting);
     box.textContent=elapsed>10?"采集状态暂无法确认，正在重新连接；恢复连接后将核对休息和采集状态。":resting?(remaining?`定时休息中 · ${minutes}:${seconds} 后自动继续当前队列。可点击「暂停本轮」取消自动继续。`:"休息时间已到，正在确认采集状态…"):(remaining?`定时休息已启用 · 再采集 ${minutes}:${seconds} 后休息 ${schedule.rest_minutes} 分钟 · 已完成 ${schedule.completed_rests} 次休息。`:"连续采集时间已到，等待当前请求结束后休息…");
+  }
+  function renderRateLimitRecovery(){
+    const recovery=state?.rate_limit_recovery;
+    const box=ui("collector-rate-limit-status");
+    box.hidden=!recovery;
+    if(box.hidden)return;
+    const active=automaticRecoveryActive();
+    box.classList.toggle("resting",active||recovery.phase==="stopped");
+    let message=recovery.message||"",countdown="";
+    const elapsed=(performance.now()-statusReceivedAt)/1000;
+    if(active){
+      const attempt=`第 ${recovery.attempt} / ${recovery.max_attempts} 次`;
+      if(elapsed>10)message="自动续采状态暂无法确认，正在重新连接。";
+      else if(recovery.phase==="checking")message=`${attempt}恢复验证中，正在请求 1 条。可点「暂停本轮」取消自动续采。`;
+      else{
+        const remaining=Math.max(0,Math.ceil(recovery.remaining_seconds==null?recovery.retry_at-Date.now()/1000:recovery.remaining_seconds-elapsed));
+        message=`源站限流，正在等待${attempt}恢复验证。可点「暂停本轮」取消自动续采。`;
+        const hours=Math.floor(remaining/3600),minutes=Math.floor(remaining%3600/60),seconds=remaining%60;
+        countdown=remaining?`剩余 ${hours?`${hours} 小时 `:""}${minutes} 分 ${seconds} 秒。`:"等待时间已到，正在确认是否开始验证…";
+      }
+    }
+    const messageBox=ui("collector-rate-limit-message");
+    if(messageBox.textContent!==message)messageBox.textContent=message;
+    ui("collector-rate-limit-countdown").textContent=countdown;
   }
   function credentialFeedback(text,error=false){
     ui("credential-feedback").hidden=false;
@@ -158,8 +200,8 @@
     const searching=ui("results").getAttribute("aria-busy")==="true";
     const hasSearch=Boolean(responseData?.total&&submittedFilters&&!searching);
     const fullLibrary=libraryMode(),hasScope=fullLibrary||hasSearch;
-    const busy=actionBusy||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
-    const cooling=Boolean(state?.cooldown_until>Date.now()/1000);
+    const busy=actionBusy||verificationUnconfirmed||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
+    const cooling=Boolean(state?.cooldown_until>Date.now()/1000),autoRecovering=automaticRecoveryActive();
     for(const control of ui("collector-settings").elements)control.disabled=busy;
     const customInterval=ui("collector-interval").value==="custom";
     ui("custom-interval-control").hidden=!customInterval;
@@ -199,12 +241,12 @@
     ui("collector-reverify").hidden=!(state?.verification_unavailable||state?.verification_deferred||(ratingTask&&job?.failed));
     ui("collector-reverify").disabled=ui("collector-verify").disabled;
     ui("collector-verify").textContent=savedTask()?"验证原任务的源站访问":"随机验证源站访问";
-    ui("collector-recover").hidden=!cooling;
+    ui("collector-recover").hidden=!cooling||autoRecovering;
     const probeWait=Math.max(0,Math.ceil((state?.cooldown_probe_after||0)-Date.now()/1000));
     ui("collector-recover").disabled=busy||settingsDirty||!state?.configured||(!hasScope&&!savedTask())||probeWait>0;
     ui("collector-recover").textContent=probeWait?`恢复验证请等 ${probeWait} 秒`:"浏览器已恢复，单次验证";
     if(cooling)ui("collector-reverify").disabled=ui("collector-recover").disabled;
-    ui("collector-cooldown-note").hidden=!cooling;
+    ui("collector-cooldown-note").hidden=!cooling||autoRecovering;
     ui("collector-cooldown-note").textContent=cooling?`保护冷却剩余约 ${Math.ceil((state.cooldown_until-Date.now()/1000)/60)} 分钟。若浏览器已能打开同一作品，请核对客户端 Cookie、代理并应用设置，再点击“浏览器已恢复，单次验证”。每分钟最多请求 1 条，成功后解除冷却，继续采集仍需重新预估和确认。`:"";
     const issue=state?.verification_issue;
     ui("collector-access-issue").hidden=!issue;
@@ -249,8 +291,12 @@
   }
   function render(){
     if(!state)return;
-    const job=state.job;
-    const jobLabel=job?.state==="running"&&state.schedule?.phase==="resting"?"定时休息中":job?.collection_mode==="batch"&&job.state==="completed"?"本批完成":job?.collection_mode==="batch"&&job.state==="completed_with_errors"?"本批完成 · 有失败项":job?(labels[job.state]||job.state):"";
+    const job=state.job,autoRecovering=automaticRecoveryActive();
+    let jobLabel=job?(labels[job.state]||job.state):"";
+    if(autoRecovering)jobLabel="限流后等待恢复";
+    else if(job?.state==="running"&&state.schedule?.phase==="resting")jobLabel="定时休息中";
+    else if(job?.collection_mode==="batch"&&job.state==="completed")jobLabel="本批完成";
+    else if(job?.collection_mode==="batch"&&job.state==="completed_with_errors")jobLabel="本批完成 · 有失败项";
     ui("collector-config-state").textContent=settingsDirty?"设置已修改，请先应用":state.verified?`已验证 · ${state.host}`:state.configured?"设置已应用，请验证后开始采集":"尚未配置";
     const sameHost=ui("collector-host").value===state.host;
     const loaded=state.has_credentials&&sameHost;
@@ -279,7 +325,7 @@
       ui("collector-round-plan").hidden=!rounds;
       ui("collector-active-heading").hidden=!rounds;
       ui("collector-save-note").hidden=!rounds&&job.collection_mode!=="rating_full";
-      ui("collector-save-note").textContent=!state.configured?"已恢复上次进度。先在下方应用源站设置或导入登录文件，再验证原任务的源站访问，即可继续；无需重新搜索。":!state.verified?"请在下方验证原任务的源站访问，验证成功后预估并继续。原队列、轮次和剩余数量均已保存。":"关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。";
+      ui("collector-save-note").textContent=autoRecovering?"原队列、轮次和剩余数量均已保存。":!state.configured?"已恢复上次进度。先在下方应用源站设置或导入登录文件，再验证原任务的源站访问，即可继续；无需重新搜索。":!state.verified?"请在下方验证原任务的源站访问，验证成功后预估并继续。原队列、轮次和剩余数量均已保存。":"关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。";
       if(job.collection_mode==="rating_full")ui("collector-save-note").textContent+=" 暂停后继续保留原队列；结束后新建会重新建立队列。历史失败项按「重新采集之前的失败项」开关处理，默认沿用失败记录。";
       const active=rounds?plan.active:job,done=job.cached+job.succeeded+job.failed;
       ui("collector-progress").max=Math.max(1,active.total);
@@ -309,20 +355,67 @@
         });
         ui("round-milestones").replaceChildren(...nodes);
       }
-      const cooling=state.cooldown_until>Date.now()/1000?` 冷却剩余约 ${Math.ceil((state.cooldown_until-Date.now()/1000)/60)} 分钟。`:"";
-      ui("collector-job-message").textContent=job.message+cooling;
+      const cooling=!autoRecovering&&state.cooldown_until>Date.now()/1000?` 冷却剩余约 ${Math.ceil((state.cooldown_until-Date.now()/1000)/60)} 分钟。`:"";
+      const jobMessage=job.message===state.rate_limit_recovery?.message?"":job.message;
+      ui("collector-job-message").textContent=jobMessage+cooling;
       renderErrors(job);
     }
-    renderSchedule();updateControls();
+    renderSchedule();renderRateLimitRecovery();updateControls();
   }
   async function refresh(){
     if(pollBusy||actionBusy||window.catalogStopped||window.catalogMaintenanceActive)return;
     pollBusy=true;
-    try{const response=await fetch("/api/collector");if(response.ok){const data=await response.json();if(!actionBusy){
-      acceptState(data);
-    }}}
+    const checkingUnconfirmed=verificationUnconfirmed;
+    const controller=new AbortController();
+    const deadline=setTimeout(()=>controller.abort(),8000);
+    try{
+      const response=await fetch("/api/collector",{signal:controller.signal});
+      if(response.ok){
+        const data=await response.json();
+        if(!actionBusy){
+          if(checkingUnconfirmed)verificationUnconfirmed=false;
+          acceptState(data);
+        }
+      }
+    }
     catch(error){ /* The next local status poll can recover. */ }
-    finally{pollBusy=false;}
+    finally{clearTimeout(deadline);pollBusy=false;}
+  }
+  async function requestAction(path,payload){
+    const controller=path==="verify"?new AbortController():null;
+    let deadline,response;
+    if(controller){
+      verificationStartedAt=performance.now();
+      renderVerificationElapsed();
+      deadline=setTimeout(()=>controller.abort(),verificationWaitSeconds*1000);
+    }
+    try{
+      response=await fetch(`/api/collector/${path}`,{
+        method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":token},
+        body:JSON.stringify(payload),signal:controller?.signal,
+      });
+      const data=await response.json();
+      if(!response.ok)throw new Error(data.error||"操作失败");
+      return data;
+    }catch(error){
+      if(controller){
+        let cause="";
+        if(controller.signal.aborted)cause=`网页已等待 ${verificationWaitSeconds} 秒，仍未收到验证结果。`;
+        else if(!response&&error instanceof TypeError)cause="连接中断，网页未收到验证结果。";
+        else if(response&&error instanceof SyntaxError)cause=`网页收到异常响应（HTTP ${response.status}）。`;
+        if(cause){
+          verificationUnconfirmed=true;
+          throw new Error(`${cause}验证结果暂无法确认。请等采集状态刷新后再决定是否重试。`);
+        }
+      }
+      throw error;
+    }finally{
+      if(controller){
+        clearTimeout(deadline);
+        verificationStartedAt=null;
+        renderVerificationElapsed();
+      }
+    }
   }
   async function action(path,payload={}){
     if(actionBusy)return;
@@ -331,12 +424,13 @@
     invalidatePreview();
     const revision=previewRevision,key=scopeKey();
     actionBusy=true;updateControls();feedback(path==="preview"?"正在统计待抓取数量和预计耗时，不访问源站…":path==="verify"?(payload.recover_cooldown?"正在单次验证客户端访问，成功后解除冷却…":"正在随机取样并验证源站访问，请稍候…"):"正在处理…");
-    if(path==="settings")scheduleFeedback("正在应用并保存定时休息设置…");
+    if(path==="settings"){
+      scheduleFeedback("正在应用并保存定时休息设置…");
+      rateLimitFeedback("正在保存限流后自动继续设置…");
+    }
     try{
       if(path==="settings"){clearTimeout(proxyTimer);if(proxySaving)await proxySaving;}
-      const response=await fetch(`/api/collector/${path}`,{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:JSON.stringify(payload)});
-      const data=await response.json();
-      if(!response.ok)throw new Error(data.error||"操作失败");
+      const data=await requestAction(path,payload);
       if(path==="preview"){
         if(revision===previewRevision&&key===scopeKey()){renderPreview(data,key,payload.query||"");feedback("预估已生成，确认后才会进行批量抓取。");}
         else feedback("搜索或设置已变化，请重新预估。",true);
@@ -349,15 +443,26 @@
         focusProgress=["start","next_round","next_batch","resume","retry"].includes(path);
       }
       if(path==="settings"&&(libraryMode()||data.job?.collection_mode==="rating_full"))feedback(`设置已应用并保存。评分全库采集已${data.retry_previous_failures?"开启重新采集之前的失败项":"关闭失败项重采，将沿用历史失败记录"}；可先预估，再确认采集。`);
-      if(path==="settings")savedScheduleFeedback(data);
+      if(path==="settings"){
+        savedScheduleFeedback(data);
+        savedRateLimitFeedback(data);
+      }
       if(path==="start"&&data.job?.collection_mode==="rating_full")feedback(data.job.pending?`评分全库计划已保存，正在按平均评分连续采集，可随时暂停。已沿用 ${number(data.job.reused_failures||0)} 条失败记录，未重新请求。`:data.job.message);
       if(path==="resume"&&data.job?.collection_mode==="rating_full")feedback(`已按预估继续评分全库采集。${data.retry_previous_failures?"历史失败项已纳入本次队列。":`已沿用 ${number(data.job.reused_failures||0)} 条失败记录，未重新请求。`}`);
       if(path==="verify"&&submittedFilters&&!libraryMode()) await search(responseData?.page||1,false,false);
-    }catch(error){const message=error.message==="Failed to fetch"?"连接中断，操作结果暂无法确认；请恢复连接后核对状态，再决定是否重试。":error.message;feedback(message,true);if(path==="settings")scheduleFeedback(message,true);}
-    finally{actionBusy=false;await refresh();updateControls();if(focusProgress)showJob();}
+    }catch(error){
+      const message=error.message==="Failed to fetch"?"连接中断，操作结果暂无法确认；请恢复连接后核对状态，再决定是否重试。":error.message;
+      feedback(message,true);
+      if(path==="settings"){
+        scheduleFeedback(message,true);
+        rateLimitFeedback(message,true);
+      }
+    }
+    finally{actionBusy=false;updateControls();await refresh();if(focusProgress)showJob();}
   }
   function settingsPayload(includeCredentials=false){
     const values={interval:requestInterval(),refresh_days:refreshDays()||state?.refresh_days||7,skip_existing:ui("collector-skip-existing").checked,collection_mode:ui("collector-mode").value,batch_size:libraryMode()?1000:batchSize(),rating_priority:libraryMode()||ui("collector-rating-priority").checked,retry_previous_failures:ui("collector-retry-previous-failures").checked,auto_pause_enabled:ui("collector-auto-pause").checked,auto_pause_work_minutes:pauseMinutes("collector-work-minutes","auto_pause_work_minutes",60),auto_pause_rest_minutes:pauseMinutes("collector-rest-minutes","auto_pause_rest_minutes",10)};
+    values.auto_resume_rate_limit=ui("collector-auto-resume-rate-limit").checked;
     if(includeCredentials)Object.assign(values,{host:ui("collector-host").value,proxy:ui("collector-proxy").value,ipb_member_id:ui("cookie-member").value,ipb_pass_hash:ui("cookie-hash").value,igneous:ui("cookie-igneous").value});
     return values;
   }
@@ -381,10 +486,10 @@
       let binary="";for(let offset=0;offset<bytes.length;offset+=8192)binary+=String.fromCharCode(...bytes.subarray(offset,offset+8192));
       const response=await fetch("/api/credentials/import",{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:JSON.stringify({file:btoa(binary),settings:settingsPayload(false)})});
       const data=await response.json();if(!response.ok)throw new Error(data.error||"登录文件导入失败。");
-      state=data;settingsDirty=false;savedProxy=data.proxy;ui("collector-host").value=data.host;ui("collector-proxy").value=data.proxy;
+      settingsDirty=false;savedProxy=data.proxy;ui("collector-host").value=data.host;ui("collector-proxy").value=data.proxy;
       proxyFeedback("登录文件中的采集代理已保存，下次打开会恢复。");
       ["cookie-member","cookie-hash","cookie-igneous"].forEach(id=>ui(id).value="");
-      invalidatePreview();render();savedScheduleFeedback(data);credentialFeedback("导入成功：登录信息已载入，输入框留空即可沿用。请先验证源站访问，再点击“开始采集”。");
+      invalidatePreview();acceptState(data);savedScheduleFeedback(data);savedRateLimitFeedback(data);credentialFeedback("导入成功：登录信息已载入，输入框留空即可沿用。请先验证源站访问，再点击“开始采集”。");
     }catch(error){credentialFeedback(error.message==="Failed to fetch"?"无法连接本地服务，登录文件没有导入。":error.message,true);}
     finally{ui("credential-file").value="";ui("credential-import").textContent="导入加密登录文件";actionBusy=false;await refresh();updateControls();}
   }
@@ -415,6 +520,7 @@
   ui("collector-dismiss").onclick=()=>{invalidatePreview();feedback("已取消本次预估，未开始抓取。");updateControls();};
   ui("collector-settings").addEventListener("input",()=>{settingsDirty=true;invalidatePreview();render();});
   ["collector-auto-pause","collector-work-minutes","collector-rest-minutes"].forEach(id=>ui(id).addEventListener("input",()=>scheduleFeedback("定时休息设置已修改，尚未生效；请点击「应用本次设置」。")));
+  ui("collector-auto-resume-rate-limit").addEventListener("input",()=>rateLimitFeedback("设置已修改，请点击「应用本次设置」保存。"));
   ui("search-form").addEventListener("input",()=>{invalidatePreview();updateControls();});
   ui("collector-refresh-results").onclick=()=>search(responseData?.page||1,false,false);
   window.collectorUI={updateControls,refresh,invalidatePreview};
@@ -427,9 +533,13 @@
       savedProxy=state?.proxy_error?null:(state?.saved_proxy??state?.proxy);
       if(state?.proxy_error)proxyFeedback(state.proxy_error,true);
       else if(savedProxy)proxyFeedback("已恢复上次保存的采集代理；应用本次设置后生效。");
+      if(state&&!settingsDirty){
+        ui("collector-auto-resume-rate-limit").checked=Boolean(state.auto_resume_rate_limit);
+        rateLimitFeedback(state.auto_resume_rate_limit?"已恢复上次保存的设置。遇到限流会等待并自动尝试恢复。":"限流后自动继续当前关闭。修改后点击「应用本次设置」保存。");
+      }
       if(state&&!settingsDirty){ui("collector-host").value=state.configured?state.host:(state.job?.host||state.host);ui("collector-proxy").value=savedProxy??state.proxy;ui("collector-interval").value=[0.5,1,1.5,2,2.5,3].includes(state.interval)?String(state.interval):"custom";ui("collector-custom-interval").value=state.interval;ui("collector-refresh").value=[1,7,30].includes(state.refresh_days)?String(state.refresh_days):"custom";ui("collector-custom-days").value=state.refresh_days;ui("collector-skip-existing").checked=Boolean(state.skip_existing);ui("collector-retry-previous-failures").checked=Boolean(state.retry_previous_failures);ui("collector-auto-pause").checked=Boolean(state.auto_pause_enabled);ui("collector-work-minutes").value=state.auto_pause_work_minutes??60;ui("collector-rest-minutes").value=state.auto_pause_rest_minutes??10;scheduleFeedback(state.auto_pause_enabled?`已恢复定时休息：每采集 ${state.auto_pause_work_minutes} 分钟，休息 ${state.auto_pause_rest_minutes} 分钟。`:"定时休息当前关闭；修改后点击「应用本次设置」保存。");ui("collector-mode").value=state.collection_mode||"rounds";ui("collector-batch-size").value=[100,300,1000,3000,5000].includes(state.batch_size)?String(state.batch_size):"custom";ui("collector-custom-batch-size").value=state.batch_size||1000;ui("collector-rating-priority").checked=Boolean(state.rating_priority);settingsDirty=Boolean(state.configured&&savedProxy!==null&&savedProxy!==state.proxy);render();}
     }catch(error){feedback("采集工具尚未连接，请重新启动服务后刷新页面。",true);}
   })();
   setInterval(()=>{if(!document.hidden)refresh();},3000);
-  setInterval(()=>{if(!document.hidden)renderSchedule();},1000);
+  setInterval(()=>{if(!document.hidden){renderSchedule();renderRateLimitRecovery();renderVerificationElapsed();}},1000);
 })();

@@ -182,6 +182,21 @@ def verify(program_directory=None):
                     if marker not in response.read():
                         raise AssertionError('Packaged scheduled break controls or feedback are missing')
             report['auto_pause'] = 'disabled default, custom work/rest settings, no implicit collection and countdown/feedback assets passed'
+            if scheduled['auto_resume_rate_limit'] or scheduled['rate_limit_recovery'] is not None:
+                raise AssertionError('Packaged rate-limit recovery must start disabled')
+            recovery = post('/api/collector/settings', {'host':'e-hentai.org','auto_resume_rate_limit':True}, token)
+            if not recovery['auto_resume_rate_limit'] or recovery['rate_limit_recovery'] is not None or recovery['busy']:
+                raise AssertionError('Packaged rate-limit setting failed or implicitly started collection')
+            for asset, marker in (('collector.js', b'renderRateLimitRecovery'), ('', b'id="collector-auto-resume-rate-limit"'), ('', b'id="collector-rate-limit-status"')):
+                with opener.open(base+'/'+asset, timeout=10) as response:
+                    if marker not in response.read():
+                        raise AssertionError('Packaged rate-limit controls or feedback are missing')
+            report['rate_limit_recovery'] = 'disabled default, opt-in setting, no implicit collection and recovery feedback assets passed'
+            for asset, marker in (('collector.js', b'renderVerificationElapsed'), ('', b'id="collector-verification-elapsed"')):
+                with opener.open(base+'/'+asset, timeout=10) as response:
+                    if marker not in response.read():
+                        raise AssertionError('Packaged source verification feedback is missing')
+            report['source_verification_feedback'] = 'elapsed time and timeout feedback assets included'
             for asset, marker in (('app.js', b'catalog-search-session-v1'), ('collector.js', b'matchesSavedTask'), ('', b'id="collector-custom-interval"')):
                 with opener.open(base+'/'+asset, timeout=10) as response:
                     if marker not in response.read():

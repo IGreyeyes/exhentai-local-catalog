@@ -1,9 +1,10 @@
 """Persistent favorite counts and a single, deliberately paced metadata collector."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from base64 import b64decode, b64encode
 from collections import deque
 from dataclasses import dataclass
+from datetime import timezone
 from html.parser import HTMLParser
 from http.client import HTTPException
 from email.utils import parsedate_to_datetime
@@ -29,6 +30,7 @@ HOSTS = {"exhentai.org", "e-hentai.org"}
 REQUEST_INTERVALS = (0.5, 1, 1.5, 2, 2.5, 3)
 DEFAULT_REQUEST_INTERVAL = 3
 DEFAULT_AUTO_PAUSE = {"auto_pause_enabled": False, "auto_pause_work_minutes": 60.0, "auto_pause_rest_minutes": 10.0}
+RATE_LIMIT_RETRY_DELAYS = (3600, 7200, 14400)
 
 
 def auto_pause_settings(values, previous=None):
@@ -99,10 +101,27 @@ def gallery_url(host,gid,token):
     return f"https://{host}/g/{gid}/{token}/"
 
 
+def retry_after_seconds(value, default=0):
+    value = value.strip()
+    try:
+        if re.fullmatch(r"[0-9]+", value):
+            return max(60, int(value))
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(60, math.ceil(retry_at.timestamp() - time.time()))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 class CollectionPaused(Exception):
     def __init__(self, message, cooldown=0):
         super().__init__(message)
         self.cooldown = cooldown
+
+
+class RateLimitPaused(CollectionPaused):
+    """A source response that permits a delayed, single-item recovery check."""
 
 
 class GalleryUnavailable(Exception):
@@ -188,7 +207,7 @@ def source_page_notice(html, gallery_fields=None):
     parser.feed(html)
     lower = re.sub(r"\s+", " ", " ".join(parser.text)).lower()
     if any(text in lower for text in ("ip address has been", "temporarily banned", "excessive pageloads", "too many requests")):
-        return CollectionPaused("源站返回请求受限提示，已暂停并设置保护冷却。浏览器可打开同一作品后，可点击“浏览器已恢复，单次验证”检查客户端访问；请同时核对 Cookie 和代理。", 3600)
+        return RateLimitPaused("源站返回请求受限提示，已暂停并设置保护冷却。浏览器可打开同一作品后，可点击“浏览器已恢复，单次验证”检查客户端访问；请同时核对 Cookie 和代理。", 3600)
     if any(text in lower for text in ("just a moment...", "verify you are human", "checking your browser")):
         return CollectionPaused("源站要求浏览器验证，已暂停。请在源站完成验证；程序不会自动处理验证页。")
     if any(text in lower for text in ("please log in", "please login", "not logged in", "must be logged in", "must log in")):
@@ -268,6 +287,7 @@ def fetch_favorites(settings, gid, token, network=None):
     opener = build_opener(*handlers)
     try:
         with opener.open(Request(url, headers=headers), timeout=25) as response:
+            retry_after = response.headers.get("Retry-After", "")
             if "text/html" not in response.headers.get("Content-Type", "").lower():
                 raise CollectionPaused("源站没有返回作品网页，请检查账号权限及 Cookie。")
             content = response.read(4 * 1024 * 1024 + 1)
@@ -276,7 +296,11 @@ def fetch_favorites(settings, gid, token, network=None):
             remaining = getattr(response, "length", None)
             if type(remaining) is int and remaining > 0:
                 raise RetryableFetch("作品网页未完整接收，请检查网络或代理后重试。")
-        return parse_gallery_counts(content.decode("utf-8", errors="replace"), gid)
+        try:
+            return parse_gallery_counts(content.decode("utf-8", errors="replace"), gid)
+        except RateLimitPaused as error:
+            error.cooldown = max(error.cooldown, retry_after_seconds(retry_after))
+            raise
     except HTTPError as error:
         code = error.code
         retry_after = error.headers.get("Retry-After", "")
@@ -294,18 +318,14 @@ def fetch_favorites(settings, gid, token, network=None):
             if notice:
                 if isinstance(notice, GalleryUnavailable):
                     raise GalleryUnavailable(f"{notice}（HTTP {code}）") from None
+                if isinstance(notice, RateLimitPaused):
+                    notice.cooldown = max(notice.cooldown, retry_after_seconds(retry_after))
                 raise type(notice)(f"{notice}（HTTP {code}）", notice.cooldown) from None
             raise GalleryAccessUncertain(f"源站返回 HTTP {code}，但未确认作品已删除；未将本条记为作品失败。若浏览器可打开同一链接，请核对 Cookie、账号权限及客户端 HTTP 代理；浏览器也无法打开时，可确认不可访问并跳过。") from None
         error.close()
         if code == 429:
-            if retry_after.isdigit():
-                cooldown = max(60,int(retry_after))
-            else:
-                try:
-                    cooldown = max(60,int(parsedate_to_datetime(retry_after).timestamp()-time.time()))
-                except (TypeError,ValueError,OverflowError):
-                    cooldown = 900
-            raise CollectionPaused("源站限流（HTTP 429），已暂停；冷却结束后可手动继续。", cooldown) from None
+            cooldown = retry_after_seconds(retry_after, default=900)
+            raise RateLimitPaused("源站限流（HTTP 429），已暂停；冷却结束后可手动继续。", cooldown) from None
         if code in {401, 403}:
             raise CollectionPaused(f"源站拒绝访问（HTTP {code}），请检查登录状态、权限或浏览器验证。") from None
         if code >= 500:
@@ -626,21 +646,24 @@ class FavoriteStore:
         with self.connection() as db:
             db.execute("INSERT INTO collector_state VALUES ('cooldown_probe_after',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (int(until),))
 
-    def clear_cooldown(self):
-        with self.connection() as db:
-            db.execute("UPDATE collector_state SET value=0 WHERE key IN ('cooldown_until','cooldown_probe_after')")
-            db.execute("UPDATE jobs SET cooldown_until=0,message=CASE WHEN state='paused' THEN '源站访问验证成功，冷却已解除。原任务保持暂停，请重新预估并确认继续。' ELSE message END WHERE cooldown_until>0")
+    @staticmethod
+    def clear_cooldown(db):
+        db.execute("UPDATE collector_state SET value=0 WHERE key IN ('cooldown_until','cooldown_probe_after')")
+        db.execute("UPDATE jobs SET cooldown_until=0,message=CASE WHEN state='paused' THEN '源站访问验证成功，冷却已解除。原任务保持暂停，请重新预估并确认继续。' ELSE message END WHERE cooldown_until>0")
 
     def latest(self):
         with self.connection() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
             if row is None:
                 return None
             result = dict(row)
-            states = list(db.execute("SELECT state,COUNT(*),SUM(failure_reused) FROM tasks WHERE job_id=? GROUP BY state", (row["id"],)))
-            counts = {entry[0]: entry[1] for entry in states}
+            counts = dict(db.execute("SELECT state,COUNT(*) FROM tasks WHERE job_id=? GROUP BY state", (row["id"],)))
+            reused_failures = db.execute(
+                "SELECT SUM(failure_reused) FROM tasks WHERE job_id=? AND state='failed'", (row["id"],)
+            ).fetchone()[0] if counts.get("failed") else 0
             result.update(pending=counts.get("pending",0), succeeded=counts.get("done",0), failed=counts.get("failed",0),
-                          reused_failures=sum(entry[2] for entry in states if entry[0]=="failed"))
+                          reused_failures=reused_failures)
             result["cached"] += counts.get("skipped",0)
             result["query"] = json.loads(result.pop("query_json"))
             result["selection"] = json.loads(result.pop("selection_json","{}"))
@@ -688,6 +711,7 @@ class Collector:
         self.cooldown_probe_after = 0
         self.saved_proxy, self.proxy_error = "", ""
         self.schedule = None
+        self.rate_limit_recovery = None
         with self.store.connection() as db:
             saved_proxy = db.execute("SELECT value FROM app_settings WHERE key='collector_proxy'").fetchone()
             if saved_proxy:
@@ -716,6 +740,8 @@ class Collector:
                 self.saved_auto_pause = auto_pause_settings(json.loads(saved[0]) if saved else {})
             except (ValueError, TypeError):
                 self.saved_auto_pause = DEFAULT_AUTO_PAUSE.copy()
+            saved = db.execute("SELECT value FROM app_settings WHERE key='collector_auto_resume_rate_limit'").fetchone()
+            self.saved_auto_resume_rate_limit = bool(saved and saved[0] == "true")
             db.execute("UPDATE jobs SET state='paused',message='服务重启后已暂停。请重新配置并验证登录信息，再继续。' WHERE state IN ('running','preparing')")
             row = db.execute("SELECT MAX(cooldown_until) FROM jobs").fetchone()
             self.cooldown_until = row[0] or 0
@@ -730,6 +756,8 @@ class Collector:
             settings = self.settings or (job.get("selection",{}) if job else {})
             issue = self.verification_issues[next(reversed(self.verification_issues))] if self.verification_issues else None
             schedule = self.schedule if job and job["state"] == "running" else None
+            if self.rate_limit_recovery and self.rate_limit_recovery["phase"] in {"waiting", "checking"}:
+                schedule = None
             return {
                 "configured": bool(self.settings), "verified": self.verified,
                 "verification_unavailable": len(self.verification_unavailable),
@@ -745,6 +773,8 @@ class Collector:
                 "rating_priority": settings.get("rating_priority",False),
                 "retry_previous_failures": (self.settings or {}).get("retry_previous_failures",self.saved_retry_previous_failures),
                 **{key: (self.settings or {}).get(key, value) for key, value in self.saved_auto_pause.items()},
+                "auto_resume_rate_limit": self.saved_auto_resume_rate_limit,
+                "rate_limit_recovery": self.rate_limit_recovery,
                 "schedule": {key: value for key, value in schedule.items() if key != "deadline"} | {"remaining_seconds": max(0, schedule["deadline"]-time.monotonic())} if schedule else None,
                 "busy": bool(self.thread and self.thread.is_alive()),
                 "cooldown_until": self.cooldown_until, "cooldown_probe_after": self.cooldown_probe_after, "job": job,
@@ -806,6 +836,9 @@ class Collector:
             if not isinstance(retry_previous_failures,bool):
                 raise ValueError("重新采集之前的失败项须为开关值。")
             auto_pause = auto_pause_settings(values, self.saved_auto_pause)
+            auto_resume_rate_limit = values.get("auto_resume_rate_limit", self.saved_auto_resume_rate_limit)
+            if not isinstance(auto_resume_rate_limit, bool):
+                raise ValueError("限流后自动继续须为开关值。")
             if mode == "rating_full":
                 rating_priority = True
             cookie_header = self.settings["cookies"] if reuse else "; ".join(cookies)
@@ -816,11 +849,14 @@ class Collector:
                 db.execute("INSERT INTO app_settings(key,value) VALUES('collector_proxy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (encoded_proxy,))
                 db.execute("INSERT INTO app_settings(key,value) VALUES('collector_retry_previous_failures',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(retry_previous_failures),))
                 db.execute("INSERT INTO app_settings(key,value) VALUES('collector_auto_pause',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(auto_pause),))
+                db.execute("INSERT INTO app_settings(key,value) VALUES('collector_auto_resume_rate_limit',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(auto_resume_rate_limit),))
             self.saved_proxy, self.proxy_error = proxy, ""
             self.saved_interval = interval
             self.saved_retry_previous_failures = retry_previous_failures
             self.saved_auto_pause = auto_pause
-            self.settings = {"host":host,"cookies":cookie_header,"proxy":proxy,"interval":interval,"refresh_days":days,"skip_existing":skip_existing,"collection_mode":mode,"batch_size":batch_size,"rating_priority":rating_priority,"retry_previous_failures":retry_previous_failures,**auto_pause}
+            self.saved_auto_resume_rate_limit = auto_resume_rate_limit
+            self.rate_limit_recovery = None
+            self.settings = {"host":host,"cookies":cookie_header,"proxy":proxy,"interval":interval,"refresh_days":days,"skip_existing":skip_existing,"collection_mode":mode,"batch_size":batch_size,"rating_priority":rating_priority,"retry_previous_failures":retry_previous_failures,"auto_resume_rate_limit":auto_resume_rate_limit,**auto_pause}
             self.verified = bool(self.verified and same_access)
             self.preview_data = None
             if not same_access:
@@ -894,19 +930,66 @@ class Collector:
         if time.time() < self.cooldown_until and not (verification and recover_cooldown):
             raise ValueError("源站冷却时间尚未结束，请稍后再试。")
 
+    def _saved_rating_verification_row(self, db, job_id, scope, scope_params, skip, excluded_params, work):
+        deadline = time.monotonic() + 15
+        db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        try:
+            has_failed = db.execute(
+                "SELECT 1 FROM tasks WHERE job_id=? AND state='failed' LIMIT 1", (job_id,)
+            ).fetchone()
+            sample = " FROM (" + scope + ") AS eligible_sample WHERE "
+            if not has_failed and not db.execute(*work).fetchone():
+                return None
+
+            last_task = db.execute(
+                "SELECT gid FROM tasks WHERE job_id=? ORDER BY gid DESC LIMIT 1", (job_id,)
+            ).fetchone()
+            last_favorite = db.execute("SELECT gid FROM favorites ORDER BY gid DESC LIMIT 1").fetchone()
+            last_gid = max(last_task[0] if last_task else 0, last_favorite[0] if last_favorite else 0)
+            if last_gid <= 0:
+                return None
+            pivot = last_gid - secrets.randbelow(last_gid)
+            sample += skip + " AND needs_collection=?"
+            has_cached = last_favorite is not None or db.execute(
+                "SELECT 1 FROM tasks WHERE job_id=? AND state IN ('done','skipped') LIMIT 1", (job_id,)
+            ).fetchone()
+            for needs_collection in ((0, 1) if has_cached else (1,)):
+                args = (*scope_params, *excluded_params, needs_collection)
+                # The primary IDs are ordered in both branches. Restrict the first
+                # lookup to a small range before applying the scope and cache filters.
+                row = db.execute(
+                    "SELECT *" + sample + " AND gid BETWEEN ? AND ? ORDER BY gid DESC LIMIT 1",
+                    (*args, max(1, pivot - 2047), pivot),
+                ).fetchone()
+                if row is None:
+                    # Sparse IDs or filters may empty the window. A short-circuit
+                    # lookup still finds a candidate elsewhere without sorting it.
+                    row = db.execute("SELECT *" + sample + " LIMIT 1", args).fetchone()
+                if row is not None:
+                    return row
+            return None
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                raise ValueError("在资料库挑选验证作品时超时。请稍后重新验证源站访问。") from None
+            raise
+
     def _verification_candidate(self, query, cutoff, excluded, retry_failed=False):
         eligible, eligibility_params = self._eligibility(cutoff)
         excluded_params=(json.dumps(sorted(excluded)),) if excluded else ()
         job=None
+        mode=self.settings.get("collection_mode")
         if query is None:
-            job=self.store.latest()
+            with self.store.connection() as db:
+                job=db.execute("SELECT id,state,host,current_round,query_json,selection_json FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
             if not job or job["state"] not in {"paused","awaiting_next","completed_with_errors"}:
                 raise ValueError("当前没有需要继续验证的已保存任务。")
             if job["host"]!=self.settings["host"]:
                 raise ValueError("请切换回创建任务时使用的源站。")
+            mode=json.loads(job["selection_json"]).get("collection_mode","full")
             target=job["current_round"]+(job["state"]=="awaiting_next")
-            _,where,params=self.catalog.collection_plan(job["query"])
-            scope="SELECT t.gid,t.token,CASE WHEN t.state IN ('pending','failed') AND "+eligible+" THEN 1 ELSE 0 END AS needs_collection,t.job_id,t.state AS task_state FROM tasks AS t LEFT JOIN favorites AS f ON f.gid=t.gid WHERE t.job_id=? AND t.round_no<=? UNION ALL SELECT g.gid,g.token,0 AS needs_collection,0 AS job_id,'' AS task_state FROM catalog.gallery AS g JOIN main.favorites AS f ON f.gid=g.gid WHERE ("+where+") AND NOT EXISTS(SELECT 1 FROM tasks AS queued WHERE queued.job_id=? AND queued.gid=g.gid)"
+            _,where,params=self.catalog.collection_plan(json.loads(job["query_json"]))
+            cache_source = "main.favorites AS f CROSS JOIN catalog.gallery AS g ON g.gid=f.gid" if mode=="rating_full" else "catalog.gallery AS g JOIN main.favorites AS f ON f.gid=g.gid"
+            scope="SELECT t.gid,t.token,CASE WHEN t.state IN ('pending','failed') AND "+eligible+" THEN 1 ELSE 0 END AS needs_collection,t.job_id,t.state AS task_state FROM tasks AS t LEFT JOIN favorites AS f ON f.gid=t.gid WHERE t.job_id=? AND t.round_no<=? UNION ALL SELECT g.gid,g.token,0 AS needs_collection,0 AS job_id,'' AS task_state FROM "+cache_source+" WHERE ("+where+") AND NOT EXISTS(SELECT 1 FROM tasks AS queued WHERE queued.job_id=? AND queued.gid=g.gid)"
             scope_params=(*eligibility_params,job["id"],target,*params,job["id"])
         else:
             if self.settings.get("collection_mode") == "rating_full":
@@ -914,20 +997,33 @@ class Collector:
             _,where,params=self.catalog.collection_plan(query)
             scope="SELECT g.gid,g.token,("+eligible+") AS needs_collection,0 AS job_id,'' AS task_state FROM catalog.gallery AS g LEFT JOIN main.favorites AS f ON f.gid=g.gid WHERE ("+where+")"
             scope_params=(*eligibility_params,*params)
-        mode=job["collection_mode"] if job else self.settings.get("collection_mode")
-        if mode=="rating_full" and not (retry_failed or self.settings.get("retry_previous_failures",False)):
+        skip_previous_failures = mode=="rating_full" and not (retry_failed or self.settings.get("retry_previous_failures",False))
+        if skip_previous_failures:
             scope="SELECT * FROM ("+scope+") AS sample WHERE sample.task_state<>'failed' AND NOT "+self._matching_failure("sample")
             scope_params+=(self.settings["host"],)
         skip="gid NOT IN (SELECT value FROM json_each(?))" if excluded else "1=1"
         with self.store.connection() as db:
             db.execute("ATTACH DATABASE ? AS catalog",(self.catalog.path.as_uri()+"?mode=ro",))
-            # Keep the count and selected offset in the same read snapshot while
+            # Keep the eligibility check and selection in the same snapshot while
             # cloud sync or an import may update favorite records.
             db.execute("BEGIN")
+            if job is not None and mode=="rating_full":
+                task_states = "t.state='pending'" if skip_previous_failures else "t.state IN ('pending','failed')"
+                work_sql = ("SELECT 1 FROM tasks AS t INDEXED BY task_queue LEFT JOIN favorites AS f ON f.gid=t.gid "
+                            "WHERE t.job_id=? AND t.round_no<=? AND " + task_states + " AND " + eligible)
+                work_params = (job["id"],target,*eligibility_params)
+                if skip_previous_failures:
+                    work_sql += " AND NOT " + self._matching_failure("t")
+                    work_params += (self.settings["host"],)
+                row=self._saved_rating_verification_row(db,job["id"],scope,scope_params,skip,excluded_params,
+                                                       (work_sql+" LIMIT 1",work_params))
+                if row is None:
+                    return None,job["id"]
+                return dict(row),row["job_id"] if row["needs_collection"] else 0
             # A zero-work plan still avoids source requests. Cache samples are used
             # only to establish access when actual queued work remains.
             work=db.execute("SELECT COALESCE(SUM(needs_collection),0) FROM ("+scope+")",scope_params).fetchone()[0]
-            if not work and not (mode=="rating_full" and job and job["failed"]):return None,job["id"] if job else 0
+            if not work:return None,job["id"] if job else 0
             counts=db.execute("SELECT COUNT(*),COALESCE(SUM(needs_collection=0),0) FROM ("+scope+") WHERE "+skip,(*scope_params,*excluded_params)).fetchone()
             size=counts[1] or counts[0]
             if not size:return None,job["id"] if job else 0
@@ -956,7 +1052,13 @@ class Collector:
             self.preview_data=None
             cutoff=int(time.time())-self.settings["refresh_days"]*86400
             unavailable=[]
+            retry_in=0
             for attempt in range(1 if recovering else 3):
+                if attempt:
+                    delay=self.settings["interval"]-(time.monotonic()-self.last_request)
+                    if delay>15:
+                        retry_in=math.ceil(delay)
+                        break
                 excluded=self.verification_unavailable | self.verification_issues.keys()
                 row,job_id=self._verification_candidate(query,cutoff,excluded,retry_failed=retry_unavailable)
                 if row is None:
@@ -1002,14 +1104,18 @@ class Collector:
                         if job_id and json.loads(db.execute("SELECT selection_json FROM jobs WHERE id=?", (job_id,)).fetchone()[0]).get("collection_mode")=="rating_full":
                             db.execute("UPDATE tasks SET state='done',failure_reused=0,attempts=attempts+1,error='' WHERE job_id=? AND gid=?", (job_id,row["gid"]))
                 if self.cooldown_until:
-                    self.store.clear_cooldown()
+                    with self.store.connection() as db:
+                        self.store.clear_cooldown(db)
                     self.cooldown_until=0
                     self.cooldown_probe_after=0
                 self.verified=True
                 return {"verified":True,"gid":row["gid"],"favorite_count":count.favorite_count,"rating_count":count.rating_count,"unavailable":unavailable,"verification_only":not bool(row["needs_collection"]),"cooldown_cleared":recovering}
             last=unavailable[-1]
-            has_more=self._verification_candidate(query,cutoff,self.verification_unavailable | self.verification_issues.keys(),retry_failed=retry_unavailable)[0] is not None
-            next_step="再次点击验证将尝试其他待处理作品，不会重复本次失败作品。" if has_more else "当前范围没有其他可验证作品；请先在浏览器核对失败作品，处理后点击“重新验证失败作品”。"
+            if retry_in:
+                next_step=f"采集间隔还需等待约 {retry_in} 秒，请稍后再点击验证其他作品。"
+            else:
+                has_more=self._verification_candidate(query,cutoff,self.verification_unavailable | self.verification_issues.keys(),retry_failed=retry_unavailable)[0] is not None
+                next_step="再次点击验证将尝试其他待处理作品，不会重复本次失败作品。" if has_more else "当前范围没有其他可验证作品；请先在浏览器核对失败作品，处理后点击“重新验证失败作品”。"
             reasons="\n".join(f"作品 ID {item['gid']}：{item['error']}" for item in unavailable)
             if recovering:
                 next_step="原冷却仍保留；恢复验证每分钟最多一次。请先核对 Cookie、代理和作品链接，再手动验证。"
@@ -1237,6 +1343,7 @@ class Collector:
 
     def _launch(self, job_id):
         self.interrupt.clear()
+        self.rate_limit_recovery = None
         self.thread = threading.Thread(target=self._run, args=(job_id,self.settings.copy()), daemon=True, name="favorite-collector")
         self.thread.start()
 
@@ -1245,8 +1352,15 @@ class Collector:
             self.preview_data = None
             self.interrupt.set()
             self.schedule = None
+            message = "任务已结束，已采集数据保留。" if cancel else "任务已暂停；当前请求若已发出，会等待它结束。"
+            recovery = self.rate_limit_recovery
+            if recovery and recovery["phase"] in {"waiting", "checking"}:
+                message = f"已取消限流后的自动继续。{message}"
+                self._set_rate_limit_recovery("cancelled", recovery["attempt"], message)
+            else:
+                self.rate_limit_recovery = None
             with self.store.connection() as db:
-                db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=(SELECT MAX(id) FROM jobs) AND state IN "+("('running','paused','awaiting_next')" if cancel else "('running','paused')"), ("cancelled" if cancel else "paused","任务已结束，已采集数据保留。" if cancel else "任务已暂停；当前请求若已发出，会等待它结束。",int(time.time())))
+                db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=(SELECT MAX(id) FROM jobs) AND state IN "+("('running','paused','awaiting_next')" if cancel else "('running','paused')"), ("cancelled" if cancel else "paused",message,int(time.time())))
         return self.status()
 
     def resume(self, retry_failed=False, preview_id=None):
@@ -1297,8 +1411,55 @@ class Collector:
                 return False
         return False
 
+    def _set_rate_limit_recovery(self, phase, attempt, message, retry_at=0):
+        self.rate_limit_recovery = {"phase": phase, "attempt": attempt, "max_attempts": len(RATE_LIMIT_RETRY_DELAYS),
+                                    "message": message, "retry_at": retry_at}
+
+    def _record_source_pause(self, job_id, error, attempts, delay=None):
+        with self.lock:
+            if self.interrupt.is_set():
+                delay = None
+            now = time.time()
+            source_delay = getattr(error, "cooldown", 0)
+            if source_delay or delay is not None:
+                self.verified = False
+                self.cooldown_until = max(self.cooldown_until, math.ceil(now + max(source_delay, delay or 0)))
+                self.store.remember_cooldown(self.cooldown_until)
+            self.preview_data = None
+            if self.interrupt.is_set():
+                return None
+            if delay is not None:
+                message = f"源站限制请求，正在冷却。到期后将进行第 {attempts + 1} 次单条验证。"
+                self._set_rate_limit_recovery("waiting", attempts + 1, message, self.cooldown_until)
+            elif attempts:
+                if isinstance(error, RateLimitPaused):
+                    message = f"本次采集的 {attempts} 次自动恢复尝试已用完。{error}"
+                else:
+                    message = f"限流后的单条验证未成功，采集已暂停。{error} 请验证源站访问后手动继续。"
+                self._set_rate_limit_recovery("stopped", attempts, message)
+            else:
+                message = str(error)
+            with self.store.connection() as db:
+                db.execute("UPDATE jobs SET state=?,message=?,cooldown_until=?,updated_at=? WHERE id=? AND state='running'",
+                           ("running" if delay is not None else "paused", message, self.cooldown_until, int(now), job_id))
+            return max(0, self.cooldown_until - now) if delay is not None else None
+
+    def _wait_rate_limit(self, seconds):
+        # Use the monotonic clock so a wall-clock adjustment cannot shorten the wait.
+        deadline = time.monotonic() + seconds
+        while not self.interrupt.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            if self.interrupt.wait(min(remaining, 14400)):
+                return False
+        return False
+
     def _run(self, job_id, settings):
         phase = "读取任务"
+        recovery_attempts = 0
+        recovery_wait = None
+        checking_recovery = False
         try:
             with self.lock:
                 if settings.get("auto_pause_enabled") and not self.interrupt.is_set():
@@ -1311,6 +1472,18 @@ class Collector:
                 rounds=selection.get("collection_mode")=="rounds"
                 round_limit=job["current_round"] if rounds else 1
             while not self.interrupt.is_set():
+                if recovery_wait is not None:
+                    phase = "等待限流冷却"
+                    if not self._wait_rate_limit(recovery_wait):
+                        return
+                    with self.lock:
+                        if self.interrupt.is_set():
+                            return
+                        recovery_attempts += 1
+                        message = f"正在进行第 {recovery_attempts} 次限流恢复验证，只请求当前队列中的一条作品。"
+                        self._set_rate_limit_recovery("checking", recovery_attempts, message)
+                    checking_recovery = True
+                    recovery_wait = None
                 phase = "读取队列"
                 with self.store.connection() as db:
                     row = db.execute("SELECT * FROM tasks WHERE job_id=? AND state='pending' AND round_no<=? ORDER BY priority ASC,gid DESC LIMIT 1", (job_id,round_limit)).fetchone()
@@ -1328,20 +1501,38 @@ class Collector:
                         except Exception:pass
                     return
                 phase = "等待请求或定时休息"
-                if not self._wait_for_request(job_id, settings, retry_after):
+                if self.interrupt.is_set() or (not checking_recovery and not self._wait_for_request(job_id, settings, retry_after)):
                     return
                 retry_after = 0
                 try:
                     phase = "读取网页"
                     count = self._fetch(settings, row["gid"], row["token"])
                     phase = "保存收藏数"
-                    with self.store.connection() as db:
-                        self.store._save(db,row["gid"],count.favorite_count,settings["host"],count.rating_count)
-                        db.execute("UPDATE tasks SET state='done',failure_reused=0,attempts=attempts+1,error='' WHERE job_id=? AND gid=?", (job_id,row["gid"]))
-                        db.execute("UPDATE jobs SET updated_at=? WHERE id=?", (int(time.time()),job_id))
+                    with self.lock if checking_recovery else nullcontext():
+                        resumed = checking_recovery and not self.interrupt.is_set()
+                        with self.store.connection() as db:
+                            self.store._save(db,row["gid"],count.favorite_count,settings["host"],count.rating_count)
+                            db.execute("UPDATE tasks SET state='done',failure_reused=0,attempts=attempts+1,error='' WHERE job_id=? AND gid=?", (job_id,row["gid"]))
+                            db.execute("UPDATE jobs SET updated_at=? WHERE id=?", (int(time.time()),job_id))
+                            if resumed:
+                                self.store.clear_cooldown(db)
+                                message = "限流后的单条验证成功，已自动继续原采集队列。"
+                                db.execute("UPDATE jobs SET message=? WHERE id=?", (message, job_id))
+                        if resumed:
+                            self.cooldown_until = self.cooldown_probe_after = 0
+                            self.verified = True
+                            self._set_rate_limit_recovery("succeeded", recovery_attempts, message)
+                            if self.schedule:
+                                self.schedule = {**self.schedule, "phase": "collecting",
+                                                 "deadline": time.monotonic() + settings["auto_pause_work_minutes"] * 60}
                     with self.lock:
                         self.verification_issues.pop(row["gid"],None)
+                    checking_recovery = False
                 except (RetryableFetch, GalleryUnavailable, GalleryAccessUncertain) as error:
+                    if checking_recovery:
+                        phase = "保存限流恢复结果"
+                        self._record_source_pause(job_id, error, recovery_attempts)
+                        return
                     phase = "保存失败记录"
                     attempts = row["attempts"]+1
                     terminal = isinstance(error, (GalleryUnavailable, GalleryAccessUncertain)) or attempts >= 3
@@ -1356,15 +1547,13 @@ class Collector:
                         retry_after = time.monotonic()+max(settings["interval"],10*attempts)
                 except CollectionPaused as error:
                     phase = "保存暂停状态"
-                    with self.lock:
-                        if error.cooldown:
-                            self.verified = False
-                        self.preview_data = None
-                        self.cooldown_until = max(self.cooldown_until,int(time.time()+error.cooldown))
-                        self.store.remember_cooldown(self.cooldown_until)
-                        with self.store.connection() as db:
-                            db.execute("UPDATE jobs SET state='paused',message=?,cooldown_until=?,updated_at=? WHERE id=? AND state='running'", (str(error),self.cooldown_until,int(time.time()),job_id))
-                    return
+                    delay = None
+                    if (isinstance(error, RateLimitPaused) and settings.get("auto_resume_rate_limit")
+                            and recovery_attempts < len(RATE_LIMIT_RETRY_DELAYS)):
+                        delay = RATE_LIMIT_RETRY_DELAYS[recovery_attempts]
+                    recovery_wait = self._record_source_pause(job_id, error, recovery_attempts if checking_recovery or isinstance(error, RateLimitPaused) else 0, delay)
+                    if recovery_wait is None:
+                        return
                 finally:
                     self.last_request = time.monotonic()
         except Exception as error:
@@ -1378,6 +1567,10 @@ class Collector:
                 trace = trace.tb_next
             logging.getLogger(__name__).error("Collector paused: type=%s phase=%s sqlite=%s line=%s", kind, phase, code or "none", line)
             message = f"采集遇到错误（{code or kind}；阶段：{phase}），已暂停；已有收藏数和队列保留。{advice}"
+            with self.lock:
+                recovery = self.rate_limit_recovery
+                if recovery and recovery["phase"] in {"waiting", "checking"}:
+                    self._set_rate_limit_recovery("stopped", recovery["attempt"], message)
             try:
                 with self.store.connection() as db:
                     db.execute("UPDATE jobs SET state='paused',message=?,updated_at=? WHERE id=? AND state='running'", (message,int(time.time()),job_id))

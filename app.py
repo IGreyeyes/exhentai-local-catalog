@@ -26,7 +26,8 @@ from client_version import APP_VERSION
 from credentials import export_credentials, import_credentials
 from favorite_transfer import JSON_SUFFIX, MAX_FILE_BYTES, ZIP_SIGNATURE, ZIP_SUFFIX
 from collector_identity import MAX_IDENTITY_BYTES, parse_identity
-from cloud_sync import CloudSync, request_json
+from subscription import Subscription
+from sync_publisher import configured_publisher
 from network_settings import NetworkSettings
 from release_history import ReleaseHistory
 from runtime_paths import library_lock, library_root, resource_root
@@ -493,9 +494,24 @@ class Server(ThreadingHTTPServer):
                                       downloader=lambda url: download_public_cover(url, network=self.network))
         self.maintenance = MaintenanceManager(LibraryMaintenance(catalog.path,project_root,network=self.network),self.exclusive_maintenance,self.reload_catalog,self.reload_translations,self.invalidate_collection_preview)
         self.collector.on_completed = self.maintenance.on_collection_completed
-        self.cloud_sync = CloudSync(lambda: self.catalog.favorites, self.catalog_gate,
-                                    lambda: self.maintenance.stopping or self.maintenance.state.get("busy", False),
-                                    transport=lambda *args, **kwargs: request_json(*args, **kwargs, network=self.network))
+        def store():
+            return self.catalog.favorites
+
+        def busy():
+            return self.maintenance.stopping or self.maintenance.state.get("busy", False)
+
+        self.publisher = None
+        self.publish_error = ""
+        try:
+            self.publisher = configured_publisher(project_root, store, busy)
+        except (OSError, KeyError, ValueError, ImportError, sqlite3.Error):
+            self.publish_error = "发布服务未启动，请检查签名凭据、依赖、监听端口和目录权限。"
+        def sync_busy():
+            thread = self.collector.thread
+            return busy() or bool(thread and thread.is_alive())
+
+        self.cloud_sync = Subscription(store, self.catalog_gate, sync_busy, self.network,
+                                       start=not self.publisher and not self.publish_error)
 
     def cover_test_url(self, gid=None):
         with self.catalog_gate:
@@ -538,7 +554,7 @@ class Server(ThreadingHTTPServer):
         self.collector.store=catalog.favorites
         self.collector.preview_data=None
         if hasattr(self, "cloud_sync"):
-            self.cloud_sync._seed_self()
+            self.cloud_sync.reload()
         with catalog.favorites.connection() as db:
             stored=db.execute("SELECT value FROM collector_state WHERE key='cooldown_until'").fetchone()
             cooldown=db.execute("SELECT MAX(cooldown_until) FROM jobs").fetchone()[0] or 0
@@ -562,6 +578,8 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self.shutdown,daemon=True).start()
 
     def server_close(self):
+        if getattr(self, "publisher", None):
+            self.publisher.close()
         if hasattr(self,"cloud_sync"):
             self.cloud_sync.close()
         if hasattr(self,"maintenance"):
@@ -638,7 +656,10 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path == "/api/network/cover":
                 self.reply({"url": self.server.cover_test_url(parse_qs(request.query).get("gid", [None])[0])})
             elif request.path == "/api/cloud-sync":
-                self.reply(self.server.cloud_sync.status())
+                self.reply({**self.server.cloud_sync.status(), "admin": bool(self.server.publisher),
+                            "publish_error": self.server.publish_error})
+            elif request.path == "/api/publish" and self.server.publisher:
+                self.reply(self.server.publisher.status())
             elif request.path == "/api/release-history":
                 self.reply(self.server.release_history.info())
             elif request.path == "/api/maintenance":
@@ -798,14 +819,25 @@ class Handler(BaseHTTPRequestHandler):
                 if payload:
                     raise ValueError("刷新发布记录不接受额外选项。")
                 result = self.server.release_history.refresh()
-            elif self.path.startswith("/api/cloud-sync/"):
-                with self.server.catalog_gate:
-                    if self.server.maintenance.stopping:raise ValueError("服务正在停止，请重新启动后再操作。")
-                    if self.path == "/api/cloud-sync/settings":
-                        result = self.server.cloud_sync.configure(payload)
-                    elif self.path == "/api/cloud-sync/now" and not payload:
-                        result = self.server.cloud_sync.trigger()
-                    else:raise ValueError("在线同步操作不正确。")
+            elif self.path.startswith("/api/cloud-sync/") and not self.server.publisher:
+                action = self.path.removeprefix("/api/cloud-sync/")
+                if action == "settings":
+                    result = self.server.cloud_sync.configure(payload)
+                elif action in ("now", "check", "cancel", "pause") and not payload:
+                    result = self.server.cloud_sync.trigger(action)
+                else:
+                    raise ValueError("在线同步操作不正确。")
+            elif self.path.startswith("/api/publish/") and self.server.publisher:
+                action = self.path.removeprefix("/api/publish/")
+                publisher = self.server.publisher
+                if action == "settings":
+                    result = publisher.configure(payload)
+                elif action in ("publish", "preview") and not payload:
+                    result = publisher.start(action)
+                elif action == "rollback" and set(payload) == {"version"}:
+                    result = publisher.start(action, payload["version"])
+                else:
+                    raise ValueError("发布操作不正确。")
             elif self.path.startswith("/api/maintenance/"):
                 manager=self.server.maintenance
                 if self.path in {"/api/maintenance/collector-name", "/api/maintenance/collector-identity-create"}:

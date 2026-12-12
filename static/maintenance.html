@@ -42,33 +42,72 @@
         <section class="intro"><h1>资料库维护</h1><p>按需选择维护工具，所有操作进度留在当前页面。</p></section>
 
         <div class="maintenance-workspace">
-<nav class="maintenance-tabs" aria-label="维护功能"><a href="#cloud-sync-section" title="上传与下载收藏数"><span data-symbol="cloud"></span>在线同步</a><a href="#backup-section" title="为本地资料保存副本"><span data-symbol="database-backup"></span>备份资料</a><a href="#favorites-section" title="分享与合并收藏数"><span data-symbol="folder-sync"></span>收藏数导入导出</a><a href="#restore-section" title="检查并恢复已有资料"><span data-symbol="history"></span>恢复备份</a><a href="#catalog-section" title="导入新的目录快照"><span data-symbol="library-big"></span>作品目录</a><a href="#translations-section" title="检查与更新标签译名"><span data-symbol="tags"></span>中文词库</a><a href="#covers-section" title="查看缓存空间与状态"><span data-symbol="layers"></span>封面缓存</a></nav>
+<nav class="maintenance-tabs" aria-label="维护功能"><a href="#cloud-sync-section" title="订阅与发布收藏数"><span data-symbol="cloud"></span>在线同步</a><a href="#backup-section" title="为本地资料保存副本"><span data-symbol="database-backup"></span>备份资料</a><a href="#favorites-section" title="分享与合并收藏数"><span data-symbol="folder-sync"></span>收藏数导入导出</a><a href="#restore-section" title="检查并恢复已有资料"><span data-symbol="history"></span>恢复备份</a><a href="#catalog-section" title="导入新的目录快照"><span data-symbol="library-big"></span>作品目录</a><a href="#translations-section" title="检查与更新标签译名"><span data-symbol="tags"></span>中文词库</a><a href="#covers-section" title="查看缓存空间与状态"><span data-symbol="layers"></span>封面缓存</a></nav>
         <div id="maintenance-status" class="maintenance-status" role="status" aria-live="polite">维护工具正在连接…</div>
         <div class="maintenance-panels">
         <section class="maintenance-card maintenance-section" id="cloud-sync-section" aria-labelledby="cloud-sync-title">
-          <div class="maintenance-heading"><div><h2 id="cloud-sync-title">上传收藏数与在线同步</h2><p>共享大家最近采集的作品收藏数和评分人数；断网时继续使用本地资料。</p></div></div>
-          <label class="maintenance-field" for="cloud-sync-endpoint">同步服务地址</label>
-          <div class="maintenance-path-row"><input id="cloud-sync-endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="HTTPS 同步服务根地址"></div>
-          <label class="maintenance-field" for="cloud-sync-name">上传者昵称（选填，最多 40 个字符）</label>
-          <div class="maintenance-path-row"><input id="cloud-sync-name" type="text" maxlength="40" autocomplete="off" placeholder="不填写时，后台显示无昵称"></div>
-          <p class="field-hint">点击「保存同步设置」后，昵称在下次打开时仍保留。开启上传后同步到后台「上传来源」；修改昵称沿用原来源及审核状态，作品的原采集者信息保留。</p>
-          <div id="cloud-upload-guide" class="cloud-upload-guide" hidden role="region" aria-labelledby="cloud-upload-guide-title">
-            <strong id="cloud-upload-guide-title">上传并分享资料库中的收藏数</strong>
-            <p>以后从「资料库维护 → 在线同步」就能找到这里。上传和下载首次默认关闭，可按需要单独勾选。上传需确认下方公开分享范围并保存；已保存的选择会在下次打开时保留。新来源先待审核，通过后供大家同步使用。</p>
-            <button id="cloud-upload-guide-done" class="button secondary" type="button">我知道了</button>
+          <div class="maintenance-heading"><div><h2 id="cloud-sync-title">在线同步</h2></div></div>
+          <p id="sync-error" role="alert" class="maintenance-feedback" hidden></p>
+          <div id="subscribe-view" hidden>
+            <div class="sync-summary"><strong id="sync-version"></strong><span id="sync-size"></span></div>
+            <p id="sync-notice" class="field-hint" hidden></p>
+            <div id="sync-meter" hidden>
+              <div class="sync-summary"><strong id="sync-step"></strong><output id="sync-percent"></output></div>
+              <progress id="sync-bar" aria-labelledby="sync-step"></progress>
+              <p class="field-hint" id="cloud-sync-progress"></p>
+            </div>
+            <p class="maintenance-feedback" id="cloud-sync-message" role="status"></p>
+            <div class="maintenance-actions">
+              <button class="button secondary" id="sync-check">检查更新</button>
+              <button class="button primary" id="cloud-sync-now">立即同步</button>
+              <button class="button secondary" id="sync-pause" hidden>暂停</button>
+              <button class="button secondary" id="sync-cancel" hidden>取消同步</button>
+            </div>
+            <p class="field-hint" id="cloud-sync-last"></p>
+            <form id="sync-options">
+              <label class="maintenance-field" for="cloud-sync-endpoint">订阅地址</label>
+              <div class="maintenance-path-row"><input id="cloud-sync-endpoint" name="endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="HTTPS 地址 # 发布公钥"></div>
+              <label class="checkbox"><input name="check" type="checkbox">启动时和日常自动检查更新</label>
+              <label class="checkbox"><input name="automatic" type="checkbox">发现更新后自动下载并合并</label>
+              <label class="checkbox"><input name="failures" type="checkbox">同步本地缺失的失败记录，采集时沿用</label>
+              <div class="maintenance-actions"><button class="button secondary" id="cloud-sync-save">保存同步设置</button></div>
+            </form>
           </div>
-          <label class="checkbox"><input id="cloud-sync-upload" type="checkbox" disabled>自动上传资料库中的全部成功收藏数记录和评分人数</label>
-          <label class="checkbox"><input id="cloud-sync-enabled" type="checkbox" disabled>自动下载公共数据（可单独开启，完成后每 15 分钟检查）</label>
-          <p class="field-hint">上传和下载首次默认不勾选；修改后点击保存，重启会保留已保存的选择。上传需确认公开分享范围后启用，无需贡献码。客户端自动登记来源，新来源提交后先由维护者审核；可信来源的异常变化也需审核。</p>
-          <p class="field-hint" id="cloud-sync-source-state">首次上传时自动登记来源。</p>
-          <label class="checkbox"><input id="cloud-sync-consent" type="checkbox">我同意公开分享资料库中的全部成功收藏数记录，包括自己、他人及采集者未知的记录；公开字段为作品 ID、收藏数、同次采集的评分人数、原抓取时间、来源、原采集者 ID 和昵称。</label>
-          <p class="field-hint">上传保留原采集者信息，未知采集者仍显示未知；只提交有成功收藏数的记录。上传不包含阅读状态、黑名单、搜索记录、Cookie、作品标题、作品访问令牌、日志或整个资料库。上传身份自动保存在本地个人资料中，关闭上传仍可下载。</p>
-          <div class="maintenance-actions"><button class="button primary" id="cloud-sync-save" disabled>保存同步设置</button><button class="button secondary" id="cloud-sync-now" disabled>立即同步</button></div>
-          <p class="maintenance-feedback" id="cloud-sync-message" role="status">正在读取同步设置…</p>
-          <p class="field-hint" id="cloud-sync-progress"></p>
-          <details class="inline-help"><summary>同步计数、审核与更新间隔</summary><p class="field-hint">「服务器已确认」包含公开接受、待审核、保留已有和云端免上传确认，不等于公共作品总数。「云端已有，免上传」只检查公开数据，不扣日上传条数。本机采集时间比公共快照晚不足服务器设定的间隔时免上传，达到间隔才提交；新版服务默认 14 天，管理员可调整，0 天恢复有更新就提交。新作品与仅待审核、已撤回的记录仍正常提交。新来源与异常数据通过审核后才可供其他用户下载。间隔越长，公共收藏数更新越慢。</p></details>
-          <p class="field-hint" id="cloud-sync-last"></p>
-          <details class="favorites-merge-guide"><summary>在线同步如何合并</summary><p>公共库采用已接受的最新抓取快照，收藏数可能正常减少；同一抓取时间保留先接受的公共快照。下载时按抓取时间合并，本地更晚的快照保留，同时间采用公共快照。收藏数和评分人数作为同一份快照更新；公共快照缺少评分人数时显示未知，避免与旧评分人数混算。较新的本地失败记录及个人阅读状态保留。</p><p>首次同步分批下载全量，之后只下载变更；大量上传或下载会自动分批续传。新来源、异常上涨、下跌或归零进入云端待审核，通过后才能共享。管理员恢复历史或撤回错误快照时，客户端会纠正仍在使用的云端值，并保留更新的自采记录。此功能与手动 JSON 导入的原合并规则分别工作，原文件格式和 Discussion 分享继续可用。开启前可先使用下方备份功能保存资料。</p></details>
+          <div id="publish-view" hidden>
+            <div class="sync-summary"><strong id="publish-version"></strong><span id="publish-bandwidth"></span></div>
+            <p id="publish-traffic" class="field-hint"></p>
+            <p id="publish-preview" class="field-hint"></p>
+            <p class="maintenance-feedback" id="publish-message" role="status"></p>
+            <div class="maintenance-actions">
+              <button class="button primary" id="publish-now">立即发布</button>
+              <button class="button secondary" id="publish-preview-button">刷新待发布统计</button>
+              <a class="button secondary" id="publish-import" href="#favorites-section">上传本地数据</a>
+            </div>
+            <form id="publish-options">
+              <div class="maintenance-row">
+                <label class="checkbox"><input name="enabled" type="checkbox">开放公共下载</label>
+                <label class="checkbox"><input name="automatic" type="checkbox">每日自动发布</label>
+                <label>北京时间 <input name="at" type="time" required></label>
+              </div>
+              <label class="maintenance-field" for="publish-notice">同步公告</label>
+              <div class="maintenance-path-row"><input name="notice" type="text" id="publish-notice" maxlength="500"></div>
+              <div class="network-grid">
+                <label>全站限速 (Mbps)<input name="mbps" type="number" min="1" max="100000" required></label>
+                <label>单 IP 限速 (KB/s)<input name="speed" type="number" min="1" max="100000" required></label>
+                <label>全站并发下载数<input name="slots" type="number" min="1" max="100000" required></label>
+                <label>单 IP 并发下载数<input name="per_ip" type="number" min="1" max="100000" required></label>
+                <label>单 IP 每日额度 (MB)<input name="daily" type="number" min="1" max="100000" required></label>
+                <label>单 IP 每分钟检查次数<input name="checks" type="number" min="1" max="100000" required></label>
+                <label>每月下载预算 (GB)<input name="budget" type="number" min="1" max="100000" required></label>
+                <label>月度预警 (GB)<input name="warn" type="number" min="1" max="100000" required></label>
+              </div>
+              <div class="maintenance-actions"><button class="button secondary">保存发布设置</button></div>
+            </form>
+            <h3>发布历史</h3>
+            <div id="publish-history"></div>
+            <details class="inline-help"><summary>发布公钥</summary><code id="publish-key"></code></details>
+          </div>
+          <p class="maintenance-feedback" id="sync-action" role="status">正在读取同步设置…</p>
         </section>
         <section class="maintenance-card maintenance-section" id="network-section" aria-labelledby="network-title">
           <div class="maintenance-heading"><div><h2 id="network-title">网络代理</h2><p>为采集、封面、在线同步、词库和客户端更新设置连接方式。</p></div></div>
@@ -130,13 +169,11 @@
               <thead><tr><th scope="col">导入记录的情况</th><th scope="col">程序如何处理</th></tr></thead>
               <tbody>
                 <tr><th scope="row">本地还没有成功收藏数</th><td>直接新增，收藏数为 0 也可新增；保留原抓取时间、源站和采集者。</td></tr>
-                <tr><th scope="row">自己的数据<br><span>采集者 ID 与我的 ID 相同</span></th><td>须同时满足：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖；任一条件不满足就保留本地记录。</td></tr>
-                <tr><th scope="row">他人的数据<br><span>采集者 ID 非空且与我的 ID 不同</span></th><td>只要<strong>收藏数更大</strong>就覆盖，<strong>不比较抓取时间</strong>；时间相同或更旧也可以。</td></tr>
-                <tr><th scope="row">采集者未知的旧数据</th><td>沿用原规则：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖。</td></tr>
+                <tr><th scope="row">已有成功记录</th><td>仅在<strong>采集时间更晚</strong>时更新；无论采集者是谁、收藏数增加或减少，时间相同均保留本地记录。</td></tr>
               </tbody>
             </table>
-            <p><strong>已有记录的收藏数相同或减少时，一律保留本地记录。</strong>接受覆盖时，收藏数、原抓取时间、源站和原采集者一起替换；不会改成导入时间，也不会归到导入者名下。</p>
-            <p><strong>失败记录按时间合并：</strong>仅在失败时间晚于合并后保留的成功记录，且晚于已有失败记录时新增或更新；同时间保留已有结果。失败不会删除成功收藏数，曾成功后刷新失败的作品继续保留上次数值。原抓取时间和失败时间均不会改为导入时间，不会导入对方的任务队列或自动重试。</p><p class="favorites-rule-example">例如：本地收藏数为 100，导入的是更早抓取的 120。来自他人时会更新为 120；来自自己或未知采集者时会保留 100。即使本地原记录也是这位他人采集的，仍以「我的 ID」判断。</p>
+            <p>接受覆盖时，收藏数、原抓取时间、源站和原采集者一起替换；离线文件不含评分人数，保留本地已有评分人数。</p>
+            <p><strong>失败记录按时间合并：</strong>仅在失败时间晚于合并后保留的成功记录，且晚于已有失败记录时新增或更新；同时间保留已有结果。失败不会删除成功收藏数，曾成功后刷新失败的作品继续保留上次数值。原抓取时间和失败时间均不会改为导入时间，不会导入对方的任务队列或自动重试。</p>
             <p>检查文件只显示预计结果。确认合并后，程序暂停采集并自动备份，再按当时的数据执行上述规则。重复导入同一文件不会新增重复作品；阅读状态、黑名单和采集队列保留。</p>
           </section></details>
           <div id="favorites-preview" class="prepared-import" hidden>

@@ -246,7 +246,7 @@ class ClientUpdater:
 
     @staticmethod
     def _guide_url(state):
-        return UPLOAD_GUIDE_URL if version_tuple(APP_VERSION) >= (1,1,16) and state.get("cloud_upload_guide_seen") is not True else ""
+        return UPLOAD_GUIDE_URL if (1,1,16) <= version_tuple(APP_VERSION) < (1,5,0) and state.get("cloud_upload_guide_seen") is not True else ""
 
     def info(self):
         with self._notes_lock:

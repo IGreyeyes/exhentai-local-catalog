@@ -179,7 +179,7 @@ class FailureTransferTests(unittest.TestCase):
         successes=[self.success(2,200,100,str(uuid4()))]
         failures=[self.failure(2,200)]
         first=merge_snapshot(self.store.path,successes,failures)
-        self.assertEqual((first['updated'],first['failures']['added']),(1,1))
+        self.assertEqual((first['updated'],first['failures']['added']),(0,0))
         before_success=self.rows('favorites')
         before_failed=self.rows('collection_failures')
         second=merge_snapshot(self.store.path,successes,failures)

@@ -105,17 +105,19 @@ class FavoriteTransferTests(unittest.TestCase):
         incoming = [self.item(1, 101, 101), self.item(2, 99, 101), self.item(3, 100, 101), self.item(4, 200, 100), self.item(5, 200, 99), self.item(6, 0, 90), self.item(7, 1, 101), self.item(999, 20, 80)]
         before = self.rows()
         summary = preview_snapshot(self.store.path, self.catalog, incoming)
-        self.assertEqual(summary, {"total": 8, "added": 2, "updated": 2, "kept": 4, "kept_older_or_equal_time": 2, "kept_count_not_increased": 2, "missing_catalog": 1, "own_records": 0, "other_records": 0, "unknown_records": 8, "failures":{"total":0,"added":0,"updated":0,"kept":0,"kept_newer_success":0,"kept_newer_or_equal_failure":0}})
+        self.assertEqual(summary, {"total": 8, "added": 2, "updated": 4, "kept": 2, "kept_older_or_equal_time": 2, "kept_count_not_increased": 0, "missing_catalog": 1, "own_records": 0, "other_records": 0, "unknown_records": 8, "failures":{"total":0,"added":0,"updated":0,"kept":0,"kept_newer_success":0,"kept_newer_or_equal_failure":0}})
         self.assertEqual(self.rows(), before)
         result = merge_snapshot(self.store.path, incoming)
         self.assertEqual(result["added"], 2)
-        self.assertEqual(result["updated"], 2)
+        self.assertEqual(result["updated"], 4)
         after = self.rows()
         self.assertEqual(after[1], self.item(1, 101, 101))
         self.assertEqual(after[6], self.item(6, 0, 90))
         self.assertEqual(after[7], self.item(7, 1, 101))
         self.assertEqual(after[999], self.item(999, 20, 80))
-        for gid in (2, 3, 4, 5):
+        self.assertEqual(after[2], incoming[1])
+        self.assertEqual(after[3], incoming[2])
+        for gid in (4, 5):
             self.assertEqual(after[gid], before[gid])
 
     def test_duplicate_import_is_idempotent_and_does_not_advance_timestamp(self):
@@ -158,7 +160,7 @@ class FavoriteTransferTests(unittest.TestCase):
                 db.execute("UPDATE collection_failures SET failed_at=? WHERE gid=?", (failed_at, gid))
         merge_snapshot(self.store.path, [self.item(1, 20, 200), self.item(2, 20, 200), self.item(3, 10, 200)])
         with self.store.connection() as db:
-            self.assertEqual([row[0] for row in db.execute("SELECT gid FROM collection_failures ORDER BY gid")], [2, 3])
+            self.assertEqual([row[0] for row in db.execute("SELECT gid FROM collection_failures ORDER BY gid")], [2])
             self.assertEqual(tuple(db.execute("SELECT state,opened_count FROM record_status WHERE gid=1").fetchone()), ("watched", 1))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks WHERE job_id=7").fetchone()[0], 1)
         self.assertEqual(self.store.get_tag_blacklist(), ["language:english"])
@@ -334,12 +336,12 @@ class FavoriteTransferTests(unittest.TestCase):
                     gid += 1
                     self.save(gid, collector_id=own_id, collector_name="本地昵称")
                     records.append(self.item(gid, count, checked_at, collector_id=collector_id))
-                    if count > 100 and (collector_id == other_id or checked_at > 100):
+                    if checked_at > 100:
                         accepted.add(gid)
         before = self.rows()
         preview = preview_snapshot(self.store.path, self.catalog, records)
         self.assertEqual((preview["own_records"], preview["other_records"], preview["unknown_records"]), (9, 9, 9))
-        self.assertEqual((preview["updated"], preview["kept"]), (5, 22))
+        self.assertEqual((preview["updated"], preview["kept"]), (9, 18))
         result = merge_snapshot(self.store.path, records)
         self.assertEqual({key: value for key, value in preview.items() if key != "missing_catalog"}, result)
         after = self.rows()
@@ -347,28 +349,27 @@ class FavoriteTransferTests(unittest.TestCase):
             with self.subTest(gid=record["gid"]):
                 self.assertEqual(after[record["gid"]], record if record["gid"] in accepted else before[record["gid"]])
 
-    def test_rule_uses_my_current_id_not_existing_records_author(self):
+    def test_older_is_kept_out_regardless_of_author(self):
         own_id = self.store.collector_identity()["collector_id"]
         other_id = str(uuid4())
         self.save(1, 10, 100, other_id, "用户乙")
-        # Even if both snapshots are from B, B differs from my current identity.
         result = merge_snapshot(self.store.path, [self.item(1, 20, 90, collector_id=other_id, collector_name="用户乙")])
-        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["updated"], 0)
         result = merge_snapshot(self.store.path, [self.item(1, 30, 80, collector_id=own_id)])
         self.assertEqual(result["kept"], 1)
-        self.assertEqual(self.rows()[1]["checked_at"], 90)
+        self.assertEqual(self.rows()[1]["checked_at"], 100)
 
     def test_import_reexport_keeps_original_author_and_local_fetch_sets_own_identity(self):
         other = FavoriteStore(self.data / "other.sqlite3")
         identity = other.set_collector_name("用户乙")
-        with patch("favorites.time.time", return_value=10):
+        with patch("favorites.time.time", return_value=110):
             other.save(1, 200, "e-hentai.org")
         self.save(1, 100, 100)
         raw, _ = export_snapshot(other.path)
         result = self.engine.import_favorites(self.prepare(raw)["id"])
         self.assertEqual(result["summary"]["updated"], 1)
         raw, _ = export_snapshot(self.store.path)
-        self.assertEqual(parse_snapshot(raw)["records"], [self.item(1, 200, 10, **identity)])
+        self.assertEqual(parse_snapshot(raw)["records"], [self.item(1, 200, 110, **identity)])
         displayed = Catalog(self.catalog).recorded({})["items"][0]
         self.assertEqual((displayed["collector_id"], displayed["collector_name"]), (identity["collector_id"], "用户乙"))
         with patch("favorites.time.time", return_value=150):

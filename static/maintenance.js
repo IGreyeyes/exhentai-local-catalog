@@ -124,7 +124,7 @@
       for(const [id,key] of [["favorites-total","total"],["favorites-added","added"],["favorites-updated","updated"],["favorites-kept","kept"]])ui(id).textContent=number(summary[key]);
       const failures=summary.failures||{};
       for(const [id,key] of [["favorites-failed-total","total"],["favorites-failed-added","added"],["favorites-failed-updated","updated"],["favorites-failed-kept","kept"]])ui(id).textContent=number(failures[key]);
-      ui("favorites-preview-detail").textContent=`采集者：我的记录 ${number(summary.own_records)} 条，他人的记录 ${number(summary.other_records)} 条，未知采集者 ${number(summary.unknown_records)} 条。保留现有：${number(summary.kept_older_or_equal_time)} 条自己的或未知采集者记录抓取时间相同或更旧，${number(summary.kept_count_not_increased)} 条收藏数未增加。失败记录跳过：${number(failures.kept_newer_success)} 条已有同时或较新的成功结果，${number(failures.kept_newer_or_equal_failure)} 条已有同时或较新的失败记录。${summary.missing_catalog?`其中 ${number(summary.missing_catalog)} 个作品在当前目录暂缺，成功和失败记录仍按作品 ID 保存，可在「已记录」查看；以后更新目录会自动匹配标题和标签。`:""} 正式合并会按当时数据重新判断，以最终结果为准。`;
+      ui("favorites-preview-detail").textContent=`采集者：我的记录 ${number(summary.own_records)} 条，他人的记录 ${number(summary.other_records)} 条，未知采集者 ${number(summary.unknown_records)} 条。保留现有：${number(summary.kept_older_or_equal_time)} 条记录采集时间相同或更旧。失败记录跳过：${number(failures.kept_newer_success)} 条已有同时或较新的成功结果，${number(failures.kept_newer_or_equal_failure)} 条已有同时或较新的失败记录。${summary.missing_catalog?`其中 ${number(summary.missing_catalog)} 个作品在当前目录暂缺，成功和失败记录仍按作品 ID 保存，可在「已记录」查看；以后更新目录会自动匹配标题和标签。`:""} 正式合并会按当时数据重新判断，以最终结果为准。`;
     }
     const task=favoritesTask();
     if(favoritesLocalMessage)renderFavoritesFeedback(favoritesLocalMessage);

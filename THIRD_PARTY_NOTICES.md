@@ -22,6 +22,8 @@ Windows 桌面版额外包含 Python 运行环境、[pywebview](https://github.c
 
 内嵌网页使用 Microsoft Edge WebView2 SDK 的运行组件；WebView2 Evergreen Runtime 由系统或用户通过微软官方下载页安装，适用微软相关许可。程序包不包含作品数据库、译文数据库、个人资料或登录信息。
 
+在线同步使用 PyNaCl（Apache-2.0，包含 ISC 许可的 libsodium）校验 Ed25519 签名，随包提供许可文件。
+
 ## Lucide 0.468.0
 
 https://lucide.dev/

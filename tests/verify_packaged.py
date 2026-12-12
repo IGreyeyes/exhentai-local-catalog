@@ -19,6 +19,9 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 from test_desktop import make_library
 from client_version import APP_VERSION
+from favorites import FavoriteStore
+from nacl.signing import SigningKey
+from sync_publisher import Publisher, DEFAULTS
 
 
 def verify(program_directory=None):
@@ -123,21 +126,17 @@ def verify(program_directory=None):
                         raise AssertionError("Packaged download guide or merge feedback is missing")
             report["cover_retry"] = "retry API, script and all three page controls included"
             cloud = get("/api/cloud-sync")
-            if cloud["enabled"] or cloud["upload_enabled"] or cloud["source_id"]:
-                raise AssertionError("Packaged cloud sync must start disabled without credentials")
-            if cloud["download_enabled"] or cloud["configured"]:
-                raise AssertionError("Fresh client should wait for explicit sync settings")
-            if cloud.get("session_upload_processed") != 0 or cloud.get("next_sync_at") is not None:
-                raise AssertionError("Packaged sync progress or scheduling status is missing")
+            if cloud["admin"] or not cloud["check"] or cloud["automatic"] or "upload_enabled" in cloud:
+                raise AssertionError("Fresh client must check only and never offer uploads")
             with opener.open(base+"/cloud-sync.js",timeout=10) as response:
-                if response.status != 200 or b"/api/cloud-sync/" not in response.read():
+                if response.status != 200 or b"cloud-sync/" not in response.read():
                     raise AssertionError("Packaged cloud sync UI script is missing")
             with opener.open(base+"/maintenance",timeout=10) as response:
                 maintenance=response.read()
-                if b'id="cloud-sync-source-state"' not in maintenance:
+                if b'id="sync-bar"' not in maintenance:
                     raise AssertionError("Packaged sync progress display is missing")
                 if maintenance.index(b'id="cloud-sync-section"')>maintenance.index(b'id="backup-section"'):
-                    raise AssertionError("Upload section must appear above backups")
+                    raise AssertionError("Subscription section must appear above backups")
             with opener.open(base+"/contact",timeout=10) as response:
                 contact=response.read()
                 if b'id="contact-qq-qr"' not in contact or b'1127148424' not in contact:
@@ -262,6 +261,27 @@ def verify(program_directory=None):
             with closing(sqlite3.connect(Path(imported['backup']['path'])/'data/favorites.sqlite3')) as db:
                 if db.execute('SELECT COUNT(*) FROM favorites WHERE gid=999').fetchone()[0] != 0 or db.execute('SELECT favorite_count FROM favorites WHERE gid=1').fetchone()[0] != 123:
                     raise AssertionError('Import backup must contain the original favorites before merging')
+            source = FavoriteStore(root/"fixture.sqlite3")
+            source.save(997, 555, "e-hentai.org", 33)
+            publisher = Publisher(root/"publication", lambda:source, SigningKey.generate())
+            try:
+                publisher.start("publish")
+                publisher.worker.join(10)
+                publisher.configure(dict(DEFAULTS, enabled=True))
+                endpoint = f"http://127.0.0.1:{publisher.downloads.http.server_port}#"+publisher.status()["public_key"]
+                post("/api/cloud-sync/settings",dict(endpoint=endpoint,check=True,automatic=False,failures=True),token)
+                post("/api/cloud-sync/now",{},token)
+                deadline = time.monotonic()+20
+                while time.monotonic() < deadline:
+                    state=get("/api/cloud-sync")
+                    if not state["running"]:
+                        break
+                    time.sleep(.1)
+                if state["phase"]!="done" or state["local"]["added"]!=1:
+                    raise AssertionError(state["message"])
+                report["subscription"]="signed mock publication downloaded, verified and merged by packaged executable"
+            finally:
+                publisher.close()
             stop = Request(base + "/api/shutdown", data=b"", headers={"X-Local-Token":runtime["token"]}, method="POST")
             with opener.open(stop, timeout=10) as response:
                 json.load(response)
@@ -271,6 +291,8 @@ def verify(program_directory=None):
                 if db.execute('SELECT COUNT(*) FROM gallery').fetchone()[0]!=3:
                     raise AssertionError('Packaged catalog update was not saved')
             with closing(sqlite3.connect(root / "data" / "favorites.sqlite3")) as db:
+                if db.execute("SELECT favorite_count,rating_count FROM favorites JOIN rating_counts USING(gid) WHERE gid=997").fetchone() != (555,33):
+                    raise AssertionError("Verified subscription was not persisted")
                 if db.execute("PRAGMA quick_check").fetchone()[0] != "ok" or db.execute("SELECT favorite_count FROM favorites WHERE gid=1").fetchone()[0] != 123 or db.execute("SELECT state FROM record_status WHERE gid=1").fetchone()[0] != "watched":
                     raise AssertionError("Personal records changed")
                 if db.execute('SELECT favorite_count,checked_at FROM favorites WHERE gid=999').fetchone() != (456,1712345678):

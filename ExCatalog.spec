@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_data_files
 project = Path(SPECPATH)
 desktop_data = collect_data_files("webview", includes=["lib/**/*", "js/**/*"])
 license_data = []
-for package in ("pywebview", "pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools", "typing_extensions", "pycparser", "pyinstaller"):
+for package in ("pywebview", "pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools", "typing_extensions", "pycparser", "pyinstaller", "PyNaCl"):
     metadata = distribution(package)
     for entry in metadata.files or []:
         if "license" in str(entry).lower() or str(entry).lower().endswith("copying.txt"):

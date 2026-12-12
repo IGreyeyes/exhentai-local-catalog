@@ -5,7 +5,7 @@
 ## 开发环境
 
 - Windows 桌面开发与打包使用 Windows x64、Python 3.14 和 Windows Python 启动器；Linux 服务器端使用 Python 3.14 运行源码浏览器服务。
-- 浏览器版只需 Python 标准库；桌面和构建依赖使用 `requirements-desktop.txt`。
+- 本地浏览依赖 Python 标准库，订阅验签和发布另需 PyNaCl；桌面和构建依赖使用 `requirements-desktop.txt`。
 - 桌面运行需 WebView2。源码与 exe 共用业务逻辑，资源与个人资料路径由 `runtime_paths.py` 管理。
 - 修改和测试时使用临时资料库；维护现有资料前先通过应用内备份保存副本。
 
@@ -95,13 +95,28 @@ flowchart TD
 
 ## 构建桌面发布包
 
-在线同步的服务端部署资料位于 `cloudflare/`，仅需 Cloudflare 浏览器后台；普通用户直接使用客户端设置。客户端自动上传凭证绑定具体上传来源，存于本地个人资料库的 app_settings；凭证不得进入状态接口、身份导出、源码或发布包。v2 起按历史事件重放，cloud_applied 保存被云端覆盖前的本地快照。开发使用临时资料库和模拟同步服务，禁止在真实资料库或生产 D1 中上传测试数据。
+### 只读同步与 Ubuntu 部署（v1.5.0 起）
 
-v1.1.19 使用 v3 同步接口。上传从当前 favorites 全表生成 cloud_upload_snapshots，按与 cloud_upload_ack 的完整快照差异提交，不筛选原采集者 ID。每轮刷新队列，删除已从资料库移除的快照，保留新导入、他人和未知采集者的信息；rating_count 只配对相同 checked_at 和 source。cloud_self_snapshots 继续仅保留真正自采的数据，服务于纠正事件的恢复，不作为全库上传过滤条件。服务器按上传凭证的来源进行限额、审核、封禁及历史归属，原采集者作为记录内容独立验证；未知采集者须为空 ID 和空昵称。v2 到 v3 保留旧游标和确认，同一 D1 结构无需迁移；旧客户端返回 HTTP 426，旧 Worker 的 v3 路径返回 404 时客户端提示部署最新版。
+普通用户不运行下载服务。使用 Python 3.14（含 `compression.zstd` 和 SQLite），在服务专用虚拟环境安装 `PyNaCl==1.6.2`。运行 `python -m unittest discover -s tests -p test_subscription.py` 进行临时库、回环模拟分发验证。旧版 cloudflare 目录及其测试仅供历史追溯，不部署，不从旧公共库导入。
 
-客户端同步测试：`py -3.14 -X utf8 -m unittest discover -s tests -p test_cloud_sync.py`。服务端使用 Node.js 自带的临时内存 SQLite 执行生产 SQL：`node --test tests/test_cloud_sync_worker.mjs`，无第三方依赖。`tests/visual_cloud_sync_server.py` 可启动隔离 UI 资料库，所有上传 / 下载由模拟服务处理。
+1. 先暂停采集、完成备份并核验可恢复性，停服。保留旧版程序、data、logs、backups、目录压缩包、私有代理、SSH 和 systemd 配置。更新程序源码和 static，核对客户端版本与上述依赖。订阅游标和纠正记录随资料库保存，无需人工 SQL。不要用新空库覆盖原库。
+2. 在服务器上使用 systemd-creds 和主机密钥加密一个新的 32 字节随机 Ed25519 种子，设置仅管理员可读并单独安全备份，勿写入仓库或发给用户。仅首次生成，例如以管理员执行 `openssl rand 32 | systemd-creds encrypt --name=sync.ed25519 - /etc/credstore.encrypted/sync.ed25519`。已有凭据切勿覆盖。需要支持加密凭据的 systemd，不能用明文文件代替。
+3. 在私有采集服务的 systemd 覆盖配置 [Service] 中添加 `LoadCredentialEncrypted=sync.ed25519:/etc/credstore.encrypted/sync.ed25519` 和 `Environment=EXCATALOG_PUBLISH_PORT=18766`。只在管理机配置。管理页面沿用本机回环和私有 SSH 转发，严禁把采集服务端口、资料库或发布目录映射到公网。
+4. daemon-reload 并重启服务，检查服务状态、资料条数、阅读状态和采集队列；按实际状态重填 Cookie 并验证，手动确认后才继续采集。打开「资料库维护 → 在线同步」查看发布管理。可用「上传本地数据」进入已有的文件检查、预览及确认合并流程，确认后返回发布。发布对象是当前服务器资料库全部成功记录和无成功值的失败项，失败项包括匹配链接的作品标识、尝试次数和通用类别。不会发送原始报错或身份信息。
+5. 首次发布后先保持公共下载关闭。使用单独的 HTTPS 站点，仅反代只读监听端口；覆盖客户端提供的 IP 头以正确限额。站点示例：
 
-v1.1.20 的上传确认按候选及公共快照 INSERT / UPSERT 的 `RETURNING gid` 行数计算，不能使用 D1 的 `meta.changes`，因为它可能包含历史和计数触发器的写入。服务端回归适配器以 SQLite `total_changes()` 差值模拟这种元数据，同时返回实际查询行；验证每批公开接受、待审核与保留之和等于提交记录数，以及持久写入后重试不重复入库。客户端继续严格校验数量，错误回执不保存确认，原队列可继续。
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:18766;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+}
+```
+
+6. 确认仅 /manifest 和 /packs/摘要 可下载，管理 API 均不可访问。开启下载并用临时客户端核对签名、下载和合并进度。订阅地址为 HTTPS 站点根地址、一个 # 和管理页显示的 64 位十六进制发布公钥，须通过可信途径发给用户。也可在客户端启动环境设置 EXCATALOG_SUBSCRIPTION。私钥不可外发。默认北京时间每天 04:00 发布，无变更不生成新版本；额外手动发布不影响定时任务。保留最近 7 个完整版本和 30 个增量；回退发布修订版本并暂停自动发布，需另行修正源库。同步流量预算按自然月、日限额按北京时间结算，只计本服务的数据包流量，不替代云厂商账单。
+7. 检查失败时关闭公网下载，停服，恢复旧程序、备份库和原 systemd 配置后重启核对。升级快照仅在完整性、服务、资料与队列检查成功且记录成功标记后，依照 ops/upgrade-backup-policy.json 使用 ops/retain-upgrade-backups.py --apply 保留最近一份完整受管快照；失败不轮换。
 
 v1.1.21 的可信候选批量审批由管理页一次确认后连续请求 `/v3/admin/pending/approve-trusted`。预览固定 max_id，按候选 id 推进 after，每批最多 5 条；每个 INSERT / DELETE 同时检查来源仍可信、候选 payload 和 checked_at 与本批读取值一致，并按公共采集时间保留较新记录。删除的过时候选与新公开数分别以 RETURNING 行计数，审计和写入同批事务完成。页面可停止后续请求，错误后保留已完成批次；新增候选不进入原范围，跳过的改变记录可重新读取后处理。`tests/cloud_sync_fixture.mjs` 提供临时内存 D1 适配器，`tests/visual_trusted_pending.cjs` 验证真实管理 HTML、确认取消、正常完成、停止与失败后继续及小窗口，不访问生产服务。
 
@@ -280,7 +295,7 @@ exhentai/
 
 ## 开发与验证
 
-浏览器版与 Python 单元测试使用标准库；桌面版额外依赖 pywebview / Python.NET，固定版本见 `requirements-desktop.txt`。修改源码后重新启动相应入口，桌面发布包需要重新构建。
+同步及其单元测试需要 PyNaCl；桌面版额外依赖 pywebview / Python.NET，固定版本见 `requirements-desktop.txt`。修改源码后重新启动相应入口，桌面发布包需要重新构建。
 
 运行 Python 单元测试：
 

@@ -142,6 +142,9 @@ class CloudSync:
             self.thread.start()
 
     def _seed_self(self):
+        from cloud_upload_queue import initialize_upload_queue
+        with self.store_provider().connection() as db:
+            initialize_upload_queue(db)
         with self.gate, self.store_provider().connection() as db:
             if db.execute("SELECT 1 FROM app_settings WHERE key='cloud_self_seeded'").fetchone():
                 return

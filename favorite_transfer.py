@@ -37,7 +37,7 @@ FAILURE_REASONS = {
     "parse": "从分享文件导入：收藏数解析失败。",
     "unknown": "从分享文件导入：抓取失败。",
 }
-ACCEPT_UPDATE = "i.favorite_count>f.favorite_count AND (i.origin_kind='other' OR i.checked_at>f.checked_at)"
+ACCEPT_UPDATE = "i.checked_at>f.checked_at"
 
 
 def _unique_keys(pairs):
@@ -118,7 +118,7 @@ def portable_failure_reason(error):
     """Export a fixed category, never raw exceptions containing local access settings."""
     text = str(error or "").lower()
     for reason, label in FAILURE_REASONS.items():
-        if text == label.lower():
+        if text in (label.lower(), label.replace("从分享文件导入：", "在线同步：").lower()):
             return reason
     if any(word in text for word in ("cookie", "权限", "登录", "访问异常", "浏览器验证", "限流", "access denied", "forbidden", "http 403", "http 429")):
         return "access"
@@ -322,8 +322,8 @@ def _summary(db):
         SELECT COUNT(*),
                SUM(f.gid IS NULL),
                SUM(f.gid IS NOT NULL AND ({ACCEPT_UPDATE})),
-               SUM(f.gid IS NOT NULL AND i.origin_kind!='other' AND i.checked_at<=f.checked_at),
-               SUM(f.gid IS NOT NULL AND (i.origin_kind='other' OR i.checked_at>f.checked_at) AND i.favorite_count<=f.favorite_count),
+               SUM(f.gid IS NOT NULL AND i.checked_at<=f.checked_at),
+               0,
                SUM(i.origin_kind='own'),SUM(i.origin_kind='other'),SUM(i.origin_kind='unknown')
         FROM incoming_favorites AS i LEFT JOIN main.favorites AS f ON f.gid=i.gid
     """).fetchone()

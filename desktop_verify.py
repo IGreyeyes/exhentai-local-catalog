@@ -102,7 +102,6 @@ def verify_desktop(report_path, fixture_root=None):
     from initialize_catalog import initialize
     from client_version import APP_VERSION
     from unittest.mock import patch
-    from cloud_sync import CloudSync, FORMAT, VERSION
     from urllib.parse import parse_qs, urlsplit
     report_path = report_path.resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,35 +138,8 @@ def verify_desktop(report_path, fixture_root=None):
         (data / "tag-translations.json").write_text(json.dumps({"data":[{"namespace":"language","data":{"english":{"name":"英语"}}}]}), encoding="utf-8")
         before = hashlib.sha256(database.read_bytes()).hexdigest()
         session = DesktopSession(root)
-        cloud_submissions=[]
-        cloud_names=[]
-        cloud_public_snapshot=None
-        def mock_cloud(endpoint,path,payload=None,token=""):
-            if path=="/health":return {"version":VERSION,"max_upload_batch":50,"upload_preflight":True,"max_upload_check_batch":500,"public_correction_state":True,"upload_min_interval_days":14}
-            if path.startswith('/v3/upload-state?'):
-                dataset=parse_qs(urlsplit(path).query).get('dataset_id',[''])[0]
-                return {"version":VERSION,"dataset_id":"0"*32,"reset":dataset!="0"*32,"cursor":1,"until":1,"has_more":False,"corrections":[]}
-            if path=="/v3/upload-check":
-                return {"version":VERSION,"dataset_id":"0"*32,"source_id":"00000000-0000-4000-8000-000000000002","status":"review",
-                    "records":[{"gid":r["gid"],"skip":r["gid"]==1,"revision":1 if r["gid"]==1 else 0} for r in payload["records"]]}
-            if path=="/v3/register":
-                if "uploader_name" in payload:cloud_names.append(payload["uploader_name"])
-                return {"version":VERSION,"source_id":"00000000-0000-4000-8000-000000000002","status":"review"}
-            if payload is not None:
-                cloud_submissions.extend(dict(item) for item in payload["records"])
-                return {"version":VERSION,"accepted":0,"pending":len(payload["records"]),"kept":0}
-            after=int(parse_qs(urlsplit(path).query).get("after",["0"])[0])
-            return {"format":FORMAT,"version":VERSION,"dataset_id":"0"*32,
-                    "cursor":1,"until":1,"head":1,"has_more":False,
-                    "records":[] if after else [{"gid":1,"revision":1,"action":"snapshot","snapshot":cloud_public_snapshot}]}
-        class VerifiedCloudSync(CloudSync):
-            def __init__(self,*args,**kwargs):
-                kwargs["transport"]=mock_cloud
-                super().__init__(*args,**kwargs)
-        with patch("app.CloudSync",VerifiedCloudSync):
-            url = session.start(lambda message: None)
+        url = session.start(lambda message: None)
         session.server.catalog.favorites.save(1, 123, "exhentai.org", 30)
-        with session.server.catalog.favorites.connection() as db:cloud_public_snapshot=session.server.cloud_sync._read_snapshot(db,1)
         api = DesktopApi(session)
         startup_requests=[]
         def mock_release(request,timeout):
@@ -248,25 +220,8 @@ def verify_desktop(report_path, fixture_root=None):
                         result = promise("window.pywebview.api.client_info()")
                         if not result.get("show_notes"):
                             raise AssertionError("New version notes were not pending")
-                        guide_loaded=threading.Event()
-                        def guide_navigation():guide_loaded.set()
-                        window.events.loaded+=guide_navigation
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{const button=document.querySelector('#client-notes-read');if(button&&!button.disabled){clearInterval(timer);button.click();resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Read-notes button stayed disabled'));}},50);})")
-                        if not guide_loaded.wait(20):
-                            diagnostic=window.evaluate_js("({path:location.href,message:document.querySelector('#client-update-message')?.textContent,open:document.querySelector('#client-update-dialog')?.open,guide:!!document.querySelector('#cloud-upload-guide'),disabled:document.querySelector('#client-notes-read')?.disabled,handler:typeof document.querySelector('#client-notes-read')?.onclick})")
-                            raise TimeoutError("Reading notes did not navigate to upload guide: " + json.dumps(diagnostic,ensure_ascii=False))
-                        window.events.loaded-=guide_navigation
-                        guide=promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(async()=>{const section=document.querySelector('#cloud-sync-section'),save=document.querySelector('#cloud-sync-save');if(section&&save&&!save.disabled){const info=await window.pywebview.api.client_info();if(!info.upload_guide_url){clearInterval(timer);resolve({path:location.pathname,guide:!document.querySelector('#cloud-upload-guide').hidden,first:document.querySelector('.maintenance-card').id,upload:document.querySelector('#cloud-sync-upload').checked,download:document.querySelector('#cloud-sync-enabled').checked,consent:document.querySelector('#cloud-sync-consent').checked});return;}}if(++tries>120){clearInterval(timer);reject(new Error('Upload guide did not initialize'));}},50);})")
-                        if guide!={"path":"/maintenance","guide":True,"first":"cloud-sync-section","upload":False,"download":False,"consent":False}:
-                            raise AssertionError(guide)
-                        if session.server.cloud_sync.status()["enabled"]:
-                            raise AssertionError("Visiting the guide activated sharing before consent")
-                        report["checks"].append("read-notes action automatically navigates to top upload section; upload, download and consent start unchecked, guide persists as viewed")
-                        window.evaluate_js("document.querySelector('#cloud-upload-guide-done').click()")
-                        window.events.loaded.clear()
-                        window.load_url(url)
-                        if not window.events.loaded.wait(20):raise TimeoutError("Could not return from upload guide")
-                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#client-check-update')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Update controls did not reload'));}},50);})")
+                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(!document.querySelector('#client-update-dialog[open]')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Notes did not close'));}},50);})")
                         if promise("window.pywebview.api.client_info()").get("upload_guide_url"):
                             raise AssertionError("Completed upload guide was repeated")
                     else:
@@ -274,33 +229,10 @@ def verify_desktop(report_path, fixture_root=None):
                         if result.get("show_notes"):
                             raise AssertionError("Read notes were shown again after navigation")
                     if page == "/maintenance":
-                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{const button=document.querySelector('#cloud-sync-save');if(button&&!button.disabled){clearInterval(timer);resolve(true);}else if(++tries>150){clearInterval(timer);reject(new Error('Sync settings did not load'));}},50);})")
-                        saved=session.server.cloud_sync.status()
-                        if window.evaluate_js("document.querySelector('#cloud-sync-name').value") != saved["uploader_name"]:
-                            raise AssertionError("Saved uploader nickname was not rendered")
-                        choices=window.evaluate_js("({upload:document.querySelector('#cloud-sync-upload').checked,download:document.querySelector('#cloud-sync-enabled').checked})")
-                        if choices!={"upload":saved["upload_enabled"],"download":saved["download_enabled"]}:
-                            raise AssertionError("Saved sync choices were not rendered: " + json.dumps(choices))
-                        if not saved["configured"]:
-                            window.evaluate_js("const name=document.getElementById('cloud-sync-name');name.value='测试上传者';name.dispatchEvent(new Event('input'));['cloud-sync-upload','cloud-sync-enabled','cloud-sync-consent'].forEach(id=>{const input=document.getElementById(id);input.checked=true;input.dispatchEvent(new Event('input'));});document.getElementById('cloud-sync-save').click()")
-                            promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(async()=>{const state=await fetch('/api/cloud-sync').then(r=>r.json());if(state.configured&&state.upload_enabled&&state.download_enabled&&!state.busy){clearInterval(timer);resolve(true);}else if(++tries>200){clearInterval(timer);reject(new Error('Both sync choices did not save'));}},50);})")
-                            settings_loaded=threading.Event()
-                            def settings_navigation():settings_loaded.set()
-                            window.events.loaded+=settings_navigation
-                            window.load_url(url + "/maintenance?settings-view=1")
-                            if not settings_loaded.wait(20):raise TimeoutError("Saved sync settings did not reload")
-                            window.events.loaded-=settings_navigation
-                            promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{const button=document.querySelector('#cloud-sync-save');if(button&&!button.disabled){clearInterval(timer);resolve(true);}else if(++tries>150){clearInterval(timer);reject(new Error('Saved settings page did not initialize'));}},50);})")
-                            choices=window.evaluate_js("({upload:document.querySelector('#cloud-sync-upload').checked,download:document.querySelector('#cloud-sync-enabled').checked})")
-                            if choices!={"upload":True,"download":True}:raise AssertionError(choices)
-                            if window.evaluate_js("document.querySelector('#cloud-sync-name').value")!='测试上传者' or '测试上传者' not in cloud_names:
-                                raise AssertionError("Uploader nickname did not save, register and reload")
-                            report["checks"].append("both sync choices saved through GUI and remain checked after page reload")
-                        else:
-                            if choices!={"upload":True,"download":True}:raise AssertionError(choices)
-                            if saved["uploader_name"]!='测试上传者':raise AssertionError("Uploader nickname was lost after process restart")
-                            report["checks"].append("uploader nickname persists through GUI save, reload and a separate EXE process restart")
-                            report["checks"].append("new client process reopens saved upload and download choices as checked")
+                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#subscribe-view:not([hidden]) #sync-bar')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Sync controls missing'));}},50);})")
+                        if window.evaluate_js("!!document.querySelector('#cloud-sync-upload') || !document.querySelector('#publish-view').hidden"):
+                            raise AssertionError("Public client must not offer upload or administration")
+                        report["checks"].append("subscription progress and read-only controls in actual WebView2")
                     if page == "/":
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(!document.querySelector('#search-view').disabled){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Search view did not initialize'));}},50);})")
                         actual_view = window.evaluate_js("document.querySelector('#search-view').value")
@@ -421,27 +353,8 @@ def verify_desktop(report_path, fixture_root=None):
                 if not history_loaded.wait(20):raise TimeoutError("Could not return from release history")
                 window.events.loaded-=history_navigation
                 promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{const button=document.querySelector('#cloud-sync-save');if(button&&!button.disabled){clearInterval(timer);resolve(true);}else if(++tries>200){clearInterval(timer);reject(new Error('Maintenance did not reload'));}},50);})")
-                stage("mixed collector library upload")
-                other="00000000-0000-4000-8000-000000000002"
-                with session.server.catalog.favorites.connection() as db:
-                    db.execute("INSERT INTO favorites VALUES(2,100,?,'e-hentai.org',?,'测试原采集者')",(int(time.time()),other))
-                    db.execute("INSERT INTO favorites VALUES(3,100,?,'e-hentai.org','','')",(int(time.time()),))
-                session.server.cloud_sync.trigger()
-                mixed=promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(async()=>{const state=await fetch('/api/cloud-sync').then(r=>r.json());if(state.phase==='waiting'&&state.upload_total===3&&state.upload_confirmed===3&&state.upload_remaining===0&&document.querySelector('#cloud-sync-progress').textContent.includes('服务器已确认 3 条')){clearInterval(timer);resolve(state);return;}if(++tries>200){clearInterval(timer);reject(new Error('Mixed collector upload did not finish'));}},50);})")
-                foreign=next((item for item in reversed(cloud_submissions) if item['gid']==2),None)
-                unknown=next((item for item in reversed(cloud_submissions) if item['gid']==3),None)
-                if not foreign or foreign['collector_id']!=other or foreign['collector_name']!='测试原采集者' or not unknown or unknown['collector_id'] or unknown['collector_name']:
-                    raise AssertionError("Packaged upload did not preserve foreign and unknown attribution")
-                scope=window.evaluate_js("document.querySelector('label:has(#cloud-sync-upload)').textContent")
-                if mixed['upload_batch_size']!=50:raise AssertionError("Packaged client did not negotiate fifty-record batches")
-                if mixed['upload_skipped']!=1:raise AssertionError("Packaged client did not skip the public snapshot")
-                if mixed['upload_min_interval_days']!=14:raise AssertionError("Packaged client did not read the server update interval")
-                report["checks"].append("packaged client checks public versions and skips existing data without resending the full snapshot")
-                report["checks"].append("packaged client negotiates fifty-record uploads and uses the persistent queue index")
-                if '全部成功收藏数' not in scope:raise AssertionError("Packaged sharing scope is stale")
-                report["checks"].append("actual packaged GUI confirms own, foreign and unknown collector records, skips the public snapshot and uploads differences with original attribution")
-                with session.server.catalog.favorites.connection() as db:
-                    db.execute("DELETE FROM favorites WHERE gid IN (2,3)")
+                if not session.server.cloud_sync.status()["check"]:
+                    raise AssertionError("Subscription checks must default on for a configured service")
                 # Capture only this application-owned test page, never the user's desktop.
                 stage("screenshot")
                 capture_page(report_path.with_suffix(".png"))

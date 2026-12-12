@@ -1,85 +1,136 @@
-"use strict";
 (() => {
-  const ui=id=>document.getElementById(id);
-  let state=null, token="", requestBusy=false, edited=false, loaded=false, polling=false, localError="";
-  const fields=["cloud-sync-endpoint","cloud-sync-name","cloud-sync-enabled","cloud-sync-upload","cloud-sync-consent"];
-  const display=text=>ui("cloud-sync-message").textContent=text;
-  const guided=new URLSearchParams(location.search).get("upload-guide")==="1";
-  let guideAcknowledged=false,guideAcknowledging=false,guidePositioned=false;
-  async function acknowledgeGuide(){
-    if(!guided||!loaded||guideAcknowledged||guideAcknowledging||!window.pywebview?.api?.acknowledge_cloud_upload_guide)return;
-    if(document.querySelector('#client-update-dialog[open]'))return;
-    guideAcknowledging=true;
-    try{const value=await window.pywebview.api.acknowledge_cloud_upload_guide();if(!value.error)guideAcknowledged=true;}
-    finally{guideAcknowledging=false;}
+  const ui = id => document.getElementById(id);
+  const text = (id, value) => { ui(id).textContent = value; };
+  const num = value => value.toLocaleString("zh-CN");
+  const bytes = n => n >= 1048576 ? (n / 1048576).toFixed(2)+" MiB" : Math.ceil(n/1024)+" KiB";
+  const stamp = n => new Date(n*1000).toLocaleString("zh-CN",{timeZone:"Asia/Hong_Kong",hour12:false});
+  let admin=false, initialized=false, saving=false, token="", generation=0, busy=false;
+  function readForm(form) {
+    return Object.fromEntries(Array.from(form.querySelectorAll("[name]"), el => [
+      el.name, el.type==="checkbox" ? el.checked : el.type==="number" ? el.valueAsNumber : el.value.trim()
+    ]));
   }
-  if(guided){ui("cloud-upload-guide").hidden=false;ui("cloud-sync-section").classList.add("cloud-guide-active");}
-  ui("cloud-upload-guide-done").onclick=()=>{ui("cloud-upload-guide").hidden=true;history.replaceState(null,"",location.pathname+location.hash);window.dispatchEvent(new Event("catalog-upload-guide-done"));};
-  addEventListener("pywebviewready",acknowledgeGuide);
-  addEventListener("catalog-client-notes-read",acknowledgeGuide);
-  function controls(){
-    const blocked=!state||requestBusy||state.busy||!token;
-    ui("cloud-sync-save").disabled=blocked;
-    ui("cloud-sync-now").disabled=blocked||!state.enabled;
-    fields.forEach(id=>ui(id).disabled=requestBusy||Boolean(state?.busy));
-  }
-  function render(){
-    if(!loaded||!edited){
-      ui("cloud-sync-endpoint").value=state.endpoint;
-      ui("cloud-sync-name").value=state.uploader_name||"";
-      ui("cloud-sync-enabled").checked=state.download_enabled;
-      ui("cloud-sync-upload").checked=state.upload_enabled;
-      ui("cloud-sync-consent").checked=state.upload_enabled;
-      loaded=true;
+  function fill(form, values) {
+    for (const el of form.querySelectorAll("[name]")) {
+      if (el.type==="checkbox") el.checked=values[el.name];
+      else el.value=values[el.name];
     }
-    const labels={review:"新来源：提交待审核",trusted:"可信来源：正常变化自动入库",blocked:"来源已封禁",unregistered:"首次上传时自动登记"};
-    ui("cloud-sync-source-state").textContent=(labels[state.source_status]||"待登记")+(state.source_id?" · 来源编号："+state.source_id:"");
-    display(localError||state.message);
-    const progress=[];
-    if(state.upload_enabled&&typeof state.upload_batch_size==="number")progress.push(`每批最多 ${state.upload_batch_size} 条`);
-    if(typeof state.upload_total==="number")progress.push(`资料库可提交 ${state.upload_total.toLocaleString("zh-CN")} 条`);
-    if(typeof state.upload_confirmed==="number")progress.push(`服务器已确认 ${state.upload_confirmed.toLocaleString("zh-CN")} 条`);
-    if(typeof state.upload_skipped==="number")progress.push(`云端已有，免上传 ${state.upload_skipped.toLocaleString("zh-CN")} 条`);
-    if(typeof state.upload_min_interval_days==="number")progress.push(`公共更新间隔 ${state.upload_min_interval_days} 天`);
-    if(state.upload_preflight_enabled&&typeof state.session_preflight_checked==="number")progress.push(`本次运行累计检查 ${state.session_preflight_checked.toLocaleString("zh-CN")} 条摘要`);
-    if(typeof state.session_upload_processed==="number")progress.push(`本次运行累计提交 ${state.session_upload_processed.toLocaleString("zh-CN")} 条快照`);
-    if(typeof state.session_download_received==="number")progress.push(`本次运行累计接收 ${state.session_download_received.toLocaleString("zh-CN")} 条公共快照`);
-    if(typeof state.upload_remaining==="number")progress.push(`待上传 ${state.upload_remaining.toLocaleString("zh-CN")} 条`);
-    if(state.upload_retry_at)progress.push(`上传重试：${new Date(state.upload_retry_at*1000).toLocaleString("zh-CN",{timeZone:"Asia/Hong_Kong"})}（UTC+8）`);
-    if(state.next_sync_at)progress.push(`${state.phase==="continuing"?"下一批":state.phase==="retrying"?"下次重试":"下次检查"}：${new Date(state.next_sync_at*1000).toLocaleTimeString("zh-CN",{timeZone:"Asia/Hong_Kong"})}（UTC+8）`);
-    ui("cloud-sync-progress").textContent=progress.join(" · ");
-    ui("cloud-sync-last").textContent=state.last_success?"最近完成同步："+new Date(state.last_success*1000).toLocaleString("zh-CN",{timeZone:"Asia/Hong_Kong"})+"（UTC+8） · 刷新搜索或已记录页面查看同步结果。":"尚未完成在线同步。";
-    controls();
-    if(guided){if(!guidePositioned){ui("cloud-sync-section").scrollIntoView({block:"start"});guidePositioned=true;}acknowledgeGuide().catch(()=>{});}
   }
-  async function refresh(){
-    if(polling||requestBusy)return;
-    polling=true;
-    try{
-      const response=await fetch("/api/cloud-sync");
-      const value=await response.json();if(!response.ok)throw Error(value.error||"无法读取同步状态。");
-      state=value;render();
-    }catch(error){display("在线同步未连接："+(error.message==="Failed to fetch"?"请确认本地服务正在运行。":error.message));}
-    finally{polling=false;}
+  function renderClient(s) {
+    const form=ui("sync-options"), local=s.local, remote=s.remote;
+    if (!initialized) fill(form,s);
+    text("sync-version",remote ? "公共数据 #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" :
+      s.endpoint ? "公共收藏数" : "未设置订阅地址");
+    text("sync-size",remote ? stamp(remote.time)+(remote.size ? " · "+(remote.delta?"增量包 ":"完整包 ")+bytes(remote.size) : "") : "");
+    ui("sync-notice").hidden=!remote?.notice;
+    text("sync-notice",remote?.notice||"");
+    text("cloud-sync-last",local.time ? "上次同步 #"+local.version+" · "+stamp(local.time)+" · 新增 "+num(local.added)+
+      " · 更新 "+num(local.updated)+" · 补充失败记录 "+num(local.failed)+" · 跳过 "+num(local.skipped) : "尚未完成同步");
+    const paused=s.phase==="paused", canStop=s.running && s.phase!=="committing";
+    ui("sync-meter").hidden=!(s.running || paused || s.phase==="done");
+    const bar=ui("sync-bar"), merge=s.phase==="merge";
+    const measured=s.total>0 && (merge || ["download","waiting","done"].includes(s.phase) || paused);
+    const percent=measured ? Math.floor(s.done*100/s.total) : 0;
+    if (measured) { bar.max=s.total; bar.value=s.done; } else bar.removeAttribute("value");
+    text("sync-step",s.message);
+    text("sync-percent",measured ? percent+"%" : "");
+    let detail="";
+    if (merge) detail=num(s.done)+" / "+num(s.total)+" 条";
+    else if (measured && s.phase!=="done") {
+      detail=bytes(s.done)+" / "+bytes(s.total);
+      if (s.speed && !paused) detail+=" · "+bytes(s.speed)+"/s · 预计剩余 "+Math.ceil((s.total-s.done)/s.speed)+" 秒";
+    }
+    text("cloud-sync-progress",detail);
+    ui("cloud-sync-message").hidden=!ui("sync-meter").hidden || !s.message;
+    text("cloud-sync-message",s.message);
+    for (const el of form.elements) el.disabled=s.running;
+    ui("sync-pause").hidden=!canStop || !["download","waiting"].includes(s.phase);
+    ui("sync-cancel").hidden=!canStop;
+    ui("sync-check").disabled=ui("cloud-sync-now").disabled=s.running || !s.endpoint;
+    text("cloud-sync-now",paused?"继续同步":"立即同步");
   }
-  async function action(name,payload={}){
-    if(requestBusy)return;
-    requestBusy=true;localError="";controls();display("正在保存操作…");
-    try{
-      const response=await fetch("/api/cloud-sync/"+name,{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:JSON.stringify(payload)});
-      const value=await response.json();if(!response.ok)throw Error(value.error||"操作未完成。");
-      state=value;edited=false;
-      render();
-    }catch(error){localError=error.message==="Failed to fetch"?"无法连接本地服务，请刷新后重试。":error.message;display(localError);}
-    finally{requestBusy=false;controls();}
+  function renderAdmin(s) {
+    const current=s.history[0], u=s.usage, c=s.config;
+    if (!initialized) fill(ui("publish-options"), c);
+    text("publish-version",(c.enabled?"开放下载":"已关闭下载")+" · "+(current?"#"+current.version+" · "+num(current.successes)+" 条成功 · "+num(current.failures)+" 条失败":"尚未发布"));
+    text("publish-bandwidth",u.active+" / "+c.slots+" 个下载 · "+(u.speed*8/1e6).toFixed(2)+" / "+c.mbps+" Mbps");
+    text("publish-traffic","今日 "+u.hits+" 次请求 · "+bytes(u.day)+" · 本月 "+(u.month/1e9).toFixed(2)+" / "+c.budget+" GB"+
+      (u.month>=c.warn*1e9?" · 已达到流量预警线":""));
+    text("publish-message",s.message+(s.running?" "+num(s.processed)+" 条":""));
+    text("publish-key",s.public_key);
+    text("publish-preview",s.preview?"待发布：成功 "+num(s.preview.successes)+" · 失败 "+num(s.preview.failures)+" · 撤回 "+num(s.preview.removed):"");
+    ui("publish-now").disabled=ui("publish-preview-button").disabled=s.running;
+    const history=ui("publish-history");
+    const key=s.history.map(item=>item.version).join(",")+s.running;
+    if (key===history.dataset.key) return;
+    history.dataset.key=key;
+    history.replaceChildren();
+    for (const item of s.history) {
+      const row=document.createElement("div");
+      row.className="sync-summary";
+      row.textContent="#"+item.version+" · "+stamp(item.time)+" · "+({publish:"手动",auto:"自动",rollback:"回退"})[item.mode]+" · "+bytes(item.bytes);
+      if (item!==current) {
+        const b=document.createElement("button");
+        b.className="button secondary";
+        b.textContent="回退";
+        b.disabled=s.running;
+        b.onclick=()=>confirm("重新发布第 "+item.version+" 版并暂停自动发布？不会修改服务器资料库。")
+          ? action("rollback",{version:item.version}) : text("sync-action","已取消回退。");
+        row.append(b);
+      }
+      history.append(row);
+    }
   }
-  fields.forEach(id=>ui(id).addEventListener("input",()=>{edited=true;localError="";}));
-  ui("cloud-sync-save").onclick=()=>action("settings",{
-    uploader_name:ui("cloud-sync-name").value.trim(),
-    endpoint:ui("cloud-sync-endpoint").value.trim(),download_enabled:ui("cloud-sync-enabled").checked,
-    upload_enabled:ui("cloud-sync-upload").checked,consent:ui("cloud-sync-consent").checked,
-  });
-  ui("cloud-sync-now").onclick=()=>action("now");
-  (async()=>{try{const response=await fetch("/api/status");if(!response.ok)throw Error();token=(await response.json()).action_token||"";await refresh();}catch{display("同步设置未连接，请重启本地服务后刷新。");}})();
-  setInterval(refresh,3000);
+  async function api(path, payload) {
+    const response=await fetch("/api/"+path,payload ? {method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:JSON.stringify(payload)} : {});
+    const value=await response.json();
+    if (!response.ok) throw Object.assign(new Error(value.error||"请求失败。"),{confirmed:true});
+    return value;
+  }
+  function render(s) {
+    busy=s.running;
+    ui("sync-error").hidden=true;
+    if (admin) renderAdmin(s); else renderClient(s);
+    if (!initialized) text("sync-action","");
+    initialized=true;
+  }
+  async function poll() {
+    const seq=generation;
+    try {
+      if (!token) token=(await api("status")).action_token;
+      let s=await api(admin?"publish":"cloud-sync");
+      if (s.publish_error) throw new Error(s.publish_error);
+      if (s.admin) { admin=true; s=await api("publish"); }
+      if (seq!==generation || saving) return;
+      ui("subscribe-view").hidden=admin;
+      ui("publish-view").hidden=!admin;
+      text("cloud-sync-title",admin?"同步发布管理":"在线同步");
+      render(s);
+    } catch(error) {
+      ui("sync-error").hidden=false;
+      text("sync-error","无法核对当前状态："+error.message);
+    } finally { setTimeout(poll,busy?400:2000); }
+  }
+  async function action(name,payload={}) {
+    if (saving) return;
+    generation++;
+    saving=true;
+    text("sync-action","正在提交…");
+    try {
+      const s=await api((admin?"publish/":"cloud-sync/")+name,payload);
+      render(s);
+      text("sync-action",name==="settings"?(admin?"发布设置已保存。":"同步设置已保存。"):"");
+    } catch(error) {
+      text("sync-action",error.confirmed?error.message:"操作结果暂无法确认，请核对状态。");
+    } finally { saving=false; }
+  }
+  for (const form of [ui("publish-options"),ui("sync-options")]) form.onsubmit=e=>{
+    e.preventDefault();
+    const data=readForm(form);
+    if (!admin && data.automatic && !data.check) return text("sync-action","自动下载需要开启自动检查。");
+    action("settings",data);
+  };
+  for (const [id,name] of Object.entries({"sync-check":"check","cloud-sync-now":"now","sync-pause":"pause","sync-cancel":"cancel",
+    "publish-now":"publish","publish-preview-button":"preview"})) ui(id).onclick=()=>action(name);
+  poll();
 })();

@@ -158,3 +158,16 @@
   .prepared-import,.maintenance-warning,.maintenance-stop-confirm {padding:12px}
 }
 @media(max-width:400px){.maintenance-tabs {grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+#cloud-sync-section [hidden] { display:none !important }
+.sync-summary { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:8px 0; font-variant-numeric:tabular-nums }
+#sync-meter { padding-block:8px }
+#sync-bar { display:block; width:100%; height:12px; accent-color:var(--accent,#138264) }
+#sync-percent { font-weight:700 }
+#cloud-sync-progress { min-height:1.5em; font-variant-numeric:tabular-nums }
+#cloud-sync-section form { margin-top:16px; padding-block:12px; border-top:1px solid var(--line,#84939855) }
+#cloud-sync-section .checkbox { margin:10px 0 }
+#publish-key, #sync-notice { overflow-wrap:anywhere }
+#sync-action:empty, #publish-preview:empty { display:none }
+#publish-options input { max-width:100% }
+#sync-error { color:var(--danger,#be4351) }

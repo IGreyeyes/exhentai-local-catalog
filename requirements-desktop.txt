@@ -1,4 +1,5 @@
-# Desktop runtime and reproducible Windows packaging tools. Browser mode stays standard-library only.
+# Desktop runtime and reproducible Windows packaging tools.
+PyNaCl==1.6.2
 pywebview==6.2.1
 pythonnet==3.2.0
 pyinstaller==6.22.3

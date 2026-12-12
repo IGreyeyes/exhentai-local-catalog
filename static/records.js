@@ -4,7 +4,7 @@
   const recordCategory=window.galleryCards.categoryFilter($("record-category"));
   const number=value=>Number(value||0).toLocaleString("zh-CN");
   const views=["minimal","compact","extended","thumbnails"];
-  let view="extended",legacyView=null,viewSaveQueue=Promise.resolve(),viewSaveRevision=0;
+  let view="thumbnails",legacyView=null,viewSaveQueue=Promise.resolve(),viewSaveRevision=0;
   try{
     const saved=localStorage.getItem("records-view");
     if(saved==="minimal-tags"){view="minimal";legacyView=view;localStorage.setItem("records-view",view);}
@@ -168,7 +168,9 @@
       }
       for(const [value,change] of Object.entries(saved.state_changes))current.summary.states[value]+=change;
       renderOverview();savedFeedback(`已保存 ${number(saved.updated)} 条阅读状态。`);
-    }catch(failure){error(failure.message);}
+      if (current.items.some(i=>i.collection_status==="marked"&&i.reading_state==="none")) await load(current.page,false);
+      return saved;
+    }catch(failure){error(failure.message);return {error:failure.message};}
     finally{
       gids.forEach(gid=>pendingStates.delete(gid));actionBusy=pendingStates.size>0;updateCards();
       if(focused?.isConnected&&document.activeElement===document.body)focused.focus({preventScroll:true});
@@ -185,6 +187,7 @@
   }
   function renderOverview(){
     const {summary}=current;
+    window.shelf?.counts(summary);
     const overview=[{value:"all",label:"全部记录",count:summary.total},{value:"none",label:"未分类",count:summary.states.none},{value:"planned",label:"待看",count:summary.states.planned},{value:"reading",label:"在看",count:summary.states.reading},{value:"watched",label:"看过",count:summary.states.watched},{value:"ignored",label:"不看",count:summary.states.ignored},{opened:"yes",label:"已点开",count:summary.opened},{opened:"no",label:"从未点开",count:summary.total-summary.opened}];
     $("record-state-overview").replaceChildren(...overview.map(item=>{const active=item.opened?$("record-opened").value===item.opened:item.value==="all"?$("record-state").value==="all"&&$("record-opened").value==="all":$("record-state").value===item.value;const button=node("button",`state-summary-button${active?" active":""}`);button.type="button";button.append(node("span","",item.label),node("strong","",number(item.count)));button.onclick=()=>{if(item.opened)$("record-opened").value=item.opened;else if(item.value==="all"){$("record-state").value="all";$("record-opened").value="all";}else $("record-state").value=item.value;load();};return button;}));
   }
@@ -257,7 +260,7 @@
       const detail=blocked?`已屏蔽 ${blocked} 个标签 · `:"";
       const missing=blocked&&data.summary.missing_metadata?"。缺少目录信息的记录无法按标签屏蔽。":"";
       filterFeedback(sameIncluded&&sameExcluded?`${detail}筛选出 ${number(data.total)} 条记录${missing}`:"标签已调整，待筛选。");
-      $("record-action-feedback").textContent="点击爱心标记看过，点击划线圆圈标记不看；再次点击取消。";
+      $("record-action-feedback").textContent="";
       const url="/records?"+params;
       if(updateHistory&&location.pathname+location.search!==url)history.pushState(null,"",url);
     }catch(failure){
@@ -301,8 +304,8 @@
     try{localStorage.setItem("records-view",view);}catch(failure){}
     if(current&&!loading)render();$("record-view").disabled=true;
     viewSaveQueue=viewSaveQueue.then(()=>post("view",{view:chosen})).then(()=>{
-      error();
-    }).catch(failure=>error(`显示方式已切换，但尚未保存到本地资料库：${failure.message}。请重新选择后再退出。`)).finally(()=>{if(revision===viewSaveRevision)$("record-view").disabled=false;});
+      error();window.shelf?.viewFeedback("已保存显示方式");
+    }).catch(failure=>{window.shelf?.viewFeedback("未能确认保存");error(`显示方式已切换，但尚未保存到本地资料库：${failure.message}。请重新选择后再退出。`)}).finally(()=>{if(revision===viewSaveRevision)$("record-view").disabled=false;});
   };
   window.addEventListener("popstate",restore);
   (async()=>{

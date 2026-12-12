@@ -1,0 +1,309 @@
+"use strict";
+(() => {
+  const byId=id=>document.getElementById(id);
+  const root=document.documentElement;
+  const make=(tag,cls="",text="")=>{
+    const el=document.createElement(tag);
+    el.className=cls;el.textContent=text;return el;
+  };
+  // WebView2 can defer load indefinitely for external SVG <use> in a hidden window.
+  fetch("/icons.svg").then(r=>r.text()).then(xml=>{
+    const sprite=new DOMParser().parseFromString(xml,"image/svg+xml").documentElement;
+    if(sprite.localName!=="svg")throw Error();
+    sprite.setAttribute("width","0");sprite.setAttribute("height","0");
+    sprite.setAttribute("aria-hidden","true");sprite.classList.add("shelf-symbols");
+    document.body.prepend(document.importNode(sprite,true));
+  }).catch(()=>{document.querySelector(".topbar").append(make("small","","工具图标未加载，请刷新。"))});
+  function icon(name){
+    const ns="http://www.w3.org/2000/svg";
+    const svg=document.createElementNS(ns,"svg"),use=document.createElementNS(ns,"use");
+    svg.setAttribute("class","glyph "+name);
+    svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("aria-hidden","true");
+    use.setAttribute("href","#i-"+name);svg.append(use);return svg;
+  }
+  function tool(name,label,click){
+    const b=make("button","icon-tool");
+    b.type="button";b.title=label;b.setAttribute("aria-label",label);
+    b.append(icon(name));b.onclick=click;return b;
+  }
+  function drawer(title){
+    const panel=make("dialog","side-drawer");
+    const bar=make("div","drawer-header"),body=make("div","drawer-body");
+    panel.setAttribute("aria-label",title);
+    bar.append(make("h2","",title),tool("x","关闭",()=>panel.close()));
+    panel.append(bar,body);document.body.append(panel);
+    panel.addEventListener("click",e=>{if(e.target===panel&&e.clientX<panel.getBoundingClientRect().left)panel.close()});
+    return {panel,bar,body};
+  }
+
+  const sidebar=document.querySelector(".sidebar"),topbar=document.querySelector(".topbar");
+  const railTitle=sidebar.querySelector(".brand");
+  railTitle.innerHTML='<svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M3 6.8C3 4.7 4.7 3 6.8 3H32l-4.8 7.4H11.3v4h14.1l-4.2 6.5h-9.9v4.6H31L26.2 33H6.8C4.7 33 3 31.3 3 29.2Z"/><path fill="currentColor" opacity=".53" d="M29.7 14.4 34 14.4 29.8 20.9 25.5 20.9Z"/></svg><strong>ExCatalog</strong>';
+  const links=[...sidebar.querySelectorAll(".nav-item")];
+  const glyphs=["search","library-big","cloud-download","database","globe","history","circle-help"];
+  links.forEach((a,i)=>a.querySelector("span")?.replaceWith(icon(glyphs[i])));
+  sidebar.querySelector(".nav-caption").textContent="资料库";
+  const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
+  const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};
+  const reading=make("div","rail-states");
+  reading.append(make("div","nav-caption","阅读状态"));
+  const stateLinks={};
+  for(const [key,name] of Object.entries(stateNames)){
+    const link=make("a","nav-item",name);
+    link.href="/records?state="+key;link.prepend(icon(stateIcons[key]));
+    link.append(make("small"));reading.append(link);stateLinks[key]=link;
+  }
+  const recordsLink=sidebar.querySelector('a[href="/records"]');
+  recordsLink?.append(make("small"));
+  const maintenance=sidebar.querySelector('a[href="/maintenance"]');
+  maintenance.before(reading,make("div","nav-caption tools-caption","工具"));
+  sidebar.querySelector(".nav-caption-secondary")?.remove();
+  const railStatus=make("a","rail-status");
+  railStatus.href="/#collector-panel";
+  sidebar.append(railStatus);
+  function counts(summary){
+    for(const [key,link] of Object.entries(stateLinks)){
+      link.lastChild.textContent=summary.states[key].toLocaleString();
+    }
+    recordsLink.lastChild.textContent=summary.total.toLocaleString();
+    const selected=byId("record-state")?.value;
+    if(selected){
+      for(const [key,link] of Object.entries({...stateLinks,all:recordsLink})){
+        const active=key===(stateLinks[selected]?selected:"all");
+        link.classList.toggle("selected",active);
+        if(active)link.setAttribute("aria-current","page");else link.removeAttribute("aria-current");
+      }
+    }
+  }
+  function progress(job,label){
+    const line=make("div","rail-line");
+    line.append(icon("cloud-download"),"采集进度",make("small","",job?label:"空闲"));
+    railStatus.replaceChildren(line);
+    if(job?.total){
+      const meter=make("progress"),summary=make("div","rail-line");
+      meter.max=job.total;meter.value=job.cached+job.succeeded+job.failed;
+      meter.setAttribute("aria-label","采集进度");
+      summary.append(meter.value.toLocaleString()+" / "+meter.max.toLocaleString(),make("span","",Math.floor(meter.position*100)+"%"));
+      railStatus.append(meter,summary);
+    }
+  }
+  progress(null);
+  const mobile=matchMedia("(max-width:760px)");
+  const veil=make("div","nav-veil");document.body.append(veil);
+  function hideNav(){document.body.classList.remove("show-nav")}
+  veil.onclick=hideNav;
+  sidebar.addEventListener("click",hideNav);
+  topbar.prepend(tool("panel-left","切换导航",()=>document.body.classList.toggle(mobile.matches?"show-nav":"hide-nav")));
+  document.querySelectorAll("[data-symbol]").forEach(n=>n.append(icon(n.dataset.symbol)));
+  const tools=make("div","shelf-tools");
+  const theme=tool("moon","深色模式",()=>{prefs.dark=!prefs.dark;applyPrefs(true)});
+  const settings=drawer("显示设置");
+  const prefResult=make("p","pref-result");
+  prefResult.setAttribute("role","status");
+  const sizes=make("div","shelf-switch");
+  const prefs={size:1,dark:false,pages:true,quick:true};
+  try{Object.assign(prefs,JSON.parse(localStorage.getItem("catalog-display")))}catch{}
+  function applyPrefs(save=false){
+    root.classList.toggle("dark",prefs.dark);
+    root.classList.toggle("hide-pages",!prefs.pages);
+    root.classList.toggle("hide-quick",!prefs.quick);
+    root.dataset.size=prefs.size;
+    theme.replaceChildren(icon(prefs.dark?"sun":"moon"));
+    theme.title=prefs.dark?"浅色模式":"深色模式";theme.setAttribute("aria-label",theme.title);
+    [...sizes.children].forEach((b,i)=>b.setAttribute("aria-pressed",String(i===prefs.size)));
+    if(!save)return;
+    try{localStorage.setItem("catalog-display",JSON.stringify(prefs));prefResult.textContent="显示设置已保存"}
+    catch{prefResult.textContent="仅本页生效，无法保存到浏览器。";theme.title=prefResult.textContent}
+  }
+  for(const [i,name] of ["小","标准","大"].entries()){
+    const b=make("button","",name);
+    b.onclick=()=>{prefs.size=i;applyPrefs(true)};sizes.append(b);
+  }
+  settings.body.append(make("h3","","封面大小"),sizes);
+  for(const [key,title] of [["pages","显示封面页数"],["quick","显示常用标签"]]){
+    const label=make("label","display-option",title),input=make("input");
+    input.type="checkbox";input.checked=prefs[key];
+    input.onchange=()=>{prefs[key]=input.checked;applyPrefs(true)};
+    label.append(input);settings.body.append(label);
+  }
+  settings.body.append(prefResult);
+  tools.append(theme,tool("settings","显示设置",()=>settings.panel.showModal()));
+  topbar.append(tools);applyPrefs();
+
+  const collector=byId("collector-panel");
+  function route(){
+    if(!collector)return;
+    hideNav();
+    const active=location.hash==="#collector-panel";
+    document.body.classList.toggle("collecting-page",active);
+    topbar.querySelector("strong").textContent=active?"收藏数采集":"标签搜索";
+    for(const a of links.slice(0,3)){
+      const current=active?a.classList.contains("nav-collector"):a.getAttribute("href")==="/";
+      a.classList.toggle("selected",current);
+      if(current)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current");
+    }
+    if(active)collector.open=true;
+  }
+  if(collector){
+    const searchLink=sidebar.querySelector('a.nav-item[href="/"]');
+    let savedY=0;
+    function switchTo(active){
+      hideNav();
+      if(active===document.body.classList.contains("collecting-page"))return;
+      if(active)savedY=scrollY;
+      history.pushState(null,"",location.pathname+location.search+(active?"#collector-panel":""));
+      route();scrollTo(0,active?0:savedY);
+    }
+    for(const a of [searchLink,railStatus,...document.querySelectorAll('.nav-collector, a[href="#collector-panel"]')]){
+      a.addEventListener("click",e=>{
+        if(e.ctrlKey||e.metaKey||e.shiftKey)return;
+        e.stopImmediatePropagation();e.preventDefault();switchTo(a!==searchLink);
+      },true);
+    }
+    collector.querySelector("summary").onclick=e=>e.preventDefault();
+    addEventListener("hashchange",route);
+    addEventListener("popstate",route);route();
+  }else{
+    async function poll(){
+      if(!document.hidden&&!window.catalogStopped){
+        try{
+          const r=await fetch("/api/collector");
+          if(!r.ok)throw Error();
+          const {job}=await r.json();
+          progress(job,({paused:"已暂停",running:"采集中",completed:"已完成",failed:"失败",stopped:"已结束"})[job?.state]||"查看任务");
+        }catch{railStatus.textContent="采集进度暂不可用"}
+      }
+      setTimeout(poll,15000);
+    }
+    poll();
+  }
+
+  const view=byId("search-view")||byId("record-view"),feedback=make("span","view-feedback");
+  feedback.setAttribute("role","status");
+  function viewFeedback(text){feedback.textContent=text}
+  if(view){
+    const switcher=make("div","shelf-switch");
+    const sync=()=>[...switcher.children].forEach(b=>{
+      b.setAttribute("aria-pressed",String(b.value===view.value));b.disabled=view.disabled;
+    });
+    for(const [mode,name] of [["thumbnails","layout-grid"],["extended","panels-top-left"],["compact","list"],["minimal","rows-3"]]){
+      const b=tool(name,[...view.options].find(o=>o.value===mode).textContent,()=>{
+        if(view.value===mode)return;
+        view.value=mode;viewFeedback("正在保存…");view.dispatchEvent(new Event("change"));sync();
+      });
+      b.value=mode;switcher.append(b);
+    }
+    new MutationObserver(sync).observe(view,{attributes:true,attributeFilter:["disabled"]});
+    const label=view.closest("label");label.hidden=true;label.after(switcher,feedback);sync();
+  }
+  const cards=new WeakMap();
+  const details=drawer("作品详情");
+  const counter=make("span","detail-index");
+  let activeCard;
+  const previous=tool("chevron-left","上一部",()=>move(-1));
+  const next=tool("chevron-right","下一部",()=>move(1));
+  details.bar.lastChild.before(counter,previous,next);
+  function move(direction){
+    const target=direction<0?activeCard.previousElementSibling:activeCard.nextElementSibling;
+    if(cards.has(target))show(target);
+  }
+  document.addEventListener("keydown",e=>{
+    if(e.key==="Escape")hideNav();
+    if(!details.panel.open||e.altKey||e.ctrlKey||e.metaKey)return;
+    if(e.key==="ArrowLeft")move(-1);
+    if(e.key==="ArrowRight")move(1);
+  });
+  function mark(card,item,busy=false){
+    const b=card.querySelector(".book-mark");
+    if(!b)return;
+    b.disabled=busy;b.dataset.state=item.reading_state;
+    b.title="阅读状态："+(stateNames[item.reading_state]||"未分类");
+    b.setAttribute("aria-label",b.title);
+    b.replaceChildren(icon(stateIcons[item.reading_state]||"bookmark"));
+  }
+  function show(card){
+    const {item,options}=cards.get(card);
+    activeCard=card;
+    const siblings=[...card.parentElement.children];
+    counter.textContent=(siblings.indexOf(card)+1)+" / "+siblings.length;
+    previous.disabled=!card.previousElementSibling;next.disabled=!card.nextElementSibling;
+    const works=window.galleryCards.render(item,{...options,detail:true,view:"extended",recordControls:false,onSelect:null,
+      onTag:t=>{details.panel.close();options.onTag(t)}});
+    const states=make("div","detail-states"),status=make("p","reading-result");
+    status.setAttribute("role","status");
+    function update(){
+      for(const button of states.children)button.setAttribute("aria-pressed",String(button.value===item.reading_state));
+      status.textContent=stateNames[item.reading_state]?"已标记为「"+stateNames[item.reading_state]+"」":"未分类";
+    }
+    for(const [state,name] of Object.entries(stateNames)){
+      const button=tool(stateIcons[state],name,async()=>{
+        const value=state===item.reading_state?"none":state;
+        for(const b of states.children)b.disabled=true;
+        status.textContent="正在保存阅读状态…";
+        try{
+          const result=await options.onState([item.gid],value);
+          if(!result||result.error)throw new Error(result?.error||"状态暂无法确认，请刷新后核对。");
+          item.reading_state=result.state;
+          update();mark(card,item);
+          if(value==="none")status.textContent="已取消阅读标记";
+        }catch(err){status.textContent=err instanceof TypeError?"连接中断，保存结果暂无法确认。":err.message}
+        finally{for(const b of states.children)b.disabled=false}
+      });
+      button.value=state;button.append(name);states.append(button);
+    }
+    update();
+    const head=works.querySelector(".saved-card-head");
+    head.querySelector(".saved-id")?.before(make("span","",item.collection_status==="marked"?"仅阅读标记":""));
+    const intro=make("div","detail-intro");
+    const cover=works.querySelector(".saved-cover"),info=works.querySelector(".saved-content");
+    const tags=works.querySelector(".saved-tag-section");
+    const count=works.querySelector(".saved-count");
+    const footer=works.querySelector(".saved-card-footer");
+    intro.append(cover,info);
+    details.body.replaceChildren(intro,count,make("h3","","阅读状态"),states,status,tags,footer);
+    if(!details.panel.open)details.panel.showModal();
+    details.panel.scrollTop=0;
+  }
+  function decorate(card,item,options){
+    cards.set(card,{item,options});
+    const cover=card.querySelector(".saved-cover");
+    if(cover){
+      const img=cover.querySelector("img");
+      const opener=tool("book-open","查看作品详情",()=>show(card));
+      opener.replaceChildren(img);opener.className="cover-opener";
+      cover.prepend(opener);
+    }
+    const b=tool("bookmark","阅读状态",()=>show(card));b.classList.add("book-mark");
+    if(options.view!=="thumbnails"){
+      card.querySelector(".saved-card-head").append(b);
+      mark(card,item);return;
+    }
+    card.classList.add("book-tile");
+    const title=card.querySelector(".saved-title");
+    const pick=card.querySelector(".record-select");
+    const help=card.querySelector('a[href*="catalog-section"]');
+    if(item.filecount!=null){
+      const pages=make("span","page-count",item.filecount+"P");
+      pages.prepend(icon("layers"));cover.append(pages);
+    }
+    if(pick)cover.append(pick);
+    if(item.collection_status==="failed"||!item.metadata_available||item.removed||item.replaced||item.expunged){
+      cover.append(make("span","book-warning",!item.metadata_available?"缺少目录":item.collection_status==="failed"?"抓取失败":item.replaced?"旧版本":"已移除 / 隐藏"));
+    }
+    const metrics=make("div","book-metrics"),ratio=item.favorite_rating;
+    function figure(glyph,value,tip){
+      const m=make("span","",value);
+      m.title=tip;m.setAttribute("aria-label",tip);m.prepend(icon(glyph));metrics.append(m);
+    }
+    figure("star",item.rating==null?"未知":Number(item.rating).toFixed(2),"平均评分");
+    figure("heart",item.favorite_count?.toLocaleString()??"未知","已记录收藏数");
+    figure("trending-up",ratio?.state==="rated"?Number(ratio.value).toFixed(1):"未知",card.querySelector(".saved-ratio").title);
+    const indicator=metrics.lastChild, rating=card.querySelector(".saved-ratio");
+    indicator.setAttribute("aria-label",rating.textContent);
+    indicator.title=rating.textContent+" · "+rating.title;
+    card.replaceChildren(cover,title,b,metrics);
+    if(help)card.append(help);
+    mark(card,item,options.recordBusy);
+  }
+  window.shelf={decorate,mark,progress,counts,viewFeedback};
+})();

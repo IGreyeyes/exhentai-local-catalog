@@ -17,6 +17,7 @@
     const state=item.reading_state||"none",badge=card.querySelector(".reading-badge"),opened=card.querySelector(".opened-badge");
     if(badge){badge.className=`reading-badge reading-${state}`;badge.textContent=stateNames[state];}
     if(opened)opened.textContent=item.opened_count?`已点开 ${number(item.opened_count)} 次`:"从未点开";
+    window.shelf?.mark(card,item,busy);
     const controls=card.querySelector(".saved-reading-controls");
     if(!controls)return;
     controls.setAttribute("aria-busy",String(busy));
@@ -188,7 +189,9 @@
       if(link){const open=node("a","","查看源站 ↗");open.href=link;open.target="_blank";open.rel="noopener noreferrer";trackLink(open,item);actions.append(open);}footer.append(actions);
       card.append(footer);if(options.recordControls)updateRecord(card,item,options.recordBusy);return card;
     }
-    return recordCard(item);
+    const card=recordCard(item);
+    if(!options.detail)window.shelf?.decorate(card,item,options);
+    return card;
   }
   function categoryFilter(container,label="作品类型"){
     const picker=node("details","category-picker"),summary=node("summary"),panel=node("div","category-picker-panel");

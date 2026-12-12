@@ -86,6 +86,7 @@ class SearchSelection:
     categories: tuple
     use_blacklist: bool
     tag_mode: str = "and"
+    minimum_rating: float = 0
 
 
 def normalized_tag(value):
@@ -175,7 +176,7 @@ class Catalog:
             raise ValueError("标签数量或长度超出限制。")
         return {"labels": self.translations.labels(tags)}
 
-    def build_filter(self, db, tags, title, include_inactive, categories, excluded_tags=(), tag_mode="and"):
+    def build_filter(self, db, tags, title, include_inactive, categories, excluded_tags=(), tag_mode="and", minimum_rating=0):
         clauses, params, resolved = [], [], []
         for name in tags:
             row = db.execute("SELECT id, name FROM tag WHERE name = ?", (name,)).fetchone()
@@ -213,6 +214,9 @@ class Catalog:
             placeholders = ",".join("?" for _ in categories)
             clauses.append(f"g.category IN ({placeholders})")
             params.extend(categories)
+        if minimum_rating:
+            clauses.append("g.rating >= ?")
+            params.append(minimum_rating)
         return " AND ".join(clauses) or "1", tuple(params)
 
     @lru_cache(maxsize=128)
@@ -250,7 +254,24 @@ class Catalog:
         if len(raw_categories) > 12 or any(not isinstance(value, str) or len(value) > 40 for value in raw_categories):
             raise ValueError("无效的作品分类。")
         categories = tuple(sorted(set(value for value in raw_categories if value)))
-        return SearchSelection(tags, excluded, explicit_excluded, blacklist, title, include_inactive, categories, use_blacklist, tag_mode)
+        minimum = float(query.get("min_rating", ["0"])[0])
+        if not 0 <= minimum <= 5:
+            raise ValueError("最低评分须在 0 到 5 之间。")
+        return SearchSelection(tags, excluded, explicit_excluded, blacklist, title, include_inactive, categories, use_blacklist, tag_mode, minimum)
+
+    def preview_count(self, query):
+        selection = self.selection(query)
+        if not self.slots.acquire(timeout=2):
+            raise TimeoutError("正在处理其他查询，请稍后重试。")
+        try:
+            with self.connection() as db:
+                where, params = self.build_filter(
+                    db, selection.tags, selection.title, selection.include_inactive, selection.categories,
+                    selection.excluded_tags, selection.tag_mode, selection.minimum_rating,
+                )
+            return {"total": self.count(where, params)}
+        finally:
+            self.slots.release()
 
     def preferences(self):
         tags = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags)
@@ -314,6 +335,11 @@ class Catalog:
                     UNION ALL
                     SELECT e.gid,NULL,NULL,NULL,'','',e.source,e.failed_at,'failed',e.failed_at,e.error,e.attempts,e.job_id,e.token
                     FROM collected.collection_failures AS e WHERE NOT EXISTS(SELECT 1 FROM collected.favorites AS f WHERE f.gid=e.gid)
+                    UNION ALL
+                    SELECT r.gid,NULL,NULL,NULL,'','','exhentai.org',r.state_updated_at,'marked',NULL,NULL,NULL,NULL,NULL
+                    FROM collected.record_status AS r WHERE r.state!='none'
+                        AND NOT EXISTS(SELECT 1 FROM collected.favorites AS f WHERE f.gid=r.gid)
+                        AND NOT EXISTS(SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=r.gid)
                 ) """
                 joined=" FROM recorded AS f LEFT JOIN collected.record_status AS rs ON rs.gid=f.gid LEFT JOIN gallery AS g ON g.gid=f.gid LEFT JOIN collected.rating_counts AS rc ON rc.gid=f.gid "
                 summary_row=db.execute(records_cte+"""SELECT COUNT(*),SUM(f.checked_at>=?),MAX(f.checked_at),SUM(g.gid IS NULL),
@@ -379,7 +405,7 @@ class Catalog:
             where, params = self.build_filter(
                 db, selection.tags, selection.title, selection.include_inactive,
                 selection.categories, selection.excluded_tags,
-                selection.tag_mode,
+                selection.tag_mode, selection.minimum_rating,
             )
         canonical = {
             "tag":list(selection.tags), "exclude_tag":list(selection.excluded_tags),
@@ -388,6 +414,8 @@ class Catalog:
             "category":list(selection.categories),
             "tag_mode":[selection.tag_mode],
         }
+        if selection.minimum_rating:
+            canonical["min_rating"] = [str(selection.minimum_rating)]
         if library:
             canonical["scope"] = ["library"]
         return canonical, where, params
@@ -410,7 +438,7 @@ class Catalog:
                 where, params = self.build_filter(
                     db, selection.tags, selection.title, selection.include_inactive,
                     selection.categories, selection.excluded_tags,
-                    selection.tag_mode,
+                    selection.tag_mode, selection.minimum_rating,
                 )
                 total = self.count(where, params)
                 coverage = db.execute("SELECT COUNT(f.favorite_count),SUM(CASE WHEN f.checked_at>=? THEN 1 ELSE 0 END),MIN(f.checked_at),MAX(f.checked_at),COUNT(" + FAVORITE_RATING_RATIO + ") FROM gallery AS g" + JOIN_FAVORITES + JOIN_RATINGS + "WHERE " + where, (int(time.time())-7*86400,*params)).fetchone()
@@ -422,6 +450,8 @@ class Catalog:
                 items = []
                 for row in rows:
                     item = dict(row)
+                    state = db.execute("SELECT state FROM collected.record_status WHERE gid=?", (row["gid"],)).fetchone()
+                    item["reading_state"] = state[0] if state else "none"
                     item["favorite_rating"] = describe_favorite_rating(item)
                     item["cover_path"] = f"/api/cover/{row['gid']}?v={APP_VERSION}"
                     item["tags"] = [t[0] for t in db.execute("SELECT t.name FROM gid_tid AS gt JOIN tag AS t ON t.id=gt.tid WHERE gt.gid=? ORDER BY t.name", (row["gid"],))]
@@ -641,6 +671,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(self.server.catalog.suggest(query.get("q", [""])[0]))
                     elif request.path == "/api/tag-labels":
                         self.reply(self.server.catalog.tag_labels(query.get("tag", [])))
+                    elif request.path == "/api/search/count":
+                        self.reply(self.server.catalog.preview_count(query))
                     elif request.path == "/api/search":
                         self.reply(self.server.catalog.search(query))
                     elif request.path == "/api/records":
@@ -662,6 +694,9 @@ class Handler(BaseHTTPRequestHandler):
                 files["/changelog"] = ("changelog.html", "text/html")
                 files["/changelog/"] = ("changelog.html", "text/html")
                 files["/changelog.css"] = ("changelog.css", "text/css")
+                files["/shelf.js"] = ("shelf.js", "text/javascript")
+                files["/shelf.css"] = ("shelf.css", "text/css")
+                files["/icons.svg"] = ("icons.svg", "image/svg+xml")
                 files["/workspace.css"] = ("workspace.css", "text/css")
                 files["/workspace.js"] = ("workspace.js", "text/javascript")
                 files["/changelog.js"] = ("changelog.js", "text/javascript")
@@ -838,6 +873,18 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.reply({"error":"接口不存在。"},status=404)
                     return
+            elif self.path == "/api/search/mark":
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping:
+                        raise ValueError("服务正在停止，请重新启动后再操作。")
+                    gid = payload.get("gid")
+                    if type(gid) is not int or not 0 < gid < 2**63:
+                        raise ValueError("作品 ID 不正确。")
+                    catalog = self.server.catalog
+                    with catalog.connection() as db:
+                        if not db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone():
+                            raise ValueError("作品已不在目录中，请重新搜索。")
+                    result = catalog.favorites.set_reading_state([gid], payload.get("state"), from_catalog=True)
             elif self.path == "/api/search/view":
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:raise ValueError("服务正在停止，请重新启动后再操作。")

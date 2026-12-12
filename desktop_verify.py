@@ -175,9 +175,9 @@ def verify_desktop(report_path, fixture_root=None):
             return io.BytesIO(json.dumps({"tag_name":APP_VERSION,"body":"隔离验证：当前版本已是最新版。"}).encode())
         api._updates.opener.open=mock_release
         notes_pending = api._updates.info()["show_notes"]
-        expected_view = session.server.catalog.favorites.get_record_view() or "extended"
+        expected_view = session.server.catalog.favorites.get_record_view() or "thumbnails"
         report["initial_saved_view"] = expected_view
-        expected_search_view = session.server.catalog.favorites.get_search_view() or "extended"
+        expected_search_view = session.server.catalog.favorites.get_search_view() or "thumbnails"
         window = webview.create_window("桌面版隔离验证", url=url, js_api=api, width=1360, height=900, hidden=True)
         api._window = window
 
@@ -310,12 +310,12 @@ def verify_desktop(report_path, fixture_root=None):
                         window.evaluate_js("document.querySelector('#sort').value='newest';document.querySelector('#tag-input').value='language:english';document.querySelector('#search-form').requestSubmit()")
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#results .saved-card')&&document.querySelector('#results').getAttribute('aria-busy')==='false'){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Search results did not load'));}},50);})")
                         for mode in ("minimal", "thumbnails", "extended", "compact"):
-                            check_view = window.evaluate_js("(()=>{const select=document.querySelector('#search-view');select.value=" + json.dumps(mode) + ";select.dispatchEvent(new Event('change'));return {cards:document.querySelectorAll('#results .saved-card').length,ratio:document.querySelector('#results .saved-ratio')?.textContent,overflow:document.documentElement.scrollWidth>innerWidth+1};})()")
+                            check_view = window.evaluate_js("(()=>{const select=document.querySelector('#search-view');select.value=" + json.dumps(mode) + ";select.dispatchEvent(new Event('change'));return {cards:document.querySelectorAll('#results .saved-card').length,ratio:(document.querySelector('#results .saved-ratio')?.textContent??document.querySelector('.book-metrics .trending-up')?.parentElement.getAttribute('aria-label')),overflow:document.documentElement.scrollWidth>innerWidth+1};})()")
                             if check_view["cards"] != 1 or check_view["ratio"] != "收藏/评分 4.1（良好）" or check_view["overflow"]:
                                 raise AssertionError(check_view)
                             promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(!document.querySelector('#search-view').disabled){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Search view did not save'));}},50);})")
                         preference = promise("fetch('/api/preferences').then(r=>r.json())")
-                        if preference["search_view"] != "compact" or (preference["records_view"] or "extended") != expected_view:
+                        if preference["search_view"] != "compact" or (preference["records_view"] or "thumbnails") != expected_view:
                             raise AssertionError(preference)
                         report["checks"].append("all four search views render in actual packaged WebView2; search preference saves independently")
                     if page == "/records":
@@ -324,13 +324,13 @@ def verify_desktop(report_path, fixture_root=None):
                         if actual_view != expected_view:
                             raise AssertionError({"expected":expected_view,"actual":actual_view})
                         report["initial_rendered_view"] = actual_view
-                        default_rating = window.evaluate_js("document.querySelector('#records-list .saved-ratio')?.textContent")
+                        default_rating = window.evaluate_js("(document.querySelector('#records-list .saved-ratio')?.textContent??document.querySelector('.book-metrics .trending-up')?.parentElement.getAttribute('aria-label'))")
                         if default_rating != "收藏/评分 4.1（良好）":
                             raise AssertionError(default_rating)
                         window.evaluate_js("document.querySelector('#record-sort').value='favorites_per_rating';document.querySelector('#records-form').requestSubmit()")
-                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#records-list .saved-ratio')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Record ratios did not load'));}},50);})")
+                        promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#records-list .saved-ratio, #records-list .book-metrics .trending-up')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Record ratios did not load'));}},50);})")
                         for mode in ("minimal", "compact", "extended", "thumbnails"):
-                            check_view = window.evaluate_js("(()=>{const select=document.querySelector('#record-view');select.value=" + json.dumps(mode) + ";select.dispatchEvent(new Event('change'));return {cards:document.querySelectorAll('.saved-card').length,ratio:document.querySelector('.saved-ratio')?.textContent,overflow:document.documentElement.scrollWidth>innerWidth+1};})()")
+                            check_view = window.evaluate_js("(()=>{const select=document.querySelector('#record-view');select.value=" + json.dumps(mode) + ";select.dispatchEvent(new Event('change'));return {cards:document.querySelectorAll('.saved-card').length,ratio:(document.querySelector('.saved-ratio')?.textContent??document.querySelector('.book-metrics .trending-up')?.parentElement.getAttribute('aria-label')),overflow:document.documentElement.scrollWidth>innerWidth+1};})()")
                             if check_view["cards"] != 1 or check_view["ratio"] != "收藏/评分 4.1（良好）" or check_view["overflow"]:
                                 raise AssertionError(check_view)
                         report["checks"].append("all four record views render in actual packaged WebView2")

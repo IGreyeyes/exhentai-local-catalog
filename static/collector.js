@@ -104,14 +104,14 @@
   function savedTask(){return Boolean(state?.job&&["paused","awaiting_next","completed_with_errors"].includes(state.job.state));}
   function queryScope(query){
     return JSON.stringify({tags:[...(query.tag||[])].sort(),excluded:[...(query.exclude_tag||[])].sort(),
-      mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
+      rating:query.min_rating?.[0]||"",mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
   }
   function matchesSavedTask(){
     if(libraryMode())return state?.job?.collection_mode==="rating_full";
     if(state?.job?.query?.scope?.[0]==="library")return false;
     if(!submittedFilters||!responseData||!state?.job)return false;
     return queryScope(state.job.query||{})===queryScope({tag:responseData.tags,exclude_tag:[...new Set([...(responseData.exclude_tags||[]),...(responseData.blacklist_tags||[])])],
-      tag_mode:[responseData.tag_mode||"and"],title:[submittedFilters.get("title")||""],category:responseData.categories,include_inactive:[responseData.include_inactive?"1":"0"]});
+      min_rating:[submittedFilters.get("min_rating")||""],tag_mode:[responseData.tag_mode||"and"],title:[submittedFilters.get("title")||""],category:responseData.categories,include_inactive:[responseData.include_inactive?"1":"0"]});
   }
   function searchOperation(){
     if(matchesSavedTask()){
@@ -125,6 +125,7 @@
     if(query.scope?.[0]==="library")terms.push("整个作品目录");
     if(query.tag?.length)terms.push(query.tag.map(tagName).join(query.tag_mode?.[0]==="or"?" 或 ":" 且 "));
     (query.exclude_tag||[]).forEach(tag=>terms.push("排除："+tagName(tag)));
+    if(query.min_rating?.[0])terms.push("评分 ≥ "+query.min_rating[0]);
     if(query.title?.[0])terms.push("标题："+query.title[0]);
     return terms;
   }
@@ -157,7 +158,7 @@
   function scopeKey(){
     if(libraryMode())return "rating_full";
     if(!submittedFilters)return "";
-    return JSON.stringify({tags:submittedFilters.getAll("tag").sort(),mode:submittedFilters.get("tag_mode")||"and",excluded:submittedFilters.getAll("exclude_tag").sort(),blacklist:submittedFilters.get("use_blacklist")||"1",title:submittedFilters.get("title")||"",categories:submittedFilters.getAll("category").sort(),inactive:submittedFilters.get("include_inactive")||"0"});
+    return JSON.stringify({tags:submittedFilters.getAll("tag").sort(),rating:submittedFilters.get("min_rating")||"",mode:submittedFilters.get("tag_mode")||"and",excluded:submittedFilters.getAll("exclude_tag").sort(),blacklist:submittedFilters.get("use_blacklist")||"1",title:submittedFilters.get("title")||"",categories:submittedFilters.getAll("category").sort(),inactive:submittedFilters.get("include_inactive")||"0"});
   }
   function invalidatePreview(){preview=null;previewRevision++;ui("collector-estimate").hidden=true;}
   function duration(seconds){
@@ -284,7 +285,7 @@
     }else if(hasSearch){
       const names=(responseData.tags||[]).map(tagName).join(responseData.tag_mode==="or"?" 或 ":" 且 ");
       const title=submittedFilters.get("title");
-      ui("collection-scope").textContent=`新计划候选范围：最近一次搜索的全部 ${number(responseData.total)} 条匹配记录${names?" · "+names:""}${title?" · 标题："+title:""}。`+(batchMode?`${roundMode?"每轮":"每批"}最多抓取 ${number(batchSize())} 条。`:"全量模式处理所有待采集作品。")+"修改筛选条件后，请先重新搜索。";
+      ui("collection-scope").textContent=`新计划候选范围：最近一次搜索的全部 ${number(responseData.total)} 条匹配记录${names?" · "+names:""}${title?" · 标题："+title:""}${submittedFilters.has("min_rating")?" · 评分 ≥ "+submittedFilters.get("min_rating"):""}。`+(batchMode?`${roundMode?"每轮":"每批"}最多抓取 ${number(batchSize())} 条。`:"全量模式处理所有待采集作品。")+"修改筛选条件后，请先重新搜索。";
       if(continuing)ui("collection-scope").textContent="本次搜索与保存的任务范围相同，可在这里直接"+(operation==="resume"?"继续采集":"继续下一轮")+"。将沿用原任务的队列、顺序和轮次，预估并确认后开始。";
       else if(["paused","awaiting_next"].includes(job?.state))ui("collection-scope").textContent+="另有范围不同的未结束任务，请在进度区继续或结束原任务后再新建。";
     }else ui("collection-scope").textContent=savedTask()?"已找到保存的采集任务。应用并验证源站设置后，可直接继续，无需重新搜索；继续时沿用原队列和轮次。":"先完成一次有匹配结果的搜索，再建立采集计划；也可选择「评分全库采集」，无需搜索即可按评分采集整个目录。";
@@ -304,6 +305,7 @@
     ui("credential-state").classList.toggle("loaded",Boolean(loaded));
     ["cookie-member","cookie-hash","cookie-igneous"].forEach(id=>ui(id).placeholder=loaded?"登录信息已载入，留空沿用":id==="cookie-igneous"?"ExHentai 需要填写":"Cookie 的 Value");
     ui("collector-summary").textContent=job?jobLabel:"按轮逐步补充收藏数";
+    window.shelf?.progress(job,jobLabel);
     ui("sidebar-collector").textContent=job?jobLabel:"采集工具已就绪";
     ui("collector-job").hidden=!job;
     ui("collector-view-progress").hidden=!job;

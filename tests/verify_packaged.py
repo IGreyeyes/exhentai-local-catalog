@@ -36,10 +36,10 @@ def verify(program_directory=None):
     if result.returncode or not first_run.get("passed") or not first_run.get("frozen"):
         raise AssertionError(first_run)
     with tempfile.TemporaryDirectory(prefix="excatalog-desktop-check-",dir=PROJECT / "logs") as directory:
-        for expected in ("extended","thumbnails"):
+        for expected_search in ("thumbnails","compact"):
             result = subprocess.run([str(exe), "--verify-desktop", str(report_path), directory], env=environment, creationflags=subprocess.CREATE_NO_WINDOW, timeout=45)
             report = json.loads(report_path.read_text(encoding="utf-8"))
-            expected_search = "extended" if expected == "extended" else "compact"
+            expected = "thumbnails"
             if result.returncode or not report.get("passed") or not report.get("frozen") or report.get("initial_rendered_view") != expected or report.get("initial_search_rendered_view") != expected_search:
                 raise AssertionError(report)
         report["desktop_restart"] = "separate private WebView2 processes restore independent search compact and record thumbnail views from the database"

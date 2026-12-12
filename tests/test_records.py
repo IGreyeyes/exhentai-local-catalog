@@ -45,6 +45,30 @@ class RecordedWorksTests(unittest.TestCase):
 
     def tearDown(self):self.directory.cleanup()
 
+    def test_minimum_rating_matches_preview_search_and_collection(self):
+        query = {"tag":["language:english"], "min_rating":["4.8"]}
+        self.assertEqual(self.catalog.preview_count(query), {"total":1})
+        self.assertEqual([w["gid"] for w in self.catalog.search(query)["items"]], [2])
+        plan, where, args = self.catalog.collection_plan(query)
+        self.assertEqual(plan["min_rating"], ["4.8"])
+        self.assertEqual(self.catalog.count(where, args), 1)
+        with self.assertRaises(ValueError):
+            self.catalog.preview_count({**query, "min_rating":["nan"]})
+
+    def test_mark_before_collection_is_not_a_favorite(self):
+        store = self.catalog.favorites
+        store.set_reading_state([5], "planned", from_catalog=True)
+        saved = self.catalog.recorded({"state":["planned"]})["items"][0]
+        self.assertEqual((saved["gid"],saved["collection_status"],saved["favorite_count"]), (5,"marked",None))
+        self.assertEqual(self.catalog.search({"title":["Never"]})["items"][0]["reading_state"], "planned")
+        store.mark_opened(5)
+        store.set_reading_state([5], "none")
+        self.assertEqual(self.catalog.recorded({})["total"], 5)
+        store.set_reading_state([5], "reading", from_catalog=True)
+        store.save(5,123,"exhentai.org")
+        self.assertEqual(self.catalog.recorded({})["total"], 6)
+        self.assertEqual(self.catalog.recorded({"state":["reading"]})["items"][0]["favorite_count"], 123)
+
     def test_or_tag_filter_keeps_record_scope_and_pagination(self):
         query={'tag':['language:english','other:anthology'],'tag_mode':['or'],'limit':['1']}
         first=self.catalog.recorded(query)

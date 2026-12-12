@@ -5,7 +5,7 @@ let tags = [], excludeTags = [], blacklistTags = [], suggestions = [], activeSug
 let searchRequest, responseData, submittedFilters;
 let catalogActionToken = "", blacklistBusy = false;
 const searchViews=["minimal","compact","extended","thumbnails"];
-let searchView="extended";
+let searchView="thumbnails";
 const formCategory=window.galleryCards.categoryFilter($("category"),"作品分类");
 const searchCategory=window.galleryCards.categoryFilter($("search-category"));
 const initialResult = $("results").cloneNode(true);
@@ -63,7 +63,7 @@ function chips(values, removeTag, blacklist = false) {
   return values.map(tag => {
     const chip = element("span", `tag-chip${blacklist ? " blacklist-chip" : ""}`);
     chip.append(element("span", "", tagName(tag)));
-    if (tagLabels.get(tag)?.translated) chip.append(element("small", "tag-original", tag));
+    chip.title=tag;
     const remove = element("button", "", "×");
     remove.type = "button";
     remove.setAttribute("aria-label", `移除标签 ${tagName(tag)} ${tag}`);
@@ -73,6 +73,13 @@ function chips(values, removeTag, blacklist = false) {
   });
 }
 function renderTags() {
+  document.querySelectorAll("[data-example]").forEach(b=>b.setAttribute("aria-pressed",String(tags.includes(b.dataset.example))));
+  const extra = [$("title-input").value && "标题："+$("title-input").value,
+    ...excludeTags.map(t=>"排除："+tagName(t)),$("minimum").value && "评分 ≥ "+$("minimum").value,
+    $("include-inactive").checked && "含历史版本",!$("use-tag-blacklist").checked && "未应用黑名单"].filter(Boolean);
+  $("query-info").textContent=extra.join(" · ");
+  $("query-info").hidden=!extra.length;
+  $("open-filter").classList.toggle("active",!!extra.length);
   $("selected-tags").replaceChildren(...chips(tags, tag => {
     tags = tags.filter(value => value !== tag); renderTags(); window.collectorUI?.invalidatePreview();
   }));
@@ -143,7 +150,8 @@ function configureTagInput(kind) {
       [...$(config.list).children].forEach((item, index) => item.setAttribute("aria-selected", String(index === activeSuggestion)));
       $(config.input).setAttribute("aria-activedescendant", `${kind}-suggestion-${activeSuggestion}`);
       $(config.list).children[activeSuggestion].scrollIntoView({block:"nearest"});
-    } else if (event.key === "Enter" && $(config.input).value.trim()) {
+    } else if (event.key === "Enter" && !event.isComposing && $(config.input).value.trim()) {
+      if(kind==="include" && !(open && activeSuggestion>=0))return;
       event.preventDefault();
       addTag(open && activeSuggestion >= 0 ? suggestions[activeSuggestion] : $(config.input).value, kind);
     } else if (event.key === "Escape") hideSuggestions(kind);
@@ -177,8 +185,12 @@ async function updateBlacklist(values, clearTemporary = false) {
 $("save-excluded-blacklist").onclick=()=>updateBlacklist([...new Set([...blacklistTags,...excludeTags])],true);
 $("use-tag-blacklist").onchange=()=>{window.collectorUI?.invalidatePreview();};
 
+function typedTag(raw){
+  if(raw.includes(":"))return raw;
+  if(suggestionKind==="include")return suggestions.find(tag=>tagLabels.get(tag)?.name===raw);
+  return "";
+}
 function filters() {
-  searchCategory.set(formCategory.selected());
   const params = new URLSearchParams();
   tags.forEach(tag => params.append("tag", tag));
   params.set("tag_mode", $("tag-mode").value);
@@ -188,6 +200,7 @@ function filters() {
   if (title) params.set("title", title);
   params.set("sort", $("sort").value);
   formCategory.write(params);
+  if($("minimum").value)params.set("min_rating",$("minimum").value);
   if ($("include-inactive").checked) params.set("include_inactive", "1");
   return params;
 }
@@ -203,10 +216,23 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   if(window.catalogStopped){message("服务已停止，请双击启动搜索后刷新页面。");return;}
   if(window.catalogMaintenanceActive){message("正在切换作品目录，请维护完成后再搜索。");return;}
   if (fresh) {
-    if ($("tag-input").value.trim()) addTag($("tag-input").value);
+    const raw=$("tag-input").value.trim();
+    if(raw){
+      const match=typedTag(raw);
+      if(match){
+        addTag(match||raw);
+        if($("tag-input").value.trim())return;
+      }else{
+        $("title-input").value=raw;
+        $("tag-input").value="";
+      }
+    }
     if ($("exclude-tag-input").value.trim()) addTag($("exclude-tag-input").value,"exclude");
     if (!tags.length && !$("title-input").value.trim()) { message("请添加至少一个标签，或输入标题关键词。"); $("tag-input").focus(); return; }
+    if($("exclude-tag-input").value.trim())return;
+    searchCategory.set(formCategory.selected());
     submittedFilters = filters();
+    renderTags();
   }
   if (!submittedFilters) return;
   searchRequest?.abort();
@@ -246,6 +272,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     if (error.name === "AbortError") return;
     responseData = null;
     $("results").replaceChildren();
+    $("favorite-coverage").hidden=true;
     $("results-summary").textContent = "本次查询未完成";
     message(error.message === "Failed to fetch" ? "本地服务连接已中断，请重新双击启动搜索。" : error.message);
   } finally { if (searchRequest === request) setBusy(false); }
@@ -277,6 +304,13 @@ function renderResults() {
       source_url:item.gallery_path?`https://${$("link-target").value}${item.gallery_path}`:null,
     },{
       view:searchView,tags:data.tags,labels:tagLabels,collectorIdentity:data.collector_identity,
+      onState:async ([gid],state)=>{
+        const response=await fetch("/api/search/mark",{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":catalogActionToken},body:JSON.stringify({gid,state})});
+        const result=await response.json();
+        if(!response.ok)throw new Error(result.error||"保存失败");
+        item.reading_state=result.state;
+        return result;
+      },
       tagHint:"点击添加搜索标签",
       onTag:tag=>{addTag(tag);$("search-title").scrollIntoView({block:"start",behavior:"smooth"});},
     });
@@ -297,7 +331,7 @@ $("next").onclick = () => goPage(responseData.page+1);
 $("jump-page").onclick = () => goPage($("page-input").value);
 $("page-input").onkeydown = event => { if(event.key === "Enter") { event.preventDefault(); goPage(event.target.value); } };
 $("link-target").onchange = () => renderResults();
-formCategory.onchange=values=>{searchCategory.set(values);window.collectorUI?.invalidatePreview();};
+formCategory.onchange=values=>{if(!advanced.open)searchCategory.set(values);previewCount();window.collectorUI?.invalidatePreview();};
 searchCategory.onchange=values=>{
   formCategory.set(values);
   window.collectorUI?.invalidatePreview();
@@ -306,20 +340,20 @@ searchCategory.onchange=values=>{
   search(1,false);
 };
 $("search-view").onchange=async()=>{
-  searchView=$("search-view").value;renderResults();$("search-view").disabled=true;
+  searchView=$("search-view").value;if(responseData)renderResults();$("search-view").disabled=true;
   try{
     const response=await fetch("/api/search/view",{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":catalogActionToken},body:JSON.stringify({view:searchView})});
     const result=await response.json();if(!response.ok)throw new Error(result.error||"保存失败");
-    message();
-  }catch(error){message(`显示方式已切换，但尚未保存到本地资料库：${error.message}。请重新选择后再退出。`);}
+    window.shelf?.viewFeedback("已保存显示方式");
+  }catch(error){window.shelf?.viewFeedback("未能确认保存");message(`显示方式已切换，但尚未保存到本地资料库：${error.message}。请重新选择后再退出。`);}
   finally{$("search-view").disabled=false;}
 };
 function resetForm() {
   searchRequest?.abort(); suggestionRequest?.abort(); clearTimeout(suggestionTimer);
   searchRequest = null; tags=[];excludeTags=[]; responseData=null; submittedFilters=null;
-  $("search-form").reset();formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
+  $("search-form").reset();$("sort").value="newest";formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
   $("results").replaceChildren(...[...initialResult.cloneNode(true).children]);
-  $("results-summary").textContent="准备好后，开始你的第一次搜索。";
+  $("results-summary").textContent="尚未搜索";
   $("pagination").hidden=true;setBusy(false);
   $("favorite-coverage").hidden=true;
 }
@@ -334,9 +368,8 @@ function saveSearchSession() {
   const draft = {
     tags, excludeTags, categories:formCategory.selected(),
     title:$("title-input").value, tagInput:$("tag-input").value, excludeInput:$("exclude-tag-input").value,
-    tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
-    blacklist:$("use-tag-blacklist").checked, advanced:$("search-advanced").open, linkTarget:$("link-target").value,
-    collectorOpen:$("collector-panel").open,
+    minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
+    blacklist:$("use-tag-blacklist").checked, advanced:false, linkTarget:$("link-target").value,
   };
   try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY})); }
   catch (error) { /* Searching remains available when session storage is disabled. */ }
@@ -345,11 +378,11 @@ function restoreSearchDraft(draft) {
   if (!draft || !Array.isArray(draft.tags) || !Array.isArray(draft.excludeTags)) return;
   tags=draft.tags.slice(0,12);excludeTags=draft.excludeTags.slice(0,12);
   formCategory.set(draft.categories||[]);
-  for (const [id,key] of [["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"],["link-target","linkTarget"]]) {
+  for (const [id,key] of [["minimum","minimum"],["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"],["link-target","linkTarget"]]) {
     if (typeof draft[key] === "string") $(id).value=draft[key];
   }
   $("include-inactive").checked=Boolean(draft.inactive);$("use-tag-blacklist").checked=draft.blacklist!==false;
-  $("search-advanced").open=Boolean(draft.advanced);$("collector-panel").open=Boolean(draft.collectorOpen)||$("collector-panel").open;
+  $("search-advanced").open=false;
   renderTags();loadLabels([...tags,...excludeTags]);
   if(responseData)renderResults();
   document.dispatchEvent(new Event("catalog:filters-changed"));
@@ -369,6 +402,7 @@ async function restoreURL(restoreSaved = false) {
   const params=new URLSearchParams(location.search);
   tags=params.getAll("tag").slice(0,12);excludeTags=params.getAll("exclude_tag").slice(0,12);renderTags();
   loadLabels([...tags,...excludeTags]);
+  $("minimum").value=params.get("min_rating")||"";
   $("title-input").value=params.get("title")||"";
   $("tag-mode").value=params.get("tag_mode")==="or"?"or":"and";
   $("sort").value=params.get("sort")||"newest";
@@ -377,6 +411,7 @@ async function restoreURL(restoreSaved = false) {
   searchCategory.set(formCategory.selected());
   $("include-inactive").checked=params.get("include_inactive")==="1";
   $("use-tag-blacklist").checked=params.get("use_blacklist")!=="0";
+  renderTags();
   document.dispatchEvent(new Event("catalog:filters-changed"));
   if(tags.length||$("title-input").value) await search(Number(params.get("page"))||1,true,false);
   if (useSaved) {
@@ -384,7 +419,67 @@ async function restoreURL(restoreSaved = false) {
     requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(saved.scroll)||0,behavior:"instant"})));
   }
 }
-window.addEventListener("popstate",()=>restoreURL());
+window.addEventListener("popstate",()=>{if(!location.hash)restoreURL()});
+$("sort").onchange=()=>{
+  if(submittedFilters){
+    submittedFilters.set("sort",$("sort").value);
+    search(1,false);
+  }
+};
+let previousDraft,previewRequest,previewTimer;
+const advanced=$("search-advanced");
+function cancelPreview(){
+  clearTimeout(previewTimer);
+  previewRequest?.abort();
+}
+function previewCount(){
+  if(!advanced.open)return;
+  cancelPreview();
+  const params=filters();
+  if($("exclude-tag-input").value.trim())params.append("exclude_tag",$("exclude-tag-input").value.trim());
+  const raw=$("tag-input").value.trim();
+  if(raw){
+    const match=typedTag(raw);
+    if(match)params.append("tag",match);else params.set("title",raw);
+  }
+  const output=$("preview-total");
+  if(!params.has("title")&&!params.has("tag")){output.textContent="请先选择标签或输入标题";return}
+  output.textContent="正在统计…";
+  previewTimer=setTimeout(async()=>{
+    const request=previewRequest=new AbortController();
+    try{
+      const r=await fetch("/api/search/count?"+params,{signal:request.signal});
+      const data=await r.json();
+      if(!request.signal.aborted)output.textContent=r.ok?"匹配 "+number(data.total)+" 部":data.error;
+    }catch(err){if(!request.signal.aborted)output.textContent="匹配数量暂时无法确认"}
+  },400);
+}
+function closeFilters(cancel){
+  if(cancel&&previousDraft){
+    excludeTags=previousDraft.exclude;
+    formCategory.set(previousDraft.types);
+    previousDraft.fields.forEach(([input,value])=>{if(input.type==="checkbox")input.checked=value;else input.value=value});
+    renderTags();
+  }
+  cancelPreview();advanced.open=false;previousDraft=null;
+  document.getElementById("filter-dialog").close();
+}
+const filterDialog=element("dialog","side-drawer filter-drawer");
+filterDialog.id="filter-dialog";
+filterDialog.setAttribute("aria-label","高级筛选");
+advanced.before(filterDialog);filterDialog.append(advanced);
+$("open-filter").onclick=()=>{
+  previousDraft={exclude:[...excludeTags],types:formCategory.selected(),
+    fields:[...advanced.querySelectorAll("input[id],select")].map(i=>[i,i.type==="checkbox"?i.checked:i.value])};
+  advanced.open=true;filterDialog.showModal();previewCount();
+};
+filterDialog.oncancel=e=>{e.preventDefault();closeFilters(true)};
+$("cancel-filter").onclick=()=>closeFilters(true);
+$("apply-filter").onclick=()=>{closeFilters(false);search()};
+advanced.addEventListener("input",previewCount);
+new MutationObserver(previewCount).observe($("selected-exclude-tags"),{childList:true});
+advanced.querySelector("summary").onclick=e=>e.preventDefault();
+$("search-form").addEventListener("submit",()=>{if(filterDialog.open)closeFilters(false)},true);
 async function start() {
   try {
     const [response,preferencesResponse]=await Promise.all([fetch("/api/status"),fetch("/api/preferences")]);

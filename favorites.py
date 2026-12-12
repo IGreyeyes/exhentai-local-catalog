@@ -598,7 +598,7 @@ class FavoriteStore:
             raise ValueError("作品 ID 不正确。")
         now = int(time.time())
         with self.connection() as db:
-            if db.execute("SELECT 1 FROM favorites WHERE gid=? UNION ALL SELECT 1 FROM collection_failures WHERE gid=?", (gid,gid)).fetchone() is None:
+            if db.execute("SELECT 1 FROM favorites WHERE gid=? UNION ALL SELECT 1 FROM collection_failures WHERE gid=? UNION ALL SELECT 1 FROM record_status WHERE gid=? AND state!='none'", (gid,gid,gid)).fetchone() is None:
                 raise ValueError("这条作品还没有采集记录。")
             db.execute("""
                 INSERT INTO record_status(gid,state,opened_count,first_opened_at,last_opened_at)
@@ -611,7 +611,7 @@ class FavoriteStore:
             row = db.execute("SELECT * FROM record_status WHERE gid=?", (gid,)).fetchone()
         return dict(row)
 
-    def set_reading_state(self, gids, state):
+    def set_reading_state(self, gids, state, *, from_catalog=False):
         if state not in READING_STATES:
             raise ValueError("请选择有效的阅读状态。")
         if not isinstance(gids, list) or not 1 <= len(gids) <= 1000:
@@ -625,8 +625,11 @@ class FavoriteStore:
             db.execute("BEGIN IMMEDIATE")
             found = {row[0] for row in db.execute(f"SELECT gid FROM favorites WHERE gid IN ({placeholders}) UNION SELECT gid FROM collection_failures WHERE gid IN ({placeholders})", (*unique,*unique))}
             missing = [gid for gid in unique if gid not in found]
-            if missing:
-                raise ValueError(f"有 {len(missing)} 条作品还没有采集记录。")
+            if missing and not from_catalog:
+                marked = {row[0] for row in db.execute(f"SELECT gid FROM record_status WHERE state!='none' AND gid IN ({placeholders})", unique)}
+                missing = [gid for gid in missing if gid not in marked]
+                if missing:
+                    raise ValueError(f"有 {len(missing)} 条作品还没有采集记录。")
             previous = dict(db.execute(f"SELECT state,COUNT(*) FROM record_status WHERE gid IN ({placeholders}) GROUP BY state", unique))
             previous["none"] = previous.get("none", 0) + len(unique) - sum(previous.values())
             state_changes = {value: (len(unique) if value == state else 0) - previous.get(value, 0)

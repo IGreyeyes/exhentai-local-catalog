@@ -43,7 +43,9 @@
     if (focus) {
       panel.focus({preventScroll: true});
       const top = panel.getBoundingClientRect().top;
-      if (top < 0 || top > innerHeight - 120) scrollTo(panel);
+      const visibleTop=Math.max(document.querySelector(".topbar").getBoundingClientRect().bottom,
+        document.querySelector(".maintenance-tabs").getBoundingClientRect().bottom);
+      if (top < visibleTop || top > innerHeight - 120) scrollTo(panel);
     }
     return true;
   }

@@ -41,12 +41,12 @@
       <div class="main-content">
         <section class="intro"><h1>资料库维护</h1><p>按需选择维护工具，所有操作进度留在当前页面。</p></section>
 
-        <div id="maintenance-status" class="maintenance-status" role="status" aria-live="polite">维护工具正在连接…</div>
         <div class="maintenance-workspace">
-<nav class="maintenance-tabs" aria-label="维护功能"><a href="#cloud-sync-section"><span class="tool-icon" aria-hidden="true">⇄</span><span>在线同步<small>上传与下载收藏数</small></span></a><a href="#backup-section"><span class="tool-icon" aria-hidden="true">↗</span><span>备份资料<small>为本地资料保存副本</small></span></a><a href="#favorites-section"><span class="tool-icon" aria-hidden="true">⇅</span><span>收藏数导入导出<small>分享与合并收藏数</small></span></a><a href="#restore-section"><span class="tool-icon" aria-hidden="true">↙</span><span>恢复备份<small>检查并恢复已有资料</small></span></a><a href="#catalog-section"><span class="tool-icon" aria-hidden="true">▤</span><span>作品目录<small>导入新的目录快照</small></span></a><a href="#translations-section"><span class="tool-icon" aria-hidden="true">译</span><span>中文词库<small>检查与更新标签译名</small></span></a><a href="#covers-section"><span class="tool-icon" aria-hidden="true">▧</span><span>封面缓存<small>查看缓存空间与状态</small></span></a></nav>
+<nav class="maintenance-tabs" aria-label="维护功能"><a href="#cloud-sync-section" title="上传与下载收藏数"><span data-symbol="cloud"></span>在线同步</a><a href="#backup-section" title="为本地资料保存副本"><span data-symbol="database-backup"></span>备份资料</a><a href="#favorites-section" title="分享与合并收藏数"><span data-symbol="folder-sync"></span>收藏数导入导出</a><a href="#restore-section" title="检查并恢复已有资料"><span data-symbol="history"></span>恢复备份</a><a href="#catalog-section" title="导入新的目录快照"><span data-symbol="library-big"></span>作品目录</a><a href="#translations-section" title="检查与更新标签译名"><span data-symbol="tags"></span>中文词库</a><a href="#covers-section" title="查看缓存空间与状态"><span data-symbol="layers"></span>封面缓存</a></nav>
+        <div id="maintenance-status" class="maintenance-status" role="status" aria-live="polite">维护工具正在连接…</div>
         <div class="maintenance-panels">
         <section class="maintenance-card maintenance-section" id="cloud-sync-section" aria-labelledby="cloud-sync-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">⇄</span><div><h2 id="cloud-sync-title">上传收藏数与在线同步</h2><p>共享大家最近采集的作品收藏数和评分人数；断网时继续使用本地资料。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="cloud-sync-title">上传收藏数与在线同步</h2><p>共享大家最近采集的作品收藏数和评分人数；断网时继续使用本地资料。</p></div></div>
           <label class="maintenance-field" for="cloud-sync-endpoint">同步服务地址</label>
           <div class="maintenance-path-row"><input id="cloud-sync-endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="HTTPS 同步服务根地址"></div>
           <label class="maintenance-field" for="cloud-sync-name">上传者昵称（选填，最多 40 个字符）</label>
@@ -71,7 +71,7 @@
           <details class="favorites-merge-guide"><summary>在线同步如何合并</summary><p>公共库采用已接受的最新抓取快照，收藏数可能正常减少；同一抓取时间保留先接受的公共快照。下载时按抓取时间合并，本地更晚的快照保留，同时间采用公共快照。收藏数和评分人数作为同一份快照更新；公共快照缺少评分人数时显示未知，避免与旧评分人数混算。较新的本地失败记录及个人阅读状态保留。</p><p>首次同步分批下载全量，之后只下载变更；大量上传或下载会自动分批续传。新来源、异常上涨、下跌或归零进入云端待审核，通过后才能共享。管理员恢复历史或撤回错误快照时，客户端会纠正仍在使用的云端值，并保留更新的自采记录。此功能与手动 JSON 导入的原合并规则分别工作，原文件格式和 Discussion 分享继续可用。开启前可先使用下方备份功能保存资料。</p></details>
         </section>
         <section class="maintenance-card maintenance-section" id="network-section" aria-labelledby="network-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">⇆</span><div><h2 id="network-title">网络代理</h2><p>为采集、封面、在线同步、词库和客户端更新设置连接方式。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="network-title">网络代理</h2><p>为采集、封面、在线同步、词库和客户端更新设置连接方式。</p></div></div>
           <form id="network-form" autocomplete="off">
             <fieldset id="network-fields" disabled>
               <div class="network-mode"><label class="checkbox"><input id="network-enabled" type="checkbox">启用自定义 HTTP 代理</label><span id="network-saved-note" role="status">正在读取设置…</span></div>
@@ -101,7 +101,7 @@
           <p class="field-hint">保存后用于后续请求；正在采集时请先暂停。修改后需重新验证源站访问，已有任务和冷却时间保留。外部浏览器的网络设置由浏览器管理。</p>
         </section>
         <section class="maintenance-card maintenance-section" id="backup-section" aria-labelledby="backup-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">↗</span><div><h2 id="backup-title">备份我的资料</h2><p>保存收藏数、阅读状态、黑名单、采集进度、中文词库和程序文件。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="backup-title">备份我的资料</h2><p>保存收藏数、阅读状态、黑名单、采集进度、中文词库和程序文件。</p></div></div>
           <label class="maintenance-field" for="backup-directory">备份到哪个文件夹</label>
           <div class="maintenance-path-row"><input id="backup-directory" type="text" placeholder="例如 D:\EX备份，或粘贴文件夹的完整路径" autocomplete="off" spellcheck="false"><button class="button secondary" id="backup-browse">选择文件夹</button><button class="button secondary" id="backup-save-directory">保存位置</button><button class="button secondary" id="backup-default-directory">恢复默认</button></div>
           <p class="field-hint">支持本机文件夹、移动硬盘及已连接的网络共享路径。不存在的文件夹会自动创建；每次备份生成独立子文件夹。</p>
@@ -114,32 +114,51 @@
           <div id="backup-list" class="backup-list"><p class="backup-empty">正在读取备份…</p></div>
         </section>
         <section class="maintenance-card maintenance-section" id="favorites-section" aria-labelledby="favorites-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">⇄</span><div><h2 id="favorites-title">仅导出 / 合并收藏数</h2><p>在资料库之间迁移已采集的收藏数，按作品 ID 合并。</p></div></div>
-          <div class="collector-identity">
-            <h3>我的采集身份</h3>
-            <p class="field-hint">采集者 ID 在首次启动服务时自动生成并固定保存。填写昵称后点击「生成昵称」，以后可单独修改；停止服务、重新打开后 ID 和昵称保持不变。</p>
-            <p class="collector-id">我的 ID：<code id="collector-id">正在读取…</code></p>
-            <label class="maintenance-field" for="collector-name">显示昵称（选填，最多 40 个字符）</label>
-            <div class="maintenance-path-row"><input id="collector-name" type="text" maxlength="40" autocomplete="off" placeholder="不填写时显示为匿名采集者"><button class="button primary" id="collector-identity-generate" disabled>生成昵称</button><button class="button secondary" id="collector-name-edit" disabled hidden>修改昵称</button><button class="button primary" id="collector-name-save" disabled hidden>保存修改</button><button class="button secondary" id="collector-name-cancel" disabled hidden>取消</button></div>
-            <details class="collector-migration">
-              <summary>换电脑：导出或迁移我的采集身份</summary>
-              <p class="field-hint">在原电脑导出身份，在新电脑检查并迁移，可继续使用同一个 ID。分享收藏数只需下方的收藏数文件。</p>
-              <button class="button secondary" id="collector-identity-export" disabled>导出我的采集身份</button>
-              <label class="maintenance-field favorites-file-label" for="collector-identity-file">选择自己的采集身份文件</label>
-              <div class="maintenance-path-row"><input id="collector-identity-file" type="file" accept=".ehcollector.json,.json,application/json"><button class="button secondary" id="collector-identity-check" disabled>检查采集身份</button></div>
-              <div id="collector-identity-preview" class="prepared-import" hidden>
-                <h3>准备迁移的身份</h3><p class="collector-id">ID：<code id="collector-identity-new-id"></code></p><p id="collector-identity-new-name"></p>
-                <p class="field-hint">迁移前自动备份并暂停采集。已有记录的原采集者 ID 保留；之后自行采集使用这个身份。</p>
-                <label class="checkbox"><input id="collector-identity-confirm" type="checkbox">我确认将当前采集身份切换为上方 ID</label>
-                <button class="button primary" id="collector-identity-import" disabled>备份并迁移我的身份</button>
-              </div>
-            </details>
-            <p id="collector-identity-feedback" class="translation-feedback" role="status" aria-live="polite">旧记录没有采集者信息，会显示为采集者未知；新采集自动记录我的 ID。</p>
+          <div class="maintenance-heading"><div><h2 id="favorites-title">收藏数导入导出</h2><p>按作品 ID 合并收藏数和失败记录，保留本机阅读状态。</p></div></div>
+          <div class="transfer-layout">
+            <div class="transfer-main">
+              <section class="transfer-block">
+                <h3><span data-symbol="file-input"></span>导入并合并</h3>
+          <label class="maintenance-field favorites-file-label" for="favorites-file">选择要合并的收藏数文件</label>
+          <div class="maintenance-path-row"><input id="favorites-file" type="file" accept=".ehfavorites.json,.ehfavorites.zip,.json,.zip,application/json,application/zip"><button class="button secondary" id="favorites-check" disabled>检查收藏数文件</button></div>
+          <p class="field-hint">选择本程序导出的 .ehfavorites.json 或 .ehfavorites.zip 文件，文件最大 128 MiB。程序生成的 ZIP 可直接检查。请核对成功和失败数量，再确认合并。</p>
+          <details class="inline-help merge-rules-help"><summary>收藏数如何合并？查看规则与示例</summary><section class="favorites-merge-rules" aria-labelledby="favorites-rules-title">
+            <h3 id="favorites-rules-title">收藏数如何合并</h3>
+            <p>先按作品 ID（GID）匹配。同一个作品只保留一条收藏数记录。</p>
+            <p><strong>自己的 / 他人的数据：</strong>用导入记录的原采集者 ID，与上方「我的 ID」比较。昵称相同不代表同一个采集者。</p>
+            <table>
+              <thead><tr><th scope="col">导入记录的情况</th><th scope="col">程序如何处理</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">本地还没有成功收藏数</th><td>直接新增，收藏数为 0 也可新增；保留原抓取时间、源站和采集者。</td></tr>
+                <tr><th scope="row">自己的数据<br><span>采集者 ID 与我的 ID 相同</span></th><td>须同时满足：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖；任一条件不满足就保留本地记录。</td></tr>
+                <tr><th scope="row">他人的数据<br><span>采集者 ID 非空且与我的 ID 不同</span></th><td>只要<strong>收藏数更大</strong>就覆盖，<strong>不比较抓取时间</strong>；时间相同或更旧也可以。</td></tr>
+                <tr><th scope="row">采集者未知的旧数据</th><td>沿用原规则：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖。</td></tr>
+              </tbody>
+            </table>
+            <p><strong>已有记录的收藏数相同或减少时，一律保留本地记录。</strong>接受覆盖时，收藏数、原抓取时间、源站和原采集者一起替换；不会改成导入时间，也不会归到导入者名下。</p>
+            <p><strong>失败记录按时间合并：</strong>仅在失败时间晚于合并后保留的成功记录，且晚于已有失败记录时新增或更新；同时间保留已有结果。失败不会删除成功收藏数，曾成功后刷新失败的作品继续保留上次数值。原抓取时间和失败时间均不会改为导入时间，不会导入对方的任务队列或自动重试。</p><p class="favorites-rule-example">例如：本地收藏数为 100，导入的是更早抓取的 120。来自他人时会更新为 120；来自自己或未知采集者时会保留 100。即使本地原记录也是这位他人采集的，仍以「我的 ID」判断。</p>
+            <p>检查文件只显示预计结果。确认合并后，程序暂停采集并自动备份，再按当时的数据执行上述规则。重复导入同一文件不会新增重复作品；阅读状态、黑名单和采集队列保留。</p>
+          </section></details>
+          <div id="favorites-preview" class="prepared-import" hidden>
+            <h3>收藏数文件已校验</h3><p class="path-hint" id="favorites-file-name"></p>
+            <dl class="translation-stats"><div><dt>成功收藏数</dt><dd id="favorites-total">—</dd></div><div><dt>预计新增</dt><dd id="favorites-added">—</dd></div><div><dt>预计更新</dt><dd id="favorites-updated">—</dd></div><div><dt>保留现有</dt><dd id="favorites-kept">—</dd></div></dl>
+            <dl class="translation-stats"><div><dt>失败记录</dt><dd id="favorites-failed-total">—</dd></div><div><dt>失败预计新增</dt><dd id="favorites-failed-added">—</dd></div><div><dt>失败预计更新</dt><dd id="favorites-failed-updated">—</dd></div><div><dt>失败跳过</dt><dd id="favorites-failed-kept">—</dd></div></dl><p class="field-hint" id="favorites-preview-detail"></p>
+            <label class="checkbox"><input id="favorites-confirm" type="checkbox">我确认按上述规则合并成功收藏数与失败记录</label>
+            <button class="button primary" id="favorites-import" disabled>备份当前资料并合并记录</button>
           </div>
+              </section>
+          <div id="favorites-operation" class="operation-feedback" role="status" aria-live="polite" aria-atomic="true" aria-busy="false" data-state="info">
+            <strong id="favorites-phase">等待操作</strong>
+            <progress id="favorites-progress" aria-label="正在处理收藏数与失败记录" hidden></progress>
+            <p id="favorites-feedback" class="translation-feedback">导出不会访问源站。合并前自动轻量备份，并暂停当前采集；进度和阅读标记保留。</p>
+            <p id="favorites-connection-error" class="error" hidden></p>
+          </div>
+              <section class="transfer-block">
+                <h3><span data-symbol="file-output"></span>导出与分享</h3>
           <p class="field-hint">文件包含成功收藏数和抓取失败记录，保留原时间、源站和成功记录的原采集者。失败项附带打开源站作品所需的访问标识、尝试次数及通用失败类型；不包含原始报错、作品目录、阅读状态、黑名单、采集队列或登录信息。</p>
           <button class="button secondary" id="favorites-export" disabled>导出收藏数和失败记录</button>
           <details class="favorites-share-guide" id="favorites-share-guide">
-            <summary>如何在 GitHub 讨论区分享收藏数（点击展开）</summary>
+            <summary>如何在 GitHub 讨论区分享收藏数</summary>
             <div class="favorites-share-content">
               <p>GitHub Discussions 是本项目的交流区。你可以在那里发帖上传收藏数 ZIP，其他用户下载后在客户端检查并合并。首次分享需要注册或登录 GitHub；上传和发布在浏览器中完成。</p>
               <div class="favorites-share-links">
@@ -171,42 +190,33 @@
               <p>讨论区首页：<a href="https://github.com/IGreyeyes/exhentai-local-catalog/discussions" target="_blank" rel="noopener noreferrer">https://github.com/IGreyeyes/exhentai-local-catalog/discussions</a><br>置顶分享说明：<a href="https://github.com/IGreyeyes/exhentai-local-catalog/discussions/1" target="_blank" rel="noopener noreferrer">https://github.com/IGreyeyes/exhentai-local-catalog/discussions/1</a></p>
             </div>
           </details>
-          <label class="maintenance-field favorites-file-label" for="favorites-file">选择要合并的收藏数文件</label>
-          <div class="maintenance-path-row"><input id="favorites-file" type="file" accept=".ehfavorites.json,.ehfavorites.zip,.json,.zip,application/json,application/zip"><button class="button secondary" id="favorites-check" disabled>检查收藏数文件</button></div>
-          <p class="field-hint">选择本程序导出的 .ehfavorites.json 或 .ehfavorites.zip 文件，文件最大 128 MiB。程序生成的 ZIP 可直接检查。请核对成功和失败数量，再确认合并。</p>
-          <details class="inline-help merge-rules-help"><summary>收藏数如何合并？查看规则与示例</summary><section class="favorites-merge-rules" aria-labelledby="favorites-rules-title">
-            <h3 id="favorites-rules-title">收藏数如何合并</h3>
-            <p>先按作品 ID（GID）匹配。同一个作品只保留一条收藏数记录。</p>
-            <p><strong>自己的 / 他人的数据：</strong>用导入记录的原采集者 ID，与上方「我的 ID」比较。昵称相同不代表同一个采集者。</p>
-            <table>
-              <thead><tr><th scope="col">导入记录的情况</th><th scope="col">程序如何处理</th></tr></thead>
-              <tbody>
-                <tr><th scope="row">本地还没有成功收藏数</th><td>直接新增，收藏数为 0 也可新增；保留原抓取时间、源站和采集者。</td></tr>
-                <tr><th scope="row">自己的数据<br><span>采集者 ID 与我的 ID 相同</span></th><td>须同时满足：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖；任一条件不满足就保留本地记录。</td></tr>
-                <tr><th scope="row">他人的数据<br><span>采集者 ID 非空且与我的 ID 不同</span></th><td>只要<strong>收藏数更大</strong>就覆盖，<strong>不比较抓取时间</strong>；时间相同或更旧也可以。</td></tr>
-                <tr><th scope="row">采集者未知的旧数据</th><td>沿用原规则：<strong>抓取时间更晚，而且收藏数更大</strong>，才覆盖。</td></tr>
-              </tbody>
-            </table>
-            <p><strong>已有记录的收藏数相同或减少时，一律保留本地记录。</strong>接受覆盖时，收藏数、原抓取时间、源站和原采集者一起替换；不会改成导入时间，也不会归到导入者名下。</p>
-            <p><strong>失败记录按时间合并：</strong>仅在失败时间晚于合并后保留的成功记录，且晚于已有失败记录时新增或更新；同时间保留已有结果。失败不会删除成功收藏数，曾成功后刷新失败的作品继续保留上次数值。原抓取时间和失败时间均不会改为导入时间，不会导入对方的任务队列或自动重试。</p><p class="favorites-rule-example">例如：本地收藏数为 100，导入的是更早抓取的 120。来自他人时会更新为 120；来自自己或未知采集者时会保留 100。即使本地原记录也是这位他人采集的，仍以「我的 ID」判断。</p>
-            <p>检查文件只显示预计结果。确认合并后，程序暂停采集并自动备份，再按当时的数据执行上述规则。重复导入同一文件不会新增重复作品；阅读状态、黑名单和采集队列保留。</p>
-          </section></details>
-          <div id="favorites-preview" class="prepared-import" hidden>
-            <h3>收藏数文件已校验</h3><p class="path-hint" id="favorites-file-name"></p>
-            <dl class="translation-stats"><div><dt>成功收藏数</dt><dd id="favorites-total">—</dd></div><div><dt>预计新增</dt><dd id="favorites-added">—</dd></div><div><dt>预计更新</dt><dd id="favorites-updated">—</dd></div><div><dt>保留现有</dt><dd id="favorites-kept">—</dd></div></dl>
-            <dl class="translation-stats"><div><dt>失败记录</dt><dd id="favorites-failed-total">—</dd></div><div><dt>失败预计新增</dt><dd id="favorites-failed-added">—</dd></div><div><dt>失败预计更新</dt><dd id="favorites-failed-updated">—</dd></div><div><dt>失败跳过</dt><dd id="favorites-failed-kept">—</dd></div></dl><p class="field-hint" id="favorites-preview-detail"></p>
-            <label class="checkbox"><input id="favorites-confirm" type="checkbox">我确认按上述规则合并成功收藏数与失败记录</label>
-            <button class="button primary" id="favorites-import" disabled>备份当前资料并合并记录</button>
+              </section>
+            </div>
+          <div class="collector-identity">
+            <h3><span data-symbol="badge-check"></span>我的采集身份</h3>
+            <p class="field-hint">ID 由本机首次启动时生成，修改昵称不影响 ID。</p>
+            <p class="collector-id">我的 ID：<code id="collector-id">正在读取…</code></p>
+            <label class="maintenance-field" for="collector-name">显示昵称（选填，最多 40 个字符）</label>
+            <div class="maintenance-path-row"><input id="collector-name" type="text" maxlength="40" autocomplete="off" placeholder="不填写时显示为匿名采集者"><button class="button primary" id="collector-identity-generate" disabled>生成昵称</button><button class="button secondary" id="collector-name-edit" disabled hidden>修改昵称</button><button class="button primary" id="collector-name-save" disabled hidden>保存修改</button><button class="button secondary" id="collector-name-cancel" disabled hidden>取消</button></div>
+            <details class="collector-migration">
+              <summary>换电脑：导出或迁移我的采集身份</summary>
+              <p class="field-hint">在原电脑导出身份，在新电脑检查并迁移，可继续使用同一个 ID。分享收藏数时不需要身份文件。</p>
+              <button class="button secondary" id="collector-identity-export" disabled>导出我的采集身份</button>
+              <label class="maintenance-field favorites-file-label" for="collector-identity-file">选择自己的采集身份文件</label>
+              <div class="maintenance-path-row"><input id="collector-identity-file" type="file" accept=".ehcollector.json,.json,application/json"><button class="button secondary" id="collector-identity-check" disabled>检查采集身份</button></div>
+              <div id="collector-identity-preview" class="prepared-import" hidden>
+                <h3>准备迁移的身份</h3><p class="collector-id">ID：<code id="collector-identity-new-id"></code></p><p id="collector-identity-new-name"></p>
+                <p class="field-hint">迁移前自动备份并暂停采集。已有记录的原采集者 ID 保留；之后自行采集使用这个身份。</p>
+                <label class="checkbox"><input id="collector-identity-confirm" type="checkbox">我确认将当前采集身份切换为上方 ID</label>
+                <button class="button primary" id="collector-identity-import" disabled>备份并迁移我的身份</button>
+              </div>
+            </details>
+            <p id="collector-identity-feedback" class="translation-feedback" role="status" aria-live="polite">旧记录没有采集者信息，会显示为采集者未知；新采集自动记录我的 ID。</p>
           </div>
-          <div id="favorites-operation" class="operation-feedback" role="status" aria-live="polite" aria-atomic="true" aria-busy="false" data-state="info">
-            <strong id="favorites-phase">等待操作</strong>
-            <progress id="favorites-progress" aria-label="正在处理收藏数与失败记录" hidden></progress>
-            <p id="favorites-feedback" class="translation-feedback">导出不会访问源站。合并前自动轻量备份，并暂停当前采集；进度和阅读标记保留。</p>
-            <p id="favorites-connection-error" class="error" hidden></p>
           </div>
         </section>
         <section class="maintenance-card maintenance-section" id="restore-section" aria-labelledby="restore-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">↙</span><div><h2 id="restore-title">导入已有备份</h2><p>从备份恢复收藏数、阅读状态、黑名单、采集进度和中文词库。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="restore-title">导入已有备份</h2><p>从备份恢复收藏数、阅读状态、黑名单、采集进度和中文词库。</p></div></div>
           <label class="maintenance-field" for="restore-directory">备份文件夹</label>
           <div class="maintenance-path-row"><input id="restore-directory" type="text" placeholder="粘贴包含 manifest.json 的那一份备份文件夹路径" autocomplete="off" spellcheck="false"><button class="button secondary" id="restore-browse">选择文件夹</button><button class="button primary" id="maintenance-check-restore" disabled>检查备份</button></div>
           <p class="field-hint">可粘贴其他磁盘上的备份路径，也可在「备份资料」中点击「导入这份」。选择具体的一份备份，而不是存放所有备份的父文件夹。</p>
@@ -221,7 +231,7 @@
           </div>
         </section>
         <section class="maintenance-card maintenance-section" id="catalog-section" aria-labelledby="catalog-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">↻</span><div><h2 id="catalog-title">更新作品目录</h2><p>导入已下载的新版目录，继续保留你的收藏资料和登录设置。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="catalog-title">更新作品目录</h2><p>导入已下载的新版目录，继续保留你的收藏资料和登录设置。</p></div></div>
           <div class="catalog-download-guide" aria-labelledby="catalog-download-title">
             <div class="catalog-download-heading"><div><h3 id="catalog-download-title">先下载新版作品目录</h3><p>打开 GitHub 发布页，在附件中下载目录压缩包，无需手动解压。</p></div><a id="catalog-download" class="button primary" href="https://github.com/URenko/e-hentai-db/releases/tag/nightly" target="_blank" rel="noopener noreferrer">前往 GitHub 下载目录 ↗</a></div>
             <ol class="catalog-download-steps">
@@ -240,7 +250,7 @@
           <div id="prepared-import" class="prepared-import" hidden><h3>新版目录已准备好</h3><table><thead><tr><th>项目</th><th>当前目录</th><th>准备导入</th></tr></thead><tbody><tr><td>作品记录</td><td id="import-old-count">—</td><td id="import-new-count">—</td></tr><tr><td>标签数量</td><td id="import-old-tags">—</td><td id="import-new-tags">—</td></tr><tr><td>最新作品发布日</td><td id="import-old-date">—</td><td id="import-new-date">—</td></tr></tbody></table><p id="import-warning" class="maintenance-warning" hidden></p><label id="allow-older-label" class="checkbox" hidden><input id="allow-older-import" type="checkbox">我确认要使用这个较旧的快照</label><p class="field-hint">推荐先完整备份再应用。两种方式都会暂停采集，并保留收藏数、阅读状态、任务进度和中文词库。</p><div class="catalog-apply-actions"><button class="button primary" id="maintenance-apply">备份旧版并应用更新</button><button class="button secondary catalog-skip-backup" id="maintenance-apply-no-backup">不备份直接应用更新</button></div><p class="field-hint">不备份时，切换失败仍尝试回退旧版；成功后不会保留一份可供日后恢复的旧版备份。</p></div>
         </section>
         <section class="maintenance-card maintenance-section" id="translations-section" aria-labelledby="translations-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">译</span><div><h2 id="translations-title">中文词库</h2><p>检查官方版本，一键更新标签译名。更新成功后立即生效。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="translations-title">中文词库</h2><p>检查官方版本，一键更新标签译名。更新成功后立即生效。</p></div></div>
           <div class="translation-heading"><strong id="translation-state" class="translation-badge">正在读取本地词库…</strong><a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">EhTagTranslation 官方词库 ↗</a></div>
           <dl class="translation-stats"><div><dt>本地版本</dt><dd id="translation-local-version">—</dd></div><div><dt>词条数量</dt><dd id="translation-entry-count">—</dd></div><div><dt>词库日期</dt><dd id="translation-local-date">—</dd></div><div><dt>官方最新版</dt><dd id="translation-latest-version">尚未检查</dd></div></dl>
           <p class="path-hint">最近检查：<span id="translation-checked-at">尚未检查</span></p>
@@ -249,7 +259,7 @@
           <p class="field-hint">检查和下载需要网络。更新失败会保留原词库；成功后刷新已打开的搜索或记录页即可显示新译名，无需停止服务。词库只用于标签，不翻译作品标题。</p>
         </section>
         <section class="maintenance-card maintenance-section" id="covers-section" aria-labelledby="covers-title">
-          <div class="maintenance-heading"><span class="maintenance-icon" aria-hidden="true">▧</span><div><h2 id="covers-title">封面缓存</h2><p>可见封面首次下载后保存在本机，再次查看直接读取缓存。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="covers-title">封面缓存</h2><p>可见封面首次下载后保存在本机，再次查看直接读取缓存。</p></div></div>
           <div class="cover-cache-stats"><div><span>已缓存</span><strong id="cover-cache-count">—</strong></div><div><span>缓存大小</span><strong id="cover-cache-size">—</strong></div><div><span>暂时失败</span><strong id="cover-cache-failed">—</strong></div></div>
           <p class="path-hint">缓存位置：<span id="cover-cache-path">—</span></p>
           <button id="cover-retry" class="button secondary" type="button">重试失败封面</button>

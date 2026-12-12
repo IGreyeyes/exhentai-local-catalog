@@ -71,15 +71,19 @@ def startup_page(message, failed=False, missing_root=None):
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>{TITLE}</title><style>
-    body{{margin:0;background:#f6f8f7;color:#243a35;font-family:'Microsoft YaHei',sans-serif}}
-    main{{max-width:680px;margin:7vh auto;padding:32px;background:white;border-radius:18px}}[hidden]{{display:none!important}}
-    h1{{font-size:26px}}p{{line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere}}
-    progress{{width:100%;accent-color:#247b64}}.hint{{color:#718079;font-size:14px}}
-    li{{line-height:1.9}}.directory{{background:#edf5f0;padding:12px;border-radius:8px}}a{{color:#247b64}}
-    .actions{{display:flex;gap:10px;flex-wrap:wrap}}button{{padding:10px 16px;border:1px solid #bfd3c9;border-radius:8px;background:white;color:#245c49;cursor:pointer;font:inherit}}
-    button.primary{{background:#247b64;color:white}}button:disabled{{opacity:.6;cursor:wait}}
-    @media(max-width:600px){{main{{margin:16px;padding:20px}}h1{{font-size:23px}}}}
-    </style><main><h1 id="startup-title">{heading}</h1>
+    :root{{color-scheme:light dark;font:15px/1.7 'Segoe UI','Microsoft YaHei UI',sans-serif;
+      --page:#fff;--text:#191c23;--muted:#626977;--line:#d7dae2;--wash:#f0f2f5;--accent:#cb2d46}}
+    @media(prefers-color-scheme:dark){{:root{{--page:#1a1b1f;--text:#f5f6f8;--muted:#b1b6c2;--line:#40444d;--wash:#26282e;--accent:#ff8292}}}}
+    body{{margin:0;background:var(--page);color:var(--text)}}
+    main{{max-width:680px;margin:8vh auto;padding:26px}}[hidden]{{display:none!important}}
+    .brand{{font:700 21px 'Segoe UI',sans-serif;color:var(--accent);padding-bottom:20px;border-bottom:1px solid var(--line)}}
+    h1{{font-size:23px;margin-top:22px}}p{{white-space:pre-wrap;overflow-wrap:anywhere}}
+    progress{{width:100%;accent-color:var(--accent)}}.hint{{color:var(--muted);font-size:13px}}
+    li{{line-height:1.9}}.directory{{background:var(--wash);padding:12px;border-radius:6px}}a{{color:var(--accent)}}
+    .actions{{display:flex;gap:10px;flex-wrap:wrap}}button{{padding:7px 16px;border:1px solid var(--line);border-radius:6px;background:var(--page);color:var(--text);cursor:pointer;font:inherit}}
+    button.primary{{background:#d3334b;border-color:#d3334b;color:white}}button:disabled{{opacity:.6;cursor:wait}}
+    @media(max-width:600px){{main{{margin:16px;padding:12px}}h1{{font-size:21px}}}}
+    </style><main><div class="brand">ExCatalog</div><h1 id="startup-title">{heading}</h1>
     <p id="progress-message" role="status" aria-live="polite">{html.escape(message)}</p><progress id="startup-progress" {'hidden' if failed or missing else ''}></progress>
     {guidance}<p id="startup-hint" class="hint">{'放好数据库后点击「重新检测」，也可直接关闭窗口，稍后继续。' if missing else '请处理上述问题后重新打开应用。' if failed else '首次解压和建立索引可能需要几分钟，请保持窗口打开。'}</p></main>
     <script>
@@ -255,7 +259,7 @@ def open_desktop(root):
     api = DesktopApi(session)
     needs_catalog = missing_catalog(root)
     initial_page = startup_page("程序包不包含作品数据库，请先下载并放入指定目录。", missing_root=root) if needs_catalog else startup_page("正在检查本地资料…")
-    window = webview.create_window(TITLE, html=initial_page, js_api=api, width=1360, height=900, min_size=(1000, 650), background_color="#f6f8f7")
+    window = webview.create_window(TITLE, html=initial_page, js_api=api, width=1360, height=900, min_size=(1000, 650), background_color="#ffffff")
     api._window = window
     state = {"starting": not needs_catalog, "closing": False, "closed": False}
     gate = threading.Lock()

@@ -28,8 +28,7 @@
     <main id="main-content" tabindex="-1">
       <header class="topbar"><span>资料库 <span class="separator">/</span> <strong>更新日志</strong></span><div class="topbar-actions"></div></header>
       <div class="main-content changelog-content">
-        <div class="changelog-heading"><div><h1>更新日志</h1><p>完整发布记录与合并版本说明，按版本查看更新内容。</p></div><div class="changelog-tools"><label><input id="history-prerelease" type="checkbox">显示预发布版本</label><button id="history-refresh" class="button secondary" disabled>刷新发布记录</button><a id="history-releases" target="_blank" rel="noopener noreferrer">在 GitHub 查看全部发布 ↗</a></div></div>
-        <p id="history-status" class="history-status" role="status">正在读取内置更新日志…</p>
+        <div class="changelog-heading"><h1>更新日志</h1><p id="history-status" class="history-status" role="status">正在读取内置更新日志…</p><div class="changelog-tools"><label><input id="history-prerelease" type="checkbox">显示预发布版本</label><button id="history-refresh" class="button secondary" disabled><span data-symbol="refresh-cw"></span>刷新记录</button><a id="history-releases" target="_blank" rel="noopener noreferrer">全部发布 ↗</a></div></div>
         <div class="history-layout"><nav id="history-list" class="history-list" aria-label="版本列表"></nav><article class="history-detail" aria-labelledby="history-title"><header><div><h2 id="history-title">更新内容</h2><p id="history-meta"></p></div><a id="history-original" target="_blank" rel="noopener noreferrer">在 GitHub 查看原文 ↗</a></header><div id="history-notes" class="client-release-notes"></div></article></div>
       </div>
     </main>

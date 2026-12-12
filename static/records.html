@@ -37,8 +37,7 @@
     <main id="main-content" tabindex="-1">
       <header class="topbar"><span>资料库 <span class="separator">/</span> <strong>已记录</strong></span><div class="topbar-actions"><span class="connection" id="records-connection"><i></i> 本地采集记录</span></div></header>
       <div class="main-content">
-        <section class="records-intro"><div><h1>已记录</h1><p>查看采集结果，整理你的阅读状态。</p></div><button class="button secondary" id="refresh-records"><span aria-hidden="true">↻</span> 刷新记录</button></section>
-        <section class="stats" aria-label="全部记录概况"><div><span>已记录作品</span><strong id="saved-total">—</strong><small>每个作品保留一条最新记录</small></div><div><span>抓取失败</span><strong id="saved-failed">—</strong><small>重试成功后移出失败列表</small></div><div><span>最近 7 天成功采集</span><strong id="saved-recent">—</strong><small>包括首次记录和更新的作品</small></div><div><span>最近一次采集</span><strong id="saved-latest" class="date-value">—</strong><small id="saved-latest-time">—</small></div></section>
+        <div class="record-brief"><section class="stats" aria-label="全部记录概况"><div><span>已记录作品</span><strong id="saved-total">—</strong><small>每个作品保留一条最新记录</small></div><div><span>抓取失败</span><strong id="saved-failed">—</strong><small>重试成功后移出失败列表</small></div><div><span>最近 7 天成功采集</span><strong id="saved-recent">—</strong><small>包括首次记录和更新的作品</small></div><div><span>最近一次采集</span><strong id="saved-latest" class="date-value">—</strong><small id="saved-latest-time">—</small></div></section><button class="button secondary" id="refresh-records"><span aria-hidden="true">↻</span> 刷新记录</button></div>
         <aside class="record-catalog-notice" id="record-catalog-notice" hidden>
           <div><strong id="record-catalog-count"></strong><p>本地作品目录可能较旧。采集记录仍在，更新目录后会按作品 ID 自动补齐已收录作品的标题、标签和封面地址。</p></div>
           <a href="/maintenance#catalog-section">更新作品目录</a>

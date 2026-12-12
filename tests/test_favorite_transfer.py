@@ -545,7 +545,10 @@ class FavoriteTransferTests(unittest.TestCase):
             return urlopen(Request(base + "/api/maintenance/" + name, data=raw, headers={"Content-Type": content_type, "X-Catalog-Token": server.action_token if authorized else "", "Origin": origin or base}), timeout=10)
         try:
             with urlopen(base + "/maintenance") as response:
-                self.assertIn("仅导出 / 合并收藏数", response.read().decode())
+                page = response.read().decode()
+                self.assertIn('id="favorites-title">收藏数导入导出', page)
+                self.assertIn('id="favorites-operation"', page)
+                self.assertLess(page.index('id="favorites-file"'), page.index('id="favorites-operation"'))
             for name, raw in (("favorites-export", b"{}"), ("favorites-prepare", self.raw([]))):
                 with self.assertRaises(HTTPError) as failure:
                     post(name, raw, authorized=False)

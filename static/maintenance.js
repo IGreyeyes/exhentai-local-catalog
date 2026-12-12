@@ -234,7 +234,8 @@
       ui("restore-favorites").textContent=number(restore.summary.favorites);ui("restore-reading").textContent=number(restore.summary.reading_states);ui("restore-jobs").textContent=number(restore.summary.jobs);
       ui("restore-scope").textContent=restore.include_catalog?"恢复范围：收藏资料、采集进度、备份内词库和作品目录。":"恢复范围：收藏资料、采集进度和备份内词库。继续使用当前作品目录。";
     }
-    message(state.message,state.phase==="failed"||state.phase==="interrupted");
+    const merged=state.kind==="favorites-import"&&state.phase==="completed";
+    message(merged?"收藏数合并已完成":state.message,state.phase==="failed"||state.phase==="interrupted");
     controls();
   }
   async function refresh(){

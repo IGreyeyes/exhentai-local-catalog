@@ -1,60 +1,33 @@
-.client-update-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.client-version { font-size: 10px; color: #829178; margin-right: 2px; }
-.client-update-controls .button { font-size: 11px; padding: 7px 10px; }
-.client-update-dialog {
-  width: min(660px, calc(100vw - 40px));
-  max-width: none;
-  max-height: min(760px, calc(100dvh - 48px));
-  margin: auto;
-  padding: 0;
-  overflow: hidden;
-  border: 1px solid #dce5d8;
-  border-radius: 18px;
-  background: #fff;
-  color: #294331;
-  font-family: inherit;
-  box-shadow: 0 24px 90px #14251c35;
-}
-.client-update-dialog[open] { display: flex; flex-direction: column; }
-.client-update-dialog::backdrop { background: #14251c66; }
-.client-update-header { display: flex; align-items: center; gap: 16px; padding: 27px 30px 23px; border-bottom: 1px solid #edf1e9; flex-shrink: 0; }
-.client-update-icon { display: grid; place-items: center; width: 46px; height: 46px; flex-shrink: 0; border-radius: 14px; background: #eaf3e7; color: #3b6f48; font-size: 24px; font-weight: 600; }
-.client-update-heading { min-width: 0; }
-.client-update-eyebrow { margin: 0 0 5px; font-size: 11px; color: #7a8c72; }
-.client-update-dialog h2 { font-size: 22px; line-height: 1.45; margin: 0; overflow-wrap: anywhere; }
-.client-update-body { padding: 23px 30px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.client-update-body:focus-visible { outline: 2px solid #aac2a4; outline-offset: -2px; }
-.client-release-notes { font-size: 14px; line-height: 1.85; overflow-wrap: anywhere; }
-.client-release-notes p { margin: 0 0 14px; }
-.client-release-notes h3 { font-size: 15px; font-weight: 650; line-height: 1.6; margin: 19px 0 10px; }
-.client-release-notes h3:first-child { margin-top: 0; }
-.client-note-list { margin: 0 0 16px; padding-left: 23px; }
-.client-note-list li { padding-left: 6px; margin: 0 0 13px; }
-.client-note-list li:last-child { margin-bottom: 0; }
-.client-note-list li::marker { color: #63845b; font-size: 12px; font-weight: 600; }
-.client-release-notes strong { font-weight: 650; color: #284d32; }
-.client-release-notes code { font-size: 12px; padding: 2px 5px; border-radius: 4px; background: #f0f4ec; word-break: break-word; }
-.client-release-notes blockquote { margin: 16px 0; padding: 8px 16px; border-left: 3px solid #b9cfad; color: #6d8064; background: #f7faf4; }
-.client-release-notes pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 16px; background: #f2f6ee; border-radius: 6px; }
-.client-release-notes pre code { padding: 0; background: none; }
-.client-release-notes a { color: #486f45; }
-.client-update-message { margin: 18px 0 0; padding: 12px 14px; border-radius: 8px; background: #f3f7ef; font-size: 12px; line-height: 1.75; color: #76866a; overflow-wrap: anywhere; }
-.client-release-notes[hidden] + .client-update-message { margin-top: 0; }
-.client-update-message.error { color: #a05734; background: #fff3e9; }
-#client-manual-download { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; margin-top: 12px; }
-#client-manual-download[hidden] { display: none; }
-.client-update-dialog progress { width: 100%; height: 7px; margin-top: 17px; accent-color: #668b49; }
-.client-update-actions { display: flex; flex-shrink: 0; justify-content: flex-end; gap: 10px; padding: 17px 30px 22px; border-top: 1px solid #edf1e9; background: #fbfcf9; }
-.client-update-actions .button { min-width: 98px; min-height: 39px; justify-content: center; }
-.topbar:has(.client-update-controls) { height: auto; min-height: 74px; padding-top: 12px; padding-bottom: 12px; }
-.topbar:has(.client-update-controls) .topbar-actions { flex-wrap: wrap; justify-content: flex-end; }
-@media (max-width: 760px) {
-  .client-update-controls .button { font-size: 10px; }
-  .client-update-dialog { width: calc(100vw - 28px); max-height: calc(100dvh - 28px); border-radius: 14px; }
-  .client-update-header { gap: 12px; padding: 21px 20px 19px; }
-  .client-update-icon { width: 40px; height: 40px; border-radius: 12px; font-size: 21px; }
-  .client-update-dialog h2 { font-size: 19px; }
-  .client-update-body { padding: 20px; }
-  .client-release-notes { font-size: 13px; }
-  .client-update-actions { padding: 15px 20px 18px; }
+/* The history reader and WebView2 release dialog use the same text rules. */
+.client-update-controls {display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.client-version {font-size:12px;font-variant-numeric:tabular-nums;color:var(--muted);margin:0 4px}
+.client-update-dialog {border-radius:8px;width:min(660px,94vw);max-width:none;max-height:88dvh}
+.client-update-dialog[open] {display:flex;flex-direction:column}
+.client-update-header,.client-update-actions {display:flex;align-items:center;gap:12px;padding:18px 22px;flex:none}
+.client-update-header {border-bottom:1px solid var(--line)}
+.client-update-icon {display:grid;place-items:center;font-size:20px;width:38px;height:38px;flex:none;background:var(--blush);border-radius:8px;color:var(--accent);font-weight:600}
+.client-update-eyebrow {color:var(--muted);font-size:12px}
+.client-update-heading h2 {font-size:18px}
+.client-update-body {padding:20px 22px;overflow:auto;overscroll-behavior:contain}
+.client-update-message {font-size:13px;white-space:pre-line}
+.client-update-body progress {margin-top:14px}
+.client-update-body a {overflow-wrap:anywhere}
+.client-update-actions {justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--line)}
+.client-release-notes {font-size:14px;line-height:1.85;color:var(--text);overflow-wrap:anywhere}
+.client-release-notes>:first-child {margin-top:0}
+.client-release-notes h3 {font-size:16px;line-height:1.55;margin:22px 0 12px}
+.client-release-notes strong {font-weight:650;color:var(--ink)}
+.client-release-notes p {line-height:1.9;margin:10px 0}
+.client-release-notes p:has(>strong:only-child) {margin:20px 0 5px}
+.client-release-notes p>strong:only-child {font-size:15px}
+.client-note-list {padding-left:22px;margin:12px 0}
+.client-note-list li+li {margin-top:10px}
+.client-note-list li::marker {color:var(--accent)}
+.client-release-notes blockquote {margin:12px 0;border-left:2px solid var(--edge);padding:4px 14px;color:var(--muted)}
+.client-release-notes code {font-size:13px}
+.client-update-body .client-release-notes:not([hidden])+.client-update-message {margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
+@media(max-width:560px) {
+  .client-update-header,.client-update-actions,.client-update-body {padding:15px}
+  .client-update-actions {gap:6px}
+  .client-update-actions .button {flex:1;padding-inline:8px}
 }

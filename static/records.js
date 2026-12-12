@@ -11,7 +11,6 @@
     else if(views.includes(saved)){view=saved;legacyView=view;}
   }catch(failure){ /* Storage can be disabled. */ }
   const labels=new Map();
-  let tags=[],suggestions=[],suggestionIndex=-1,suggestionTimer,suggestionRequest;
   let request,current=null,applied=new URLSearchParams(),loading=false,actionToken="",actionBusy=false;
   let collection="all",jobFilter="";
   const selected=new Set();
@@ -28,53 +27,88 @@
     $("records-previous").disabled=value||!current||current.page<=1;
     $("records-next").disabled=value||!current||current.page>=current.pages;
     $("records-jump").disabled=value||!current;
+    $("select-record-page").disabled=value||!current;
     $("apply-bulk-state").disabled=value||actionBusy||!selected.size;
   }
-  function hideSuggestions(){$("record-suggestions").hidden=true;$("record-tag").setAttribute("aria-expanded","false");$("record-tag").removeAttribute("aria-activedescendant");suggestionIndex=-1;}
-  function renderTags(){
-    $("record-chips").replaceChildren(...tags.map(tag=>{
-      const chip=node("span","tag-chip");chip.append(node("span","",tagName(tag)));
-      if(labels.get(tag)?.translated)chip.append(node("small","tag-original",tag));
-      const remove=node("button","","×");remove.type="button";remove.setAttribute("aria-label",`移除标签 ${tagName(tag)} ${tag}`);
-      remove.onclick=()=>{tags=tags.filter(value=>value!==tag);renderTags();};chip.append(remove);return chip;
-    }));
+  function filterFeedback(message,failed=false){
+    const feedback=$("record-filter-feedback");
+    feedback.hidden=!message;feedback.textContent=message;feedback.classList.toggle("error",failed);
   }
-  function addTag(value){
-    value=value.trim().toLowerCase().replace(/\$$/,"");if(!value)return;
-    if(tags.length>=12&&!tags.includes(value)){error("最多同时筛选 12 个标签。");return;}
-    if(!tags.includes(value))tags.push(value);
-    $("record-tag").value="";clearTimeout(suggestionTimer);suggestionRequest?.abort();hideSuggestions();renderTags();
-  }
-  async function suggest(){
-    suggestionRequest?.abort();const q=$("record-tag").value.trim();if(!q){hideSuggestions();return;}
-    const active=new AbortController();suggestionRequest=active;
-    try{
-      const response=await fetch(`/api/tags?q=${encodeURIComponent(q)}`,{signal:active.signal});if(!response.ok)return;
-      const data=await response.json();if(active.signal.aborted||q!==$("record-tag").value.trim())return;
-      remember(data.labels);suggestions=data.items.filter(tag=>!tags.includes(tag));suggestionIndex=-1;
-      $("record-suggestions").replaceChildren(...suggestions.map((tag,index)=>{
-        const option=node("li");option.id=`record-option-${index}`;option.setAttribute("role","option");option.setAttribute("aria-selected","false");
-        option.append(node("span","suggestion-name",tagName(tag)));if(labels.get(tag)?.translated)option.append(node("small","suggestion-original",tag));
-        option.onpointerdown=event=>{event.preventDefault();addTag(tag);$("record-tag").focus();};return option;
+  function tagField(prefix,key,caption){
+    const box=$(prefix+"-tag-box"),input=$(prefix+"-tag"),chips=$(prefix+"-chips"),list=$(prefix+"-suggestions");
+    let values=[],suggestions=[],index=-1,timer,controller;
+    function close(){
+      clearTimeout(timer);controller?.abort();index=-1;list.hidden=true;
+      input.setAttribute("aria-expanded","false");input.removeAttribute("aria-activedescendant");
+    }
+    function render(){
+      chips.replaceChildren(...values.map(tag=>{
+        const chip=node("span","tag-chip");chip.append(node("span","",tagName(tag)));
+        if(labels.get(tag)?.translated)chip.append(node("small","tag-original",tag));
+        const remove=node("button","","×");remove.type="button";remove.setAttribute("aria-label",`移除${caption} ${tagName(tag)} ${tag}`);
+        remove.onclick=()=>{values=values.filter(value=>value!==tag);render();filterFeedback("标签已调整，待筛选。");};
+        chip.append(remove);return chip;
       }));
-      $("record-suggestions").hidden=!suggestions.length;$("record-tag").setAttribute("aria-expanded",String(Boolean(suggestions.length)));
-    }catch(failure){if(failure.name!=="AbortError")hideSuggestions();}
+    }
+    function add(value){
+      value=value.trim().toLowerCase().replace(/\$$/,"");
+      if(!value)return true;
+      if(!values.includes(value)){
+        if(values.length>=12){filterFeedback(`${caption}最多可选 12 个。`,true);return false;}
+        values.push(value);render();
+      }
+      input.value="";close();filterFeedback("标签已选择，待筛选。");return true;
+    }
+    async function suggest(){
+      const q=input.value.trim();if(!q)return;
+      const active=new AbortController();controller=active;
+      try{
+        const response=await fetch(`/api/tags?q=${encodeURIComponent(q)}`,{signal:active.signal});
+        const data=await response.json();if(active.signal.aborted||q!==input.value.trim())return;
+        if(!response.ok)throw new Error(data.error||"标签建议读取失败");
+        remember(data.labels);suggestions=data.items.filter(tag=>!values.includes(tag));
+        list.replaceChildren(...suggestions.map((tag,i)=>{
+          const option=node("li");option.id=prefix+"-option-"+i;option.setAttribute("role","option");option.setAttribute("aria-selected","false");
+          option.append(node("span","suggestion-name",tagName(tag)));if(labels.get(tag)?.translated)option.append(node("small","suggestion-original",tag));
+          option.onpointerdown=event=>{event.preventDefault();add(tag);input.focus();};return option;
+        }));
+        list.hidden=!suggestions.length;input.setAttribute("aria-expanded",String(!list.hidden));
+      }catch(failure){
+        if(!active.signal.aborted)filterFeedback("标签建议读取失败，请重试或输入完整标签。",true);
+      }
+    }
+    input.oninput=()=>{close();timer=setTimeout(suggest,180);};
+    input.onblur=close;
+    input.onkeydown=event=>{
+      if(event.isComposing)return;
+      if(!list.hidden&&(event.key==="ArrowDown"||event.key==="ArrowUp")){
+        event.preventDefault();const step=event.key==="ArrowDown"?1:-1;
+        index=index<0?(step===1?0:suggestions.length-1):(index+step+suggestions.length)%suggestions.length;
+        [...list.children].forEach((option,i)=>option.setAttribute("aria-selected",String(i===index)));
+        input.setAttribute("aria-activedescendant",list.children[index].id);list.children[index].scrollIntoView({block:"nearest"});
+      }else if(event.key==="Enter"&&input.value.trim()){
+        event.preventDefault();add(index>=0?suggestions[index]:input.value);
+      }else if(event.key==="Escape")close();
+    };
+    document.addEventListener("pointerdown",event=>{if(!box.contains(event.target))close();});
+    return {
+      add,close,commit:()=>add(input.value),
+      write(params){values.forEach(tag=>params.append(key,tag));},
+      reset(params){close();values=params.getAll(key).slice(0,12);render();},
+      sync(params,canonical){
+        const sent=params.getAll(key);
+        const unchanged=values.length===sent.length&&values.every((tag,i)=>tag===sent[i]);
+        if(unchanged){values=[...canonical];render();}
+        params.delete(key);canonical.forEach(tag=>params.append(key,tag));
+        return unchanged;
+      }
+    };
   }
-  $("record-tag").oninput=()=>{clearTimeout(suggestionTimer);suggestionTimer=setTimeout(suggest,180);};
-  $("record-tag").onkeydown=event=>{
-    const open=!$("record-suggestions").hidden&&suggestions.length;
-    if(open&&(event.key==="ArrowDown"||event.key==="ArrowUp")){
-      event.preventDefault();suggestionIndex=suggestionIndex<0?(event.key==="ArrowDown"?0:suggestions.length-1):(suggestionIndex+(event.key==="ArrowDown"?1:-1)+suggestions.length)%suggestions.length;
-      [...$("record-suggestions").children].forEach((option,index)=>option.setAttribute("aria-selected",String(index===suggestionIndex)));
-      $("record-tag").setAttribute("aria-activedescendant",`record-option-${suggestionIndex}`);$("record-suggestions").children[suggestionIndex].scrollIntoView({block:"nearest"});
-    }else if(event.key==="Enter"&&$("record-tag").value.trim()){
-      event.preventDefault();addTag(open&&suggestionIndex>=0?suggestions[suggestionIndex]:$("record-tag").value);
-    }else if(event.key==="Escape")hideSuggestions();
-  };
-  document.addEventListener("pointerdown",event=>{if(!$("record-tag-box").contains(event.target))hideSuggestions();});
+  const included=tagField("record","tag","标签"),excluded=tagField("record-exclude","exclude_tag","屏蔽标签");
+  const tagFields=[included,excluded];
 
   function filters(){
-    const params=new URLSearchParams();tags.forEach(tag=>params.append("tag",tag));
+    const params=new URLSearchParams();
     params.set("tag_mode",$("record-tag-mode").value);
     const text=$("record-query").value.trim();if(text)params.set("q",text);
     params.set("sort",$("record-sort").value);params.set("age",$("record-age").value);
@@ -82,6 +116,7 @@
     params.set("collection",collection);if(jobFilter)params.set("job_id",jobFilter);
     if($("record-source").value)params.set("source",$("record-source").value);
     recordCategory.write(params);
+    tagFields.forEach(field=>field.write(params));
     return params;
   }
   async function post(path,payload){
@@ -143,7 +178,7 @@
     return window.galleryCards.render(item,{
       view,tags:current.tags,labels,collectorIdentity:current.collector_identity,selected,recordControls:true,recordBusy:pendingStates.has(item.gid),
       tagHint:"在已记录作品中筛选此标签",
-      onTag:tag=>{addTag(tag);load(1,true);$("record-filter-title").scrollIntoView({block:"start",behavior:"smooth"});},
+      onTag:tag=>{if(included.add(tag))load(1,true);$("record-filter-title").scrollIntoView({block:"start",behavior:"smooth"});},
       onSelect:(item,checked)=>{checked?selected.add(item.gid):selected.delete(item.gid);updateCards();},
       onOpen:markOpened,onState:setState,
     });
@@ -158,6 +193,8 @@
     $("saved-total").textContent=number(summary.total);$("nav-count").textContent=number(summary.total);$("saved-recent").textContent=number(summary.recent_7_days);
     $("saved-latest").textContent=latest.date;$("saved-latest-time").textContent=latest.time;
     $("saved-failed").textContent=number(summary.failed);
+    $("record-catalog-notice").hidden=!summary.missing_metadata;
+    $("record-catalog-count").textContent=`全部记录中有 ${number(summary.missing_metadata)} 条缺少目录信息`;
     const collectionChoices=[{value:"all",label:"全部记录",count:summary.total},{value:"success",label:"采集成功",count:summary.successful??summary.total},{value:"failed",label:"抓取失败",count:summary.failed||0}];
     $("record-collection-tabs").replaceChildren(...collectionChoices.map(item=>{
       const button=node("button",`record-collection-button${item.value===collection?" active":""}${item.value==="failed"?" failed":""}`);button.type="button";button.dataset.collection=item.value;button.setAttribute("aria-pressed",String(item.value===collection));
@@ -196,33 +233,45 @@
   }
   async function load(page=1,fresh=true,updateHistory=true){
     document.dispatchEvent(new Event("catalog:filters-changed"));
-    if(fresh){if($("record-tag").value.trim())addTag($("record-tag").value);applied=filters();}
+    if(fresh){
+      if(!tagFields.every(field=>field.commit()))return;
+      const next=filters();
+      if(next.toString()!==applied.toString())selected.clear();
+      applied=next;
+    }
     request?.abort();const active=new AbortController();request=active;
     const params=new URLSearchParams(applied);params.set("page",String(Math.max(1,Number(page)||1)));
-    error();hideSuggestions();busy(true);$("records-pagination").hidden=true;
+    error();tagFields.forEach(field=>field.close());busy(true);$("record-bulk").hidden=true;$("records-pagination").hidden=true;
+    filterFeedback("正在筛选记录…");
     $("records-list").replaceChildren(node("div","loading","正在读取已保存的作品…"));
     try{
       await Promise.allSettled([...recordWrites]);if(active.signal.aborted)return;
       const response=await fetch(`/api/records?${params}`,{signal:active.signal});const data=await response.json();
       if(!response.ok)throw new Error(data.error||"记录读取失败，请重试。");if(active.signal.aborted)return;
       remember(data.tag_labels);
-      const sent=applied.getAll("tag");if(tags.length===sent.length&&tags.every((tag,index)=>tag===sent[index])){tags=[...data.tags];renderTags();}
-      applied.delete("tag");params.delete("tag");data.tags.forEach(tag=>{applied.append("tag",tag);params.append("tag",tag);});
-      current=data;render();params.set("page",String(data.page));
+      const sameIncluded=included.sync(params,data.tags),sameExcluded=excluded.sync(params,data.exclude_tags);
+      params.set("page",String(data.page));
+      applied=new URLSearchParams(params);applied.delete("page");
+      current=data;render();
+      const blocked=data.exclude_tags.length;
+      const detail=blocked?`已屏蔽 ${blocked} 个标签 · `:"";
+      const missing=blocked&&data.summary.missing_metadata?"。缺少目录信息的记录无法按标签屏蔽。":"";
+      filterFeedback(sameIncluded&&sameExcluded?`${detail}筛选出 ${number(data.total)} 条记录${missing}`:"标签已调整，待筛选。");
       $("record-action-feedback").textContent="点击爱心标记看过，点击划线圆圈标记不看；再次点击取消。";
       const url="/records?"+params;
       if(updateHistory&&location.pathname+location.search!==url)history.pushState(null,"",url);
     }catch(failure){
       if(failure.name==="AbortError")return;
       current=null;$("records-list").replaceChildren();$("record-summary").textContent="本次读取未完成";
-      error(failure.message==="Failed to fetch"?"无法连接本地服务。请双击“启动搜索.cmd”，然后刷新页面。":failure.message);
+      $("record-bulk").hidden=true;
+      filterFeedback(failure.message==="Failed to fetch"?"本地服务连接中断，筛选结果暂无法确认，请重试。":`筛选未完成：${failure.message}`,true);
     }finally{if(request===active)busy(false);}
   }
-  function clearFilters(){tags=[];collection="all";jobFilter="";selected.clear();$("records-form").reset();recordCategory.set([]);renderTags();hideSuggestions();load(1,true);}
+  function clearFilters(){collection="all";jobFilter="";selected.clear();$("records-form").reset();recordCategory.set([]);tagFields.forEach(field=>field.reset(new URLSearchParams()));load(1,true);}
   function pageTo(value){load(value,false);$("records-heading").scrollIntoView({block:"start"});}
   function restore(){
-    $("records-form").reset();clearTimeout(suggestionTimer);suggestionRequest?.abort();hideSuggestions();
-    const params=new URLSearchParams(location.search);tags=params.getAll("tag").slice(0,12);renderTags();
+    $("records-form").reset();
+    const params=new URLSearchParams(location.search);tagFields.forEach(field=>field.reset(params));
     $("record-tag-mode").value=params.get("tag_mode")==="or"?"or":"and";
     collection=["all","success","failed"].includes(params.get("collection"))?params.get("collection"):"all";jobFilter=params.get("job_id")||"";
     $("record-query").value=params.get("q")||"";
@@ -250,7 +299,7 @@
   $("record-view").onchange=()=>{
     const chosen=$("record-view").value,revision=++viewSaveRevision;view=chosen;
     try{localStorage.setItem("records-view",view);}catch(failure){}
-    if(current)render();$("record-view").disabled=true;
+    if(current&&!loading)render();$("record-view").disabled=true;
     viewSaveQueue=viewSaveQueue.then(()=>post("view",{view:chosen})).then(()=>{
       error();
     }).catch(failure=>error(`显示方式已切换，但尚未保存到本地资料库：${failure.message}。请重新选择后再退出。`)).finally(()=>{if(revision===viewSaveRevision)$("record-view").disabled=false;});

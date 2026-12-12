@@ -34,6 +34,8 @@
 | 采集一段时间后自动休息 | **收藏数采集 → 采集策略** 勾选 **启用定时休息，到时自动继续**，填写连续采集和每次休息的分钟数，再应用设置。 |
 | 源站限流后自动继续 | **收藏数采集 → 采集策略** 勾选 **限流后自动继续**，应用设置后验证并确认采集。 |
 | 查看记录、标记看过 | 打开 **已记录**，点击爱心标记「看过」、划线圆圈标记「不看」；再次点击取消。 |
+| 在记录中屏蔽标签 | **已记录 → 屏蔽标签**，选择中文或英文标签后点击 **筛选记录**。最多 12 个，命中任一就隐藏。可与左侧 AND / OR 标签组合，不能同时包含和屏蔽同一标签。点击 **清空筛选** 恢复，不影响采集和搜索黑名单。 |
+| 采集成功却缺少标题、标签或封面 | **已记录** 顶部会显示全库缺少目录信息的数量。这些作品无法按标签屏蔽。点击提示或卡片上的 **更新作品目录**，新版目录收录后会按作品 ID 自动匹配，无需重新采集。升级客户端不会自动更新目录。 |
 | 备份资料 | **资料库维护 → 备份资料**，选择保存位置，点击 **立即备份**；换电脑时建议勾选「同时备份作品目录」。 |
 | 恢复备份 | **资料库维护 → 恢复备份**，选择具体的一份备份文件夹，检查后确认恢复。 |
 | 更新作品目录 | **资料库维护 → 作品目录**，点击醒目的 **前往 GitHub 下载目录**，将新版 `e-hentai.db.zstd` 放到提示的位置，检查后点击 **备份旧版并应用更新**。 |
@@ -90,6 +92,6 @@ Linux 服务器运行源码时：先暂停采集、备份资料并停止服务�
 
 ---
 
-[v1.2.16 更新说明](RELEASE_NOTES.md) · [源码与构建](DEVELOPMENT.md) · [桌面高级选项](DESKTOP.md) · [同步服务部署](https://github.com/IGreyeyes/exhentai-local-catalog/blob/master/cloudflare/README.md)
+[v1.2.17 更新说明](RELEASE_NOTES.md) · [源码与构建](DEVELOPMENT.md) · [桌面高级选项](DESKTOP.md) · [同步服务部署](https://github.com/IGreyeyes/exhentai-local-catalog/blob/master/cloudflare/README.md)
 
 数据来源：[URenko/e-hentai-db](https://github.com/URenko/e-hentai-db)；中文标签：[EhTagTranslation/Database](https://github.com/EhTagTranslation/Database)。译文归 EhTagTranslation 全体编辑者所有，采用 [CC BY-NC-SA 3.0 CN](https://creativecommons.org/licenses/by-nc-sa/3.0/cn/) 许可。详见 [第三方说明](THIRD_PARTY_NOTICES.md)。

@@ -274,7 +274,10 @@ class Catalog:
     def recorded(self, query):
         """List one record per collected work, retaining failures and earlier successful counts."""
         started=time.monotonic()
-        selection=self.selection({"tag":query.get("tag",[]),"category":query.get("category",[""]),"tag_mode":query.get("tag_mode",["and"])},allow_empty=True,apply_blacklist=False)
+        selection=self.selection(
+            {key:query[key] for key in ("tag","exclude_tag","category","tag_mode") if key in query},
+            allow_empty=True,apply_blacklist=False,
+        )
         tags=selection.tags
         text=query.get("q",[""])[0].strip()
         source=query.get("source",[""])[0]
@@ -317,7 +320,7 @@ class Catalog:
                     SUM(COALESCE(rs.opened_count,0)>0),
                     SUM(COALESCE(rs.state,'none')='none'),SUM(rs.state='planned'),SUM(rs.state='reading'),SUM(rs.state='watched'),SUM(rs.state='ignored'),
                     SUM(f.collection_status='success'),SUM(f.collection_status='failed'),MAX(f.recorded_at)"""+joined,(now-7*86400,)).fetchone()
-                where,values=self.build_filter(db,tags,"",True,selection.categories,tag_mode=selection.tag_mode)
+                where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,selection.tag_mode)
                 clauses=[where];params=list(values)
                 if text:
                     pattern="%"+like_literal(text)+"%"
@@ -356,11 +359,12 @@ class Catalog:
         finally:self.slots.release()
         return {
             "items":items,"total":total,"page":page,"pages":pages,"limit":limit,"tags":list(tags),"categories":list(selection.categories),"category":selection.categories[0] if len(selection.categories)==1 else "","sort":sort,"collection":collection,"job_id":job_id,
-            "tag_mode":selection.tag_mode, "collector_identity":self.favorites.collector_identity(),
+            "tag_mode":selection.tag_mode,"exclude_tags":list(selection.explicit_excluded_tags),
+            "collector_identity":self.favorites.collector_identity(),
             "summary":{"total":summary_row[0],"recent_7_days":summary_row[1] or 0,"last_checked_at":summary_row[2],"missing_metadata":summary_row[3] or 0,"opened":summary_row[4] or 0,
                        "states":{"none":summary_row[5] or 0,"planned":summary_row[6] or 0,"reading":summary_row[7] or 0,"watched":summary_row[8] or 0,"ignored":summary_row[9] or 0},
                        "successful":summary_row[10] or 0,"failed":summary_row[11] or 0,"last_recorded_at":summary_row[12]},
-            "tag_labels":self.translations.labels([*tags,*(tag for item in items for tag in item["tags"])]),
+            "tag_labels":self.translations.labels([*tags,*selection.excluded_tags,*(tag for item in items for tag in item["tags"])]),
             "elapsed_ms":round((time.monotonic()-started)*1000),"snapshot_at":now,
         }
 

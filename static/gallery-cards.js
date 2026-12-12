@@ -114,7 +114,9 @@
           }catch(error){if(image.src===loaded)help.hidden=false;}
         };
         image.onerror=()=>{help.hidden=false;if(!image.src.endsWith("/cover-placeholder.svg"))image.src="/cover-placeholder.svg";};
-        image.src=item.cover_path||"/cover-placeholder.svg";cover.append(image,help);card.append(cover);
+        image.src=item.cover_path||"/cover-placeholder.svg";cover.append(image);
+        if(item.metadata_available)cover.append(help);
+        card.append(cover);
       }
       const head=node("div","saved-card-head");
       if(options.onSelect){
@@ -139,7 +141,11 @@
         if(item.rating_count!=null)details.append(node("span","",`评分人数 ${number(item.rating_count)}`));
         if(item.posted)details.append(node("span","",`发布于 ${dateParts(item.posted).date}`));
         content.append(details);
-      }else content.append(node("p","saved-missing-note","当前作品目录中未找到对应标题和标签，已保存的采集结果仍保留。"));
+      }else{
+        const note=node("p","saved-missing-note","本地目录未收录这部作品，采集记录仍在。");
+        const update=node("a","","更新作品目录");update.href="/maintenance#catalog-section";
+        note.append(update);content.append(note);
+      }
       if(hasCount){
         const own=item.collector_id&&item.collector_id===options.collectorIdentity?.collector_id;
         const label=item.collector_id?`${own?"我 · ":""}${item.collector_name||"匿名采集者"} · ${item.collector_id.slice(0,8)}`:"未知（旧数据）";

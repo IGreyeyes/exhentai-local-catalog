@@ -113,6 +113,37 @@ class RecordedWorksTests(unittest.TestCase):
         self.assertEqual(result['summary']['total'],5)
         with self.assertRaises(ValueError):self.query(tag=['language:english','missing:tag'])
 
+    def test_exclusions_apply_before_count_and_page_without_changing_saved_records(self):
+        self.catalog.favorites.set_tag_blacklist(['language:english'])
+        blocked=['选集','other:anthology','language:chinese']
+        first=self.query(exclude_tag=blocked,limit=1)
+        last=self.query(exclude_tag=blocked,limit=1,page=5)
+        self.assertEqual(first['exclude_tags'],['language:chinese','other:anthology'])
+        self.assertEqual(first['tag_labels']['other:anthology']['name'],'选集')
+        self.assertEqual((first['total'],first['pages'],last['page']),(2,2,2))
+        self.assertEqual([first['items'][0]['gid'],last['items'][0]['gid']],[99,2])
+        self.assertFalse(first['items'][0]['metadata_available'])
+        self.assertEqual((first['summary']['total'],first['summary']['missing_metadata']),(5,1))
+        self.assertEqual(self.query()['total'],5)
+        self.assertEqual(self.catalog.preferences()['tag_blacklist'],['language:english'])
+
+    def test_exclusions_combine_with_filters_and_validate_translated_conflicts(self):
+        data=self.query(tag=['英语','汉语'],tag_mode='or',exclude_tag='选集')
+        self.assertEqual([item['gid'] for item in data['items']],[2,4])
+        self.assertEqual(self.query(tag='英语',exclude_tag='选集',q='book',category='Non-H')['total'],1)
+        self.assertEqual(self.query(exclude_tag='英语',q='book')['total'],0)
+        with self.assertRaisesRegex(ValueError,'同时包含和排除'):
+            self.query(tag='英语',exclude_tag='language:english')
+        with self.assertRaisesRegex(ValueError,'没有这个标签'):
+            self.query(exclude_tag='unknown:missing')
+
+    def test_exclusions_work_on_failed_attempts_and_saved_counts(self):
+        for gid in (1,5,99):self.failure(gid)
+        data=self.query(collection='failed',job_id=42,exclude_tag=['汉语','选集'])
+        self.assertEqual([item['gid'] for item in data['items']],[99])
+        self.assertEqual(data['summary']['failed'],3)
+        self.assertEqual(self.query(collection='success',exclude_tag='英语')['total'],1)
+
     def test_id_titles_source_and_time_filters(self):
         self.assertEqual(self.query(q='99')['items'][0]['gid'],99)
         self.assertEqual(self.query(q='第一冊')['total'],1)
@@ -345,6 +376,12 @@ class RecordedWorksTests(unittest.TestCase):
                 html=response.read().decode('utf-8')
                 self.assertIn('已记录 · EX资料库',html)
                 self.assertIn('/records.js',html)
+                self.assertIn('屏蔽标签',html)
+                self.assertIn('/maintenance#catalog-section',html)
+            with urlopen(root+'/api/records?exclude_tag=language:english&exclude_tag=language:chinese') as response:
+                data=json.load(response)
+                self.assertEqual([item['gid'] for item in data['items']],[99])
+                self.assertEqual(data['summary']['missing_metadata'],1)
             with urlopen(root+'/api/records?sort=favorites_desc&limit=1') as response:
                 data=json.load(response)
                 self.assertEqual(data['total'],5)

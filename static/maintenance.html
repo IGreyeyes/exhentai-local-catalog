@@ -57,6 +57,7 @@
               <p class="field-hint" id="cloud-sync-progress"></p>
             </div>
             <p class="maintenance-feedback" id="cloud-sync-message" role="status"></p>
+            <p class="field-hint" id="sync-unsaved" role="status" hidden>同步设置尚未保存，保存后可检查更新或同步。</p>
             <div class="maintenance-actions">
               <button class="button secondary" id="sync-check">检查更新</button>
               <button class="button primary" id="cloud-sync-now">立即同步</button>
@@ -64,9 +65,15 @@
               <button class="button secondary" id="sync-cancel" hidden>取消同步</button>
             </div>
             <p class="field-hint" id="cloud-sync-last"></p>
-            <form id="sync-options">
-              <label class="maintenance-field" for="cloud-sync-endpoint">订阅地址</label>
-              <div class="maintenance-path-row"><input id="cloud-sync-endpoint" name="endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="HTTPS 地址 # 发布公钥"></div>
+            <form id="sync-options" novalidate>
+              <div class="sync-source" role="group" aria-label="订阅来源">
+                <button id="sync-official" type="button" aria-pressed="true">官方订阅</button>
+                <button id="sync-custom" type="button" aria-pressed="false" aria-controls="sync-custom-address">自定义</button>
+              </div>
+              <div id="sync-custom-address" hidden>
+                <label class="maintenance-field" for="cloud-sync-endpoint">自定义订阅地址</label>
+                <div class="maintenance-path-row"><input id="cloud-sync-endpoint" name="endpoint" type="url" autocomplete="off" spellcheck="false" placeholder="HTTPS 地址#发布公钥" disabled></div>
+              </div>
               <label class="checkbox"><input name="check" type="checkbox">启动时和日常自动检查更新</label>
               <label class="checkbox"><input name="automatic" type="checkbox">发现更新后自动下载并合并</label>
               <label class="checkbox"><input name="failures" type="checkbox">同步本地缺失的失败记录，采集时沿用</label>

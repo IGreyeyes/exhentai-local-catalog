@@ -27,6 +27,7 @@ from sync_publisher import Publisher, DEFAULTS
 def verify(program_directory=None):
     exe = (Path(program_directory) if program_directory else PROJECT / "dist" / "ExCatalog") / "ExCatalog.exe"
     environment = os.environ.copy()
+    environment["EXCATALOG_NO_BACKGROUND_SYNC"] = "1"
     windows = environment.get("SYSTEMROOT", environment.get("SystemRoot", r"C:\Windows"))
     environment["PATH"] = str(Path(windows) / "System32")
     environment.pop("PYTHONHOME", None)
@@ -126,7 +127,7 @@ def verify(program_directory=None):
                         raise AssertionError("Packaged download guide or merge feedback is missing")
             report["cover_retry"] = "retry API, script and all three page controls included"
             cloud = get("/api/cloud-sync")
-            if cloud["admin"] or not cloud["check"] or cloud["automatic"] or "upload_enabled" in cloud:
+            if not cloud["official"] or cloud["admin"] or not cloud["check"] or cloud["automatic"] or "upload_enabled" in cloud:
                 raise AssertionError("Fresh client must check only and never offer uploads")
             with opener.open(base+"/cloud-sync.js",timeout=10) as response:
                 if response.status != 200 or b"cloud-sync/" not in response.read():

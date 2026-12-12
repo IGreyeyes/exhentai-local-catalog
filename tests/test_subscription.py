@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 from pathlib import Path
 import random
@@ -10,7 +12,7 @@ from unittest.mock import patch
 from nacl.signing import SigningKey
 
 from favorites import FavoriteStore
-from subscription import Subscription, DEFAULTS, address
+from subscription import Subscription, DEFAULTS, address, fetch_official, ReleaseRedirect
 from sync_pack import verify, read_pack, public_rows
 from sync_publisher import Publisher
 
@@ -79,6 +81,64 @@ class SubscriptionTests(unittest.TestCase):
         with self.user.connection() as db:
             self.assertEqual([x[0] for x in db.execute("SELECT favorite_count FROM favorites WHERE gid<=2 ORDER BY gid")],[4,1234])
         self.run_sync("check","current")
+
+    def test_official_discovery_persists_and_follows_verified_moves(self):
+        self.client.configure(DEFAULTS.copy())
+        self.assertTrue(self.client.status()["official"])
+        key = self.publisher.status()["public_key"]
+        location = "https://mock.invalid:8080/excatalog-sync"
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()
+        open_local = self.client._open
+
+        def mapped_open(url, offset=0):
+            self.assertTrue(url.startswith(location + "/"))
+            return open_local(self.base + url[len(location):], offset)
+
+        with patch("subscription.OFFICIAL_KEY_HASH", fingerprint), \
+                patch("subscription.fetch_official",return_value=location+"#"+key) as discover, \
+                patch.object(self.client, "_open", side_effect=mapped_open):
+            first = self.run_sync("auto","ready")
+            self.assertTrue(first["official_cached"])
+            self.assertEqual(first["endpoint"],"")
+            self.assertFalse(self.client.cursor)
+            self.client.reload()
+            self.assertEqual(self.run_sync()["local"]["added"],500)
+            discover.assert_called_once()
+            discover.side_effect = ConnectionError()
+            self.assertTrue(self.run_sync("check","current")["cache_fallback"])
+            discover.side_effect = None
+            location = "https://new.invalid/excatalog-sync"
+            discover.return_value = location+"#"+key
+            self.assertFalse(self.run_sync("check","current")["cache_fallback"])
+            self.assertEqual(self.client.cached["endpoint"],discover.return_value)
+
+    def test_official_trust_and_custom_independence(self):
+        with patch("subscription.fetch_official") as discover:
+            self.run_sync("check","ready")
+            discover.assert_not_called()
+            self.client.configure(DEFAULTS.copy())
+            discover.side_effect = TimeoutError()
+            self.assertIn("GitHub",self.run_sync("check","error")["message"])
+            discover.side_effect = None
+            with patch.object(self.client, "_open") as connect:
+                for base in ("https://mock.invalid", "http://mock.invalid", "https://user@mock.invalid"):
+                    discover.return_value = base+"#"+"0"*64
+                    self.run_sync("check","error")
+                connect.assert_not_called()
+            self.assertFalse(self.client.status()["official_cached"])
+            self.assertFalse(self.client.cursor)
+
+    def test_official_release_fallback_and_restricted_redirects(self):
+        with patch("subscription.build_opener") as builder:
+            opener = builder.return_value
+            opener.open.side_effect = [HTTPError("mock",404,"missing",{},None), io.BytesIO(b"url\n")]
+            self.assertEqual(fetch_official(None),"url")
+            self.assertIn("/download/v1.5.1/",opener.open.call_args.args[0])
+            opener.open.side_effect = [io.BytesIO(b"x"*2049)]
+            with self.assertRaises(ValueError):
+                fetch_official(None)
+        with self.assertRaises(ValueError):
+            ReleaseRedirect().redirect_request(None,None,302,"",{},"https://other.invalid/asset")
 
     def test_pause_resume_and_cancel(self):
         with self.author.connection() as db:

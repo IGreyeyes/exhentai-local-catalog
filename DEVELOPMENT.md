@@ -95,6 +95,37 @@ flowchart TD
 
 ## 构建桌面发布包
 
+### 官方订阅配置（v1.5.1 起）
+
+客户端默认使用官方订阅，已有自定义地址或 EXCATALOG_SUBSCRIPTION 仍然优先。GitHub 正式 Release 另附 `ExCatalog-Subscription.txt`，UTF-8 单行内容形如 `https://sync.example.invalid:8080/excatalog-sync#公钥`，井号后是 64 位十六进制发布公钥。该附件独立于客户端 ZIP，管理员单独维护，不进源码。只放公开地址和公钥，不允许放私钥、账号、认证头或用户数据。
+
+客户端先读取最新正式版附件。如果找不到，兼容回查 v1.5.1 的同名附件。换地址时更新公开附件，保留原签名密钥。验签公钥的 SHA256 指纹内置于 subscription.py，计算对象为小写十六进制公钥的 ASCII 文本。轮换密钥需要随新版客户端更新指纹。清单验证成功后缓存地址，手动检查会重新获取配置。
+
+共用现有 HTTPS 站点时，将独立片段放在对应的 server 块内。保留原站点及其他服务的 include，避免直接替换整个站点。仅将 GET 清单和包请求交给独立的分发端口，禁止透传站点登录信息。测试通过后平滑重载 Nginx。
+
+```nginx
+location = /excatalog-sync { return 404; }
+location ^~ /excatalog-sync/ {
+    if ($uri !~ "^/excatalog-sync/(manifest|packs/[0-9a-f]{64})$") { return 404; }
+    if ($request_method != GET) { return 405; }
+    proxy_pass http://127.0.0.1:18766/;
+    proxy_pass_request_body off;
+    proxy_pass_request_headers off;
+    proxy_set_header Host 127.0.0.1:18766;
+    proxy_set_header Content-Length "";
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header Range $http_range;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+    proxy_intercept_errors off;
+    default_type application/octet-stream;
+    add_header X-Content-Type-Options nosniff always;
+}
+```
+
+v1.5.0 发布服务与本次客户端兼容，已部署的发布服务无需为官方订阅入口重启。测试环境设置 EXCATALOG_NO_BACKGROUND_SYNC=1 可关闭后台定时器，仍可在模拟服务上手动检查并同步。
+
 ### 只读同步与 Ubuntu 部署（v1.5.0 起）
 
 普通用户不运行下载服务。使用 Python 3.14（含 `compression.zstd` 和 SQLite），在服务专用虚拟环境安装 `PyNaCl==1.6.2`。运行 `python -m unittest discover -s tests -p test_subscription.py` 进行临时库、回环模拟分发验证。旧版 cloudflare 目录及其测试仅供历史追溯，不部署，不从旧公共库导入。

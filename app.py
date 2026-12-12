@@ -11,6 +11,7 @@ import base64
 import binascii
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -511,7 +512,8 @@ class Server(ThreadingHTTPServer):
             return busy() or bool(thread and thread.is_alive())
 
         self.cloud_sync = Subscription(store, self.catalog_gate, sync_busy, self.network,
-                                       start=not self.publisher and not self.publish_error)
+                                       start=not self.publisher and not self.publish_error
+                                       and os.getenv("EXCATALOG_NO_BACKGROUND_SYNC") != "1")
 
     def cover_test_url(self, gid=None):
         with self.catalog_gate:

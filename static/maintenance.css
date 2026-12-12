@@ -167,6 +167,12 @@
 #cloud-sync-progress { min-height:1.5em; font-variant-numeric:tabular-nums }
 #cloud-sync-section form { margin-top:16px; padding-block:12px; border-top:1px solid var(--line,#84939855) }
 #cloud-sync-section .checkbox { margin:10px 0 }
+.sync-source { display:inline-grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:min(100%,212px); padding:3px; background:var(--aside); border:1px solid var(--edge); border-radius:var(--radius); margin-block:4px 8px }
+.sync-source button { font-size:13px; min-height:32px; font-weight:550; color:var(--muted); border-radius:4px }
+.sync-source button:hover { color:var(--ink) }
+.sync-source button[aria-pressed="true"] { color:var(--accent); background:var(--paper); box-shadow:0 1px 3px #0002 }
+#sync-unsaved { color:var(--gold) }
+#sync-action, #cloud-sync-message, #sync-step { overflow-wrap:anywhere }
 #publish-key, #sync-notice { overflow-wrap:anywhere }
 #sync-action:empty, #publish-preview:empty { display:none }
 #publish-options input { max-width:100% }

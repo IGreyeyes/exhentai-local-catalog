@@ -9,17 +9,31 @@ import time
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, ProxyHandler
+from urllib.request import HTTPRedirectHandler, Request, build_opener, ProxyHandler
 
+from client_version import REPOSITORY
 from network_settings import NoTestRedirect
 from sync_pack import digest, verify
 from sync_merge import setting, save, apply_packs
 
 DEFAULTS = dict(endpoint="", check=True, automatic=False, failures=True)
+OFFICIAL_FILE = "ExCatalog-Subscription.txt"
+OFFICIAL_BASE = f"https://github.com/{REPOSITORY}/releases"
+OFFICIAL_KEY_HASH = "433853b45b38e16d4cf339b5dc5920730ec5f3838721442f0ce28cc42d0df9e6"
 
 
 class Interrupted(Exception):
     pass
+
+
+class ReleaseRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urlsplit(newurl)
+        if parts.scheme != "https" or parts.netloc not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+        }:
+            raise ValueError("官方订阅配置的下载地址不受信任。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def address(value):
@@ -33,6 +47,37 @@ def address(value):
     except ValueError:
         pass
     raise ValueError("请填写管理员提供的完整 HTTPS 订阅地址（包含 # 后的发布公钥）。")
+
+
+def official_address(value):
+    try:
+        url, key = address(value)
+        parts = urlsplit(url)
+        if (parts.scheme == "https" and parts.port != 0 and not parts.username and "@" not in parts.netloc
+                and not any(c.isspace() or c == "\\" for c in value)
+                and hashlib.sha256(key.encode()).hexdigest() == OFFICIAL_KEY_HASH):
+            return url, key
+    except (ValueError, AttributeError, TypeError):
+        pass
+    raise ValueError("官方订阅地址或发布公钥不匹配，未连接下载服务。")
+
+
+def fetch_official(network):
+    proxy = network.handler() if network else ProxyHandler({})
+    opener = build_opener(proxy, ReleaseRedirect())
+    # Later releases can replace the descriptor without rebuilding older clients.
+    for path in ("latest/download", "download/v1.5.1"):
+        try:
+            with opener.open(f"{OFFICIAL_BASE}/{path}/{OFFICIAL_FILE}", timeout=10) as response:
+                raw = response.read(2049)
+            if len(raw) > 2048:
+                raise ValueError("官方订阅配置大小异常。")
+            return raw.decode("utf-8-sig").strip()
+        except HTTPError as error:
+            error.close()
+            if error.code != 404:
+                raise
+    raise ValueError("官方订阅配置尚未发布，请稍后重试。")
 
 
 def plan(info, version):
@@ -69,7 +114,8 @@ class Subscription:
         with self.store().connection() as db, self.lock:
             self.config = setting(db, "config", self.default)
             self.cursor = setting(db, "cursor", {})
-            self.state.update(remote=None, message="", phase="idle")
+            self.cached = setting(db, "official", {})
+            self.state.update(remote=None, message="", phase="idle", cache_fallback=False)
             self.due = time.monotonic() + random.randrange(3, 30)
 
     def _schedule(self):
@@ -77,7 +123,7 @@ class Subscription:
             with self.lock:
                 if time.monotonic() >= self.due and not self.state["running"] and not self.busy():
                     self.due = time.monotonic() + random.randrange(72000, 86400)
-                    if self.config["endpoint"] and self.config["check"] and self.state["phase"] != "paused":
+                    if self.config["check"] and self.state["phase"] != "paused":
                         try:
                             self.trigger("auto")
                         except ValueError:
@@ -85,7 +131,8 @@ class Subscription:
 
     def status(self):
         with self.lock:
-            return {**self.state, **self.config, "local":self.cursor}
+            return {**self.state, **self.config, "local":self.cursor,
+                    "official":not self.config["endpoint"], "official_cached":bool(self.cached)}
 
     def configure(self, data):
         if set(data) != set(DEFAULTS) or any(type(data[k]) is not type(v) for k,v in DEFAULTS.items()):
@@ -99,7 +146,7 @@ class Subscription:
             with self.store().connection() as db:
                 save(db, "config", data)
             self.config = data
-            self.state.update(remote=None, phase="idle", message="同步设置已保存。")
+            self.state.update(remote=None, phase="idle", message="同步设置已保存。", cache_fallback=False)
             self.due = time.monotonic() + random.randrange(72000, 86400)
             return self.status()
 
@@ -114,8 +161,6 @@ class Subscription:
                 return self.status()
             if self.state["running"] or self.busy():
                 raise ValueError("请先等待同步、采集或资料库维护完成。")
-            if not self.config["endpoint"]:
-                raise ValueError("尚未设置订阅地址。")
             self.interrupt.clear()
             self.cancel = False
             self.state.update(phase="checking", running=True, message="正在检查更新…", done=0, total=0, speed=0)
@@ -135,6 +180,27 @@ class Subscription:
         proxy = self.network.handler() if self.network else ProxyHandler({})
         headers = {"Range":f"bytes={offset}-"} if offset else {}
         return build_opener(proxy, NoTestRedirect()).open(Request(url, headers=headers),timeout=20)
+
+    def _resolve(self, config, action):
+        if config["endpoint"]:
+            return address(config["endpoint"])
+        cache = self.cached
+        if cache and action != "check" and 0 <= time.time() - cache["time"] < 86400:
+            return official_address(cache["endpoint"])
+        self._progress("checking", "正在获取官方订阅配置…")
+        try:
+            endpoint = fetch_official(self.network)
+        except (OSError, HTTPException, ValueError) as error:
+            if not cache:
+                if type(error) is ValueError:
+                    raise
+                raise ValueError("无法获取官方订阅配置，请检查 GitHub 连接和代理设置。") from None
+            self.state.update(cache_fallback=True)
+            return official_address(cache["endpoint"])
+        result = official_address(endpoint)
+        self._progress("checking", "正在检查官方数据版本…")
+        self.pending_endpoint = endpoint
+        return result
 
     def _fetch(self, url, meta, path, prior, total):
         size, sha = meta["bytes"], meta["sha256"]
@@ -188,7 +254,9 @@ class Subscription:
         files = []
         try:
             config = self.config
-            url, key = address(config["endpoint"])
+            self.state.update(cache_fallback=False)
+            self.pending_endpoint = None
+            url, key = self._resolve(config, action)
             source = hashlib.sha256(key.encode()).hexdigest()
             previous = self.cursor
             same = previous.get("source") == source
@@ -198,6 +266,15 @@ class Subscription:
             with self._open(url+"/manifest") as response:
                 info = verify(json.loads(response.read(256*1024)),key)
             packages = plan(info,version)
+            # Trust a new location only after it serves a correctly signed manifest.
+            if self.pending_endpoint:
+                self._progress("checking", "已验证官方订阅清单。")
+                with self.gate, self.store().connection() as db:
+                    if setting(db, "config", self.default) != config:
+                        raise ValueError("订阅已变化，请重新检查。")
+                    cache = dict(endpoint=self.pending_endpoint, time=int(time.time()))
+                    save(db, "official", cache)
+                self.cached = cache
             total = sum(p["bytes"] for p in packages)
             with self.lock:
                 self.state["remote"] = dict(**info["full"], size=total, notice=info["notice"],

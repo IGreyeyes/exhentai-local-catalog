@@ -8,7 +8,6 @@ const searchViews=["minimal","compact","extended","thumbnails"];
 let searchView="thumbnails";
 const formCategory=window.galleryCards.categoryFilter($("category"),"作品分类");
 const searchCategory=window.galleryCards.categoryFilter($("search-category"));
-const initialResult = $("results").cloneNode(true);
 const tagLabels = new Map();
 
 function rememberLabels(labels = {}) {
@@ -242,6 +241,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   params.set("page", String(page));
   message(); hideSuggestions(); setBusy(true);
   $("pagination").hidden = true;
+  $("results-heading").textContent="搜索结果";
   $("results-summary").textContent = "正在检索全部匹配记录…";
   $("results").replaceChildren(element("div", "loading", "正在查询本地资料库，请稍候…"));
   try {
@@ -352,8 +352,9 @@ function resetForm() {
   searchRequest?.abort(); suggestionRequest?.abort(); clearTimeout(suggestionTimer);
   searchRequest = null; tags=[];excludeTags=[]; responseData=null; submittedFilters=null;
   $("search-form").reset();$("sort").value="newest";formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
-  $("results").replaceChildren(...[...initialResult.cloneNode(true).children]);
-  $("results-summary").textContent="尚未搜索";
+  $("results").replaceChildren();
+  $("results-heading").textContent="资料库概况";
+  $("results-summary").textContent="";
   $("pagination").hidden=true;setBusy(false);
   $("favorite-coverage").hidden=true;
 }

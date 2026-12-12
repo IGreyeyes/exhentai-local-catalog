@@ -242,3 +242,167 @@ body .filter-drawer #search-advanced>summary span:first-child {font-size:18px;fo
 body .filter-drawer #search-advanced>summary::before {display:none}
 @media(max-width:420px){body .search-box #tag-input::placeholder{font-size:12px}}
 
+/* The home view uses the live catalog totals instead of an empty search illustration. */
+.catalog-stats i {display:none}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats {
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;
+  margin:0;padding:22px 0;background:var(--aside);border:1px solid var(--line);border-radius:8px;
+}
+.search-page .catalog-stats>div {background:transparent}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats>div {
+  display:grid;grid-template-columns:auto minmax(0,1fr);padding:0 22px;gap:3px 14px;
+}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats>div+div {border-left:1px solid var(--edge)}
+.catalog-stats>div>:is(span,strong,small) {grid-column:2;grid-row:auto}
+.catalog-stats i {width:42px;height:42px;border-radius:8px;place-items:center;background:var(--blush);color:var(--accent);grid-row:1/4}
+.catalog-stats i .glyph {width:22px;height:22px}
+.catalog-stats div:nth-child(2) i {color:var(--blue);background:color-mix(in srgb,var(--blue) 12%,transparent)}
+.catalog-stats div:nth-child(3) i {color:var(--positive);background:color-mix(in srgb,var(--positive) 12%,transparent)}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats i {display:grid}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats strong {font-size:23px;color:var(--ink);line-height:1.35;font-weight:650}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats small {display:block;margin:0;font-size:12px;color:var(--muted)}
+.search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats div>span {color:var(--text);font-size:13px}
+.search-page .catalog-stats #latest-date {font-size:12px}
+#results-summary:empty,#results:empty {display:none}
+#results .empty-state,#records-list .empty-state,#results .loading {
+  background:var(--aside);border:1px solid var(--line);color:var(--muted);border-radius:8px;padding:32px 20px;min-height:0;
+}
+.empty-state h3 {color:var(--ink)}
+body .empty-state p {color:var(--muted)}
+body .main-content footer {border-color:var(--line);color:var(--muted)}
+.search-page:not(.collecting-page) .main-content {min-height:calc(100dvh - var(--bar));padding-bottom:24px}
+.search-page:not(.collecting-page) .main-content footer {margin-top:auto}
+.search-page:not(.collecting-page) .catalog-stats {margin-bottom:28px}
+
+/* Collection: keep the running task and the next plan visually separate. */
+#collector-panel {--notice:color-mix(in srgb,var(--gold) 8%,var(--paper));--ok:color-mix(in srgb,var(--positive) 8%,var(--paper))}
+#collector-panel>summary {display:none}
+#collector-panel .collector-body {padding:0;color:var(--text);background:transparent}
+#collector-job {
+  margin:0 0 26px;padding:0 0 20px;border:0;border-bottom:1px solid var(--edge);
+  border-radius:0;background:none;scroll-margin-top:calc(var(--bar) + 12px);
+}
+#collector-job .collector-job-heading {display:flex;align-items:center;gap:12px;justify-content:flex-start;flex-wrap:wrap;margin-bottom:16px}
+#collector-job h3 {display:flex;align-items:center;gap:8px;font-size:18px;margin:0;color:var(--ink)}
+#collector-job h3 .glyph {color:var(--accent);width:21px;height:21px}
+#collector-job-state {font-size:13px;line-height:22px;font-weight:500;display:flex;align-items:center;gap:7px;color:var(--muted)}
+#collector-job-state::before {content:"";display:block;background:currentColor;width:7px;height:7px;border-radius:50%}
+#collector-job:is([data-state=running],[data-state=completed]) #collector-job-state {color:var(--positive)}
+#collector-job:is([data-state=paused],[data-state=awaiting_next],[data-state=completed_with_errors]) #collector-job-state {color:var(--gold)}
+#collector-job .saved-plan-badge {display:flex;align-items:center;gap:6px;padding:0;margin-left:auto;color:var(--muted);background:none;font-size:12px}
+#collector-job .saved-plan-badge .glyph {width:15px;height:15px;color:var(--positive)}
+#collector-panel .task-info {margin-bottom:12px;background:none}
+#collector-panel .task-info summary,#collector-panel :is(.inline-help,.cookie-help)>summary {cursor:pointer;font-weight:500;font-size:13px;color:var(--text)}
+#collector-panel .task-info p {margin:5px 0 0}
+#collector-panel :is(.task-info p,.field-hint,.round-save-note,.collector-step p) {color:var(--muted);font-size:12px;line-height:1.75;overflow-wrap:anywhere}
+#collector-panel .round-active-heading {border:0;padding:0;margin:12px 0 8px;display:flex;justify-content:space-between;gap:8px;color:var(--text);font-size:13px;flex-wrap:wrap}
+#collector-panel #collector-active-percent {color:var(--ink);font-size:14px;font-weight:600;white-space:pre-wrap}
+#collector-panel progress {display:block;height:7px;appearance:none;border:0;border-radius:4px;margin:0 0 16px;width:100%;background:var(--edge);accent-color:var(--red)}
+#collector-panel progress::-webkit-progress-bar {background:var(--edge);border-radius:4px}
+#collector-panel progress::-webkit-progress-value {background:var(--red);border-radius:4px}
+#collector-panel progress::-moz-progress-bar {background:var(--red)}
+#collector-job-counts,#collector-panel :is(.estimate-grid,.round-plan-stats) {
+  margin:16px 0 12px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);
+  grid-template-columns:none;gap:1px;border-radius:8px;overflow:hidden;background:var(--line);border:1px solid var(--line);
+}
+#collector-job-counts>div,#collector-panel :is(.estimate-grid,.round-plan-stats)>div {
+  display:flex;flex-flow:column;gap:5px;background:var(--aside);padding:14px 16px;min-width:0;border:0;border-radius:0;
+}
+#collector-panel dt {font-size:12px;color:var(--muted);margin:0}
+#collector-panel dd {font-size:19px;line-height:1.4;font-weight:620;color:var(--ink);margin:0;overflow-wrap:anywhere}
+#collector-job-counts dd small {font-size:11px;color:var(--muted);font-weight:400;display:inline-block}
+#collector-job-counts div:nth-child(3) dd {color:var(--positive)}
+#collector-job-counts div:nth-child(4) dd {color:var(--accent)}
+#collector-panel #collector-job-message {background:none;color:var(--text);font-size:13px;padding:0;margin:12px 0;line-height:1.7;border:none}
+#collector-panel #collector-job-message:empty {display:none}
+#collector-panel :is(.collector-errors,.collector-schedule-status) {margin:12px 0;background:var(--notice);border:0;border-radius:6px;padding:11px 14px;color:var(--text);font-size:13px}
+#collector-panel :is(.collector-errors summary,.collector-errors li,.collector-errors a) {color:var(--gold);background:none}
+#collector-panel .collector-buttons {gap:9px;margin-top:15px}
+#collector-job #collector-cancel:not(:disabled) {color:var(--accent);margin-left:auto}
+#collector-panel :is(.collector-buttons,.collector-actions,.credential-file-actions) .button {min-height:36px;border-radius:6px;font-size:13px;font-weight:500;padding:7px 13px}
+#collector-panel .step-heading {margin:0 0 15px;font-size:17px;color:var(--ink)}
+#collector-panel .step-heading>span {font-size:12px;background:var(--blush);color:var(--accent);padding:4px 7px}
+#collector-panel #collection-scope {margin:0 0 16px;padding:0;background:none;color:var(--muted);line-height:1.75;font-size:13px}
+#collector-panel .collector-settings-grid {gap:20px;grid-template-columns:repeat(2,minmax(0,1fr))}
+#collector-panel .settings-group {background:var(--paper);border:1px solid var(--edge);border-radius:8px;overflow:clip}
+#collector-panel .settings-group>summary {display:flex;align-items:center;gap:9px;color:var(--ink);background:var(--aside);font-size:15px;font-weight:600;line-height:1.6;padding:14px 18px;list-style:none}
+#collector-panel .settings-group[open]>summary {border-bottom:1px solid var(--line)}
+#collector-panel .settings-group>summary::-webkit-details-marker {display:none}
+#collector-panel .settings-group>summary span {margin:0;color:var(--muted);font-size:12px}
+#collector-panel .settings-group>summary span[data-symbol] {color:var(--accent)}
+#collector-panel .settings-group>summary i {margin-left:auto;color:var(--muted)}
+#collector-panel .settings-group[open]>summary i {transform:rotate(180deg)}
+#collector-panel .settings-content {background:var(--paper);padding:18px}
+#collector-panel .filter-grid {gap:12px 14px;margin:0 0 13px}
+#collector-panel .filter-grid label,#collector-panel .custom-refresh label {font-size:13px;color:var(--text);font-weight:500;min-width:0}
+#collector-panel :is(.filter-grid,.custom-refresh) :is(input,select) {padding:0 10px;height:38px;font-size:13px;color:var(--ink);background:var(--paper);border:1px solid var(--edge);border-radius:6px;min-width:0;width:100%;margin-top:6px}
+#collector-panel :is(input,select):disabled {color:var(--muted);background:var(--wash);opacity:.8}
+#collector-panel :is(input,select):focus {border-color:var(--accent);outline:none;box-shadow:0 0 0 3px var(--blush)}
+#collector-panel .credential-state,#collector-panel .round-mode-note,#collector-panel .inline-help {border:0;background:var(--wash);border-radius:6px;font-size:12px;color:var(--text);margin:12px 0}
+#collector-panel :is(.credential-state.loaded,.credential-feedback,.collector-feedback:not(:empty)) {color:var(--positive);background:var(--ok);border-color:transparent}
+#collector-panel .credential-file-actions {display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+#collector-panel .credential-file-note {margin-top:10px}
+#collector-panel .cookie-help {background:transparent;margin:14px 0;border:0;padding:0}
+#collector-panel .cookie-help>summary {background:none;padding:0}
+#collector-panel .proxy-section {margin:18px 0 0;border-top:1px solid var(--line);padding-top:15px}
+.proxy-heading {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:13px}
+#collector-panel .proxy-heading a {color:var(--accent);font-size:12px}
+#collector-panel .checkbox {font-size:13px;line-height:1.65;color:var(--text)}
+#collector-panel input[type=checkbox] {accent-color:var(--red)}
+#collector-panel .auto-pause-settings {
+  padding:16px 0;margin:0;border:none;border-block-start:1px solid var(--line);
+  background:transparent;border-radius:0;
+}
+#collector-panel .auto-pause-settings>.checkbox {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-direction:row-reverse;margin:0;font-size:14px;font-weight:600;color:var(--ink)}
+#collector-panel .auto-pause-settings input[type=checkbox] {
+  appearance:none;box-sizing:border-box;position:relative;flex:0 0 35px;width:35px;height:20px;margin:0;
+  border:0;border-radius:12px;cursor:pointer;background:var(--quiet);
+}
+#collector-panel .auto-pause-settings input[type=checkbox]::after {
+  content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;background:white;border-radius:50%;
+}
+#collector-panel .auto-pause-settings input[type=checkbox]:checked {background:var(--red)}
+#collector-panel .auto-pause-settings input[type=checkbox]:checked::after {transform:translateX(15px)}
+#collector-panel .auto-pause-settings input:disabled {cursor:not-allowed;opacity:.55}
+#collector-panel .auto-pause-grid {margin:10px 0}
+#collector-panel .auto-pause-feedback {color:var(--text);font-size:12px;line-height:1.65;margin:7px 0 0;min-height:0}
+#collector-panel .collector-configured {color:var(--positive)}
+#collector-panel :is(.collector-actions,.collector-step,.estimate-panel) {padding:16px 0 0;border:none;border-top:1px solid var(--line);background:none;color:var(--text);border-radius:0}
+#collector-panel .collector-actions {margin:18px 0}
+#collector-panel :is(.collector-actions,.collector-step,.estimate-panel,.inline-help,.round-mode-note) :is(p,span,strong,summary) {background:none;color:var(--text)}
+#collector-panel .round-milestone {background:var(--wash);border-color:transparent;color:var(--text)}
+#collector-panel .round-milestone.current {background:var(--blush);color:var(--accent)}
+#collector-panel .round-milestone.handled {background:var(--ok);color:var(--positive)}
+#collector-panel .error,#collector-panel #collector-proxy-status.error {color:var(--accent);background:var(--tint)}
+@media(min-width:1180px) {
+  #collector-panel .credential-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #collector-panel .credential-grid label:last-child {grid-column:1/-1}
+}
+@media(max-width:1179px) {
+  #collector-job-counts:has(div:nth-child(6)) {grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:row}
+  #collector-panel .collector-settings-grid {gap:12px}
+  #collector-panel .settings-content {padding:14px}
+}
+@media(max-width:960px) {
+  #collector-panel .collector-settings-grid {grid-template-columns:1fr}
+  #collector-job-counts,#collector-panel :is(.estimate-grid,.round-plan-stats) {grid-template-columns:repeat(3,minmax(0,1fr));grid-auto-flow:row}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats>div {padding:0 12px;gap:3px 9px}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats strong {font-size:18px}
+  .search-page .catalog-stats i {height:32px;width:32px}
+}
+@media(max-width:690px) {
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats {grid-template-columns:1fr;padding:0 16px}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats>div {padding:13px 0}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats>div+div {border-left:none;border-top:1px solid var(--line)}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats small {display:none}
+  .search-page:not(.collecting-page) .main-content:has(#results-summary:empty) .catalog-stats i {width:36px;height:36px;grid-row:1/3}
+  #collector-job-counts,#collector-job-counts:has(div:nth-child(6)),#collector-panel :is(.estimate-grid,.round-plan-stats) {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #collector-job-counts>div {padding:11px 12px}
+  #collector-panel .saved-plan-badge {margin-left:0}
+  #collector-panel .collector-buttons>* {flex:1 1 135px}
+  #collector-panel #collector-cancel {margin-left:0}
+  #collector-panel .collector-job-heading {gap:8px}
+  #collector-panel .settings-group>summary {padding:12px 14px}
+}
+
+

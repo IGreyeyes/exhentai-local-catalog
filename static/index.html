@@ -40,10 +40,10 @@
       <header class="topbar"><span>资料库 <span class="separator">/</span> <strong>标签搜索</strong></span><div class="topbar-actions"><span class="connection" id="connection"><i></i> 正在连接本地服务</span><a class="button secondary" href="/maintenance#stop">停止服务</a></div></header>
       <div class="main-content">
         <section class="intro workspace-intro"><div><h1>标签搜索</h1><p>组合标签与关键词，在本地资料库中查找作品。</p></div><a class="button secondary" href="#collector-panel">收藏数采集 <span aria-hidden="true">↗</span></a></section>
-        <section class="stats" aria-label="数据库概况">
-          <div><span>已收录作品记录</span><strong id="gallery-count">—</strong><small>包含历史版本与已移除记录</small></div>
-          <div><span>可检索标签</span><strong id="tag-count">—</strong><small>支持完整 Tag 精确匹配</small></div>
-          <div><span>库内最新作品发布日</span><strong id="latest-date" class="date-value">—</strong><small>反映本地快照，不代表实时数据</small></div>
+        <section class="stats catalog-stats" aria-label="资料库概况">
+          <div><i data-symbol="library-big"></i><span>已收录作品</span><strong id="gallery-count">—</strong><small>包含历史版本与已移除记录</small></div>
+          <div><i data-symbol="tags"></i><span>可检索标签</span><strong id="tag-count">—</strong><small>支持完整标签匹配</small></div>
+          <div><i data-symbol="file-clock"></i><span>最新作品发布日</span><strong id="latest-date" class="date-value">—</strong><small>以本地目录为准</small></div>
         </section>
         <section class="search-panel" aria-labelledby="search-title">
           <div class="panel-heading"><h2 id="search-title">查找作品</h2><span>本地检索 · 支持 AND / OR</span></div>
@@ -90,19 +90,23 @@
         <details class="collector-panel" id="collector-panel">
           <summary>收藏数采集 <span id="collector-summary">为全部匹配作品补充收藏数</span></summary>
           <div class="collector-body">
-            <p id="collection-scope" class="scope-note">可先搜索后建立采集计划，也可选择「评分全库采集」，直接按评分采集整个作品目录。</p>
             <section class="collector-job" id="collector-job" aria-label="已保存的采集计划" hidden>
-              <div class="collector-job-heading"><strong id="collector-job-state"></strong><span class="saved-plan-badge">进度自动保存</span></div>
-              <p id="collector-job-scope"></p>
+              <div class="collector-job-heading"><h3><span data-symbol="chart-no-axes-column"></span>任务进度</h3>
+                <strong id="collector-job-state"></strong>
+                <span class="saved-plan-badge"><span data-symbol="circle-check"></span>进度自动保存</span></div>
               <div id="collector-round-plan" hidden>
                 <dl class="round-plan-stats"><div><dt>计划抓取</dt><dd id="round-plan-total">—</dd></div><div><dt>已处理</dt><dd id="round-plan-done">—</dd></div><div><dt>剩余待抓取</dt><dd id="round-plan-remaining">—</dd></div><div><dt>已处理轮次</dt><dd id="round-plan-rounds">—</dd></div></dl>
                 <progress id="collector-total-progress" value="0" max="1" aria-label="整个计划的处理进度"></progress>
                 <div class="round-milestones" id="round-milestones" aria-label="轮次安排"></div>
               </div>
-              <p id="collector-job-selection"></p>
+              <details class="task-info">
+                <summary>任务范围与策略</summary>
+                <p id="collector-job-scope"></p>
+                <p id="collector-job-selection"></p>
+              </details>
               <div class="round-active-heading" id="collector-active-heading" hidden><strong id="collector-active-title"></strong><span id="collector-active-percent"></span></div>
               <progress id="collector-progress" value="0" max="1" aria-label="当前轮次的处理进度"></progress>
-              <p id="collector-job-counts"></p><p class="round-job-message" id="collector-job-message" role="status"></p>
+              <dl id="collector-job-counts"></dl><p class="round-job-message" id="collector-job-message" role="status"></p>
               <div class="collector-schedule-status" id="collector-rate-limit-status" hidden><span id="collector-rate-limit-message" role="status"></span> <span id="collector-rate-limit-countdown"></span></div>
               <div class="collector-schedule-status" id="collector-schedule-status" role="status" aria-live="polite" hidden></div>
               <details class="collector-errors" id="collector-job-errors" hidden><summary id="collector-errors-summary">查看失败作品</summary><ol id="collector-error-list"></ol><a class="collector-errors-more" id="collector-errors-more" href="/records?collection=failed">在已记录中查看全部失败作品 ↗</a></details>
@@ -111,25 +115,31 @@
             </section>
             <form id="collector-settings" autocomplete="off">
               <h3 class="step-heading"><span>01</span> 访问与采集设置</h3>
+              <p id="collection-scope" class="scope-note">可先搜索后建立采集计划，也可选择「评分全库采集」，直接按评分采集整个作品目录。</p>
               <div class="collector-settings-grid">
-                <details class="settings-group" id="collector-access-settings" open><summary>源站访问 <span>账号与网络</span></summary><div class="settings-content"><div class="filter-grid source-grid"><label>采集源站<select id="collector-host"><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option></select></label></div><div class="filter-grid credential-grid">
+                <details class="settings-group" id="collector-access-settings" open><summary><span data-symbol="globe"></span>源站访问<span>账号与网络</span><i data-symbol="chevron-down"></i></summary><div class="settings-content"><div class="filter-grid source-grid"><label>采集源站<select id="collector-host"><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option></select></label></div>
+              <p class="credential-state" id="credential-state" role="status" aria-live="polite">尚未载入登录信息</p>
+              <div class="filter-grid credential-grid">
                 <label>ipb_member_id<input id="cookie-member" type="password" autocomplete="off" spellcheck="false" placeholder="Cookie 的 Value"></label>
                 <label>ipb_pass_hash<input id="cookie-hash" type="password" autocomplete="off" spellcheck="false" placeholder="Cookie 的 Value"></label>
                 <label>igneous<input id="cookie-igneous" type="password" autocomplete="off" spellcheck="false" placeholder="ExHentai 需要填写"></label>
               </div>
-              <p class="field-hint"><a href="/maintenance#network-section">设置网络代理与测试连接 ↗</a>。下面的采集专用地址仅在关闭自定义代理并选择「跟随系统」时使用；选择「直接连接」或启用自定义代理后，以网络代理页为准。</p><div class="filter-grid proxy-grid"><label>HTTP 采集代理（可选，自动保存）<input id="collector-proxy" type="url" maxlength="2048" aria-describedby="collector-proxy-status" placeholder="默认使用「网络代理」设置"></label></div>
-              <p class="field-hint" id="collector-proxy-status" role="status" aria-live="polite">填写后自动保存，下次打开会恢复；应用本次设置后用于采集。</p>
-              <p class="credential-state" id="credential-state" role="status" aria-live="polite">尚未载入登录信息</p>
-              <p class="field-hint">登录信息默认只保留在本次服务运行的内存中。应用设置后可导出本机加密文件，下次直接导入。E-Hentai 可先尝试不填写 Cookie。</p>
+              <p class="field-hint">登录信息仅在本次运行时保留。应用后可导出加密文件。E-Hentai 可先尝试免登录验证。</p>
               <div class="credential-file-actions"><button type="button" class="button secondary" id="credential-export" disabled>导出加密登录文件</button><button type="button" class="button secondary" id="credential-import">导入加密登录文件</button><input id="credential-file" type="file" accept=".ehcred,application/octet-stream" hidden></div>
               <p class="credential-feedback" id="credential-feedback" role="status" aria-live="polite" hidden></p>
               <p class="field-hint credential-file-note">.ehcred 文件由 Windows DPAPI 加密，只能由这台电脑上的当前 Windows 用户解密。请像密码一样保管，不要发送给他人。</p>
-              <details class="cookie-help"><summary>在 Chrome / Edge 中找到这三项 Cookie</summary><ol><li>在浏览器打开你能正常访问的源站作品页。</li><li>按 F12，进入「应用（Application）」→「存储」→「Cookies」，选择当前源站域名。</li><li>找到上面的三个名称，将各自的 Value 填入这里。不要复制整段请求头，也不需要把这些值发到聊天中。</li></ol></details></div></details>
-                <details class="settings-group" id="collector-policy-settings" open><summary>采集策略 <span>范围、节奏与缓存</span></summary><div class="settings-content"><div class="filter-grid policy-grid"><label>请求间隔<select id="collector-interval"><option value="0.5">0.5 秒</option><option value="1">1 秒</option><option value="1.5">1.5 秒</option><option value="2">2 秒</option><option value="2.5">2.5 秒</option><option value="3" selected>3 秒</option><option value="custom">自定义时间</option></select></label><label id="custom-interval-control" hidden>自定义间隔（秒）<input id="collector-custom-interval" type="number" min="0.5" max="3600" step="any" value="3" inputmode="decimal"></label><label>缓存刷新周期<select id="collector-refresh"><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option><option value="custom">自定义天数</option></select></label></div><div class="filter-grid collection-mode-grid"><label>采集模式<select id="collector-mode"><option value="rounds" selected>分轮抓取 · 每轮结束自动停止（推荐）</option><option value="batch">分批补充 · 每次挑选一批</option><option value="full">全量采集当前搜索范围</option><option value="rating_full">评分全库采集 · 无需搜索，评分从高到低</option></select></label><label>每轮 / 每批抓取数量<select id="collector-batch-size"><option value="100">100 条</option><option value="300">300 条</option><option value="1000" selected>1,000 条</option><option value="3000">3,000 条</option><option value="5000">5,000 条</option><option value="custom">自定义数量</option></select></label></div>
+              <details class="cookie-help"><summary>查找浏览器 Cookie</summary><ol><li>在浏览器打开你能正常访问的源站作品页。</li><li>按 F12，进入「应用（Application）」→「存储」→「Cookies」，选择当前源站域名。</li><li>找到上面的三个名称，将各自的 Value 填入这里。不要复制整段请求头，也不需要把这些值发到聊天中。</li></ol></details>
+              <div class="proxy-section">
+                <div class="proxy-heading"><strong>采集专用代理</strong><a href="/maintenance#network-section">网络代理与连接测试 ↗</a></div>
+                <div class="filter-grid proxy-grid"><label>HTTP 代理地址（可选）<input id="collector-proxy" type="url" maxlength="2048" aria-describedby="collector-proxy-status" placeholder="默认使用「网络代理」设置"></label></div>
+              <p class="field-hint" id="collector-proxy-status" role="status" aria-live="polite">填写后自动保存，下次打开会恢复；应用本次设置后用于采集。</p>
+                <p class="field-hint">仅在关闭自定义代理且选择「跟随系统」时生效，其他情况以网络代理页为准。</p>
+              </div></div></details>
+                <details class="settings-group" id="collector-policy-settings" open><summary><span data-symbol="settings-2"></span>采集策略<span>范围、节奏与缓存</span><i data-symbol="chevron-down"></i></summary><div class="settings-content"><div class="filter-grid policy-grid"><label>请求间隔<select id="collector-interval"><option value="0.5">0.5 秒</option><option value="1">1 秒</option><option value="1.5">1.5 秒</option><option value="2">2 秒</option><option value="2.5">2.5 秒</option><option value="3" selected>3 秒</option><option value="custom">自定义时间</option></select></label><label id="custom-interval-control" hidden>自定义间隔（秒）<input id="collector-custom-interval" type="number" min="0.5" max="3600" step="any" value="3" inputmode="decimal"></label><label>缓存刷新周期<select id="collector-refresh"><option value="1">1 天</option><option value="7" selected>7 天</option><option value="30">30 天</option><option value="custom">自定义天数</option></select></label></div><div class="filter-grid collection-mode-grid"><label>采集模式<select id="collector-mode"><option value="rounds" selected>分轮抓取 · 每轮结束自动停止（推荐）</option><option value="batch">分批补充 · 每次挑选一批</option><option value="full">全量采集当前搜索范围</option><option value="rating_full">评分全库采集 · 无需搜索，评分从高到低</option></select></label><label>每轮 / 每批抓取数量<select id="collector-batch-size"><option value="100">100 条</option><option value="300">300 条</option><option value="1000" selected>1,000 条</option><option value="3000">3,000 条</option><option value="5000">5,000 条</option><option value="custom">自定义数量</option></select></label></div>
               <section class="auto-pause-settings" aria-label="定时休息设置">
-                <label class="checkbox"><input id="collector-auto-pause" type="checkbox" aria-describedby="collector-auto-pause-hint">启用定时休息，到时自动继续</label>
+                <label class="checkbox"><input id="collector-auto-pause" type="checkbox" aria-describedby="collector-auto-pause-hint">定时休息，到时自动继续</label>
                 <div class="filter-grid auto-pause-grid"><label>连续采集（分钟）<input id="collector-work-minutes" type="number" min="0.1" max="1440" step="any" value="60" inputmode="decimal" disabled></label><label>每次休息（分钟）<input id="collector-rest-minutes" type="number" min="0.1" max="1440" step="any" value="10" inputmode="decimal" disabled></label></div>
-                <p class="field-hint" id="collector-auto-pause-hint">例如采集 60 分钟 → 休息 10 分钟 → 自动继续，循环到当前轮次或队列完成。时间支持 0.1～1440 分钟，当前请求结束后才休息。手动暂停或重启服务后需手动续采。</p>
+                <p class="field-hint" id="collector-auto-pause-hint">每段可设 0.1～1440 分钟，当前请求结束后才休息。手动暂停或重启服务后需手动续采。</p>
                 <p class="auto-pause-feedback" id="collector-auto-pause-feedback" role="status" aria-live="polite">默认关闭；修改后点击「应用本次设置」保存。</p>
               </section>
               <section class="auto-pause-settings" aria-label="限流后自动继续设置">
@@ -158,9 +168,9 @@
           </div>
         </details>
         <section class="results-section" aria-labelledby="results-heading">
-          <div class="results-heading"><div><h2 id="results-heading">搜索结果</h2><p id="results-summary" aria-live="polite">尚未搜索</p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">收藏数</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target"><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option></select></label></div></div>
+          <div class="results-heading"><div><h2 id="results-heading">资料库概况</h2><p id="results-summary" aria-live="polite"></p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">收藏数</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target"><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option></select></label></div></div>
           <p id="favorite-coverage" class="coverage-note" hidden></p><p id="cover-retry-feedback" class="field-hint cover-retry-feedback" role="status" hidden></p>
-          <div id="results" aria-busy="false"><div class="empty-state"><div class="empty-icon" aria-hidden="true">⌕</div><h3>搜索本地资料库</h3><p>添加 Tag 或输入标题关键词。搜索将覆盖整个本地库，<br>匹配结果按页展示，不设置候选数量上限。</p><span class="empty-footnote">搜索后可采集收藏数，建立你的本地收藏榜。</span></div></div>
+          <div id="results" aria-busy="false"></div>
           <nav class="pagination" id="pagination" aria-label="搜索结果翻页" hidden><span id="page-range"></span><div><button class="button secondary" id="previous">上一页</button><label><input id="page-input" type="number" min="1" value="1" aria-label="页码"><span id="page-total"></span></label><button class="button secondary" id="jump-page">跳转</button><button class="button secondary" id="next">下一页</button></div></nav>
         </section>
         <footer><span>EX资料库 · 本地目录浏览</span><div class="data-credits"><a href="https://github.com/URenko/e-hentai-db/releases/tag/nightly" target="_blank" rel="noopener noreferrer">作品目录：URenko/e-hentai-db ↗</a><span>标签译文：<a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">EhTagTranslation 全体编辑者</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/3.0/cn/" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 3.0 CN</a></span></div></footer>

@@ -315,6 +315,7 @@
       initialStatus=false;
     }
     if(job){
+      ui("collector-job").dataset.state=job.state;
       ui("collector-job-state").textContent=jobLabel;
       const terms=scopeTerms(job.query||{});
       const jobCategories=(job.query?.category||[]).filter(Boolean);
@@ -325,15 +326,31 @@
       ui("collector-job-selection").textContent=batched?`分批采集 · ${ordering} · 本批 ${number(job.total)} 条 · 全范围 ${number(selection.scope_total)} 条 · 建立本批时已有收藏数 ${number(selection.scope_known)} 条，另有 ${number(selection.deferred)} 条待后续。`:`全量采集 · ${selection.rating_priority?"评分从高到低":"作品 ID 顺序"} · 进度包含已复用的缓存。`;
       if(job.collection_mode==="rating_full")ui("collector-job-selection").textContent=`评分全库采集 · 平均评分从高到低 · 建立计划时全范围 ${number(selection.scope_total)} 条 · 连续处理到队列完成，进度包含已复用的缓存。`;
       ui("collector-round-plan").hidden=!rounds;
-      ui("collector-active-heading").hidden=!rounds;
-      ui("collector-save-note").hidden=!rounds&&job.collection_mode!=="rating_full";
+      ui("collector-active-heading").hidden=false;
+      ui("collector-save-note").hidden=(!rounds&&job.collection_mode!=="rating_full")||["completed","cancelled"].includes(job.state);
       ui("collector-save-note").textContent=autoRecovering?"原队列、轮次和剩余数量均已保存。":!state.configured?"已恢复上次进度。先在下方应用源站设置或导入登录文件，再验证原任务的源站访问，即可继续；无需重新搜索。":!state.verified?"请在下方验证原任务的源站访问，验证成功后预估并继续。原队列、轮次和剩余数量均已保存。":"关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。";
       if(job.collection_mode==="rating_full")ui("collector-save-note").textContent+=" 暂停后继续保留原队列；结束后新建会重新建立队列。历史失败项按「重新采集之前的失败项」开关处理，默认沿用失败记录。";
       const active=rounds?plan.active:job,done=job.cached+job.succeeded+job.failed;
       ui("collector-progress").max=Math.max(1,active.total);
       ui("collector-progress").value=active.total?active.cached+active.succeeded+active.failed:(job.state==="completed"?1:0);
-      ui("collector-job-counts").textContent=`${rounds?"本轮":batched?"本批":"共"} ${number(active.total)} 条 · 复用缓存 ${number(active.cached)} · 成功 ${number(active.succeeded)} · 失败 ${number(active.failed)} · 待处理 ${number(active.pending)}`;
-      if(job.collection_mode==="rating_full")ui("collector-job-counts").textContent=`共 ${number(active.total)} 条 · 复用缓存 ${number(active.cached)} · 成功 ${number(active.succeeded)} · 本次失败 ${number(active.failed-(job.reused_failures||0))} · 沿用失败记录 ${number(job.reused_failures||0)}（未请求） · 待处理 ${number(active.pending)}`;
+      const handled=active.cached+active.succeeded+active.failed;
+      ui("collector-active-title").textContent=rounds?"本轮进度":batched?"本批进度":"整体进度";
+      const percent=active.total?Math.floor(handled*100/active.total):(job.state==="completed"?100:0);
+      ui("collector-active-percent").textContent=number(handled)+" / "+number(active.total)+"  ·  "+percent+"%";
+      const byRating=job.collection_mode==="rating_full", reused=job.reused_failures||0;
+      const counts=[[rounds?"本轮总量":batched?"本批总量":"计划总量",active.total],["复用缓存",active.cached],
+        ["成功",active.succeeded], [byRating?"本次失败":"失败",byRating?active.failed-reused:active.failed]];
+      if(byRating)counts.push(["沿用失败记录",reused,"（未请求）"]);
+      counts.push(["待处理",active.pending]);
+      ui("collector-job-counts").replaceChildren(...counts.map(([name,value,extra])=>{
+        const cell=document.createElement("div"),key=document.createElement("dt"),count=document.createElement("dd");
+        key.textContent=name+" ";count.textContent=number(value);
+        if(extra){
+          const suffix=document.createElement("small");
+          suffix.textContent=extra;count.append(suffix);
+        }
+        cell.append(key,count);return cell;
+      }));
       if(rounds){
         ui("collector-job-state").textContent=job.state==="awaiting_next"?`第 ${plan.current} 轮已结束 · 等待继续`:jobLabel;
         ui("collector-job-selection").textContent=`分轮抓取 · ${ordering} · 每轮 ${number(selection.batch_size)} 条 · 搜索匹配 ${number(selection.scope_total)} 条，建立计划时跳过 ${number(selection.scope_skipped)} 条缓存。累计成功 ${number(job.succeeded)} 条、复用缓存 ${number(job.cached)} 条、失败 ${number(job.failed)} 条。`;
@@ -344,7 +361,6 @@
         ui("collector-total-progress").max=Math.max(1,job.total);
         ui("collector-total-progress").value=job.total?done:1;
         ui("collector-active-title").textContent=plan.total?`第 ${number(plan.current)} / ${number(plan.total)} 轮`:"无需抓取";
-        ui("collector-active-percent").textContent=active.total?`${Math.round((active.cached+active.succeeded+active.failed)/active.total*100)}% 已处理`:"";
         const shown=[...new Set([1,plan.current-1,plan.current,plan.current+1,plan.current+2,plan.total])].filter(value=>value>0&&value<=plan.total).sort((a,b)=>a-b),nodes=[];
         shown.forEach((value,index)=>{
           if(index&&value-shown[index-1]>1){const gap=document.createElement("span");gap.className="round-gap";gap.textContent="…";nodes.push(gap);}

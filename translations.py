@@ -12,6 +12,12 @@ import sys
 DEFAULT_TRANSLATIONS = library_root() / "data" / "tag-translations.json"
 SOURCE = "https://github.com/EhTagTranslation/Database"
 LICENSE = "CC BY-NC-SA 3.0 CN"
+NAMESPACE_NAMES = {
+    "artist": "艺术家", "character": "角色", "group": "社团", "parody": "原作",
+    "female": "女性", "male": "男性", "mixed": "混合", "other": "其他",
+    "language": "语言", "reclass": "重新分类", "cosplayer": "扮演者",
+    "location": "地点", "misc": "杂项", "_": "未分类",
+}
 SEARCH_ALIASES = {
     "language:chinese": ("中文", "汉语", "汉化", "简体中文", "繁体中文"),
     "language:english": ("英文", "英语"),
@@ -62,12 +68,17 @@ class Translations:
                 print(f"Translation dictionary unavailable: {error}", file=sys.stderr)
         self.catalog_names = {tag: name for tag, name in self.names.items() if tag in self.available}
         self.namespace_keys = {value.casefold(): key for key, value in self.namespaces.items()}
-        self.records = []
+        prefixes = {tag.partition(":")[0].lower() if ":" in tag else "_" for tag in self.available}
+        self.tag_namespaces = {
+            key: self.namespaces.get(key, NAMESPACE_NAMES.get(key, key))
+            for key in sorted(prefixes, key=lambda key: (key == "_", key))
+        }
+        self.records = {}
         self.exact = {}
         for tag, label in self.catalog_names.items():
             namespace, original = tag.split(":", 1)
             terms = tuple(dict.fromkeys((label.casefold(), original.casefold(), *(alias.casefold() for alias in SEARCH_ALIASES.get(tag, ())))))
-            self.records.append((tag, namespace, terms))
+            self.records.setdefault(namespace.lower(), []).append((tag, terms))
             for term in terms:
                 self.exact.setdefault(term, []).append(tag)
 
@@ -105,22 +116,23 @@ class Translations:
             raise ValueError(f"“{value}”对应多个标签，请从建议中选择具体分类：{'、'.join(candidates[:5])}")
         return value
 
-    def matches(self, query, limit=12):
+    def matches(self, query, limit=12, hidden_namespaces=()):
         namespace, term = self.split_query(query)
         if not term:
             return []
         found = []
-        for tag, ns, terms in self.records:
-            if namespace and ns != namespace:
+        for ns, records in self.records.items():
+            if ns in hidden_namespaces or (namespace and ns != namespace):
                 continue
-            if term in terms:
-                rank = 0
-            elif any(text.startswith(term) for text in terms):
-                rank = 1
-            elif any(term in text for text in terms):
-                rank = 2
-            else:
-                continue
-            found.append((rank, tag))
+            for tag, terms in records:
+                if term in terms:
+                    rank = 0
+                elif any(text.startswith(term) for text in terms):
+                    rank = 1
+                elif any(term in text for text in terms):
+                    rank = 2
+                else:
+                    continue
+                found.append((rank, tag))
         found.sort()
         return [tag for _, tag in found[:limit]]

@@ -1,4 +1,16 @@
 /* Search widgets shared by catalog and saved records. */
+.tag-options {display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;color:var(--text);font-size:13px}
+.search-panel>.tag-options {margin-bottom:10px}
+.tag-options button,.tag-options label {display:inline-flex;align-items:center;gap:7px;min-height:26px;cursor:pointer;font:inherit;color:inherit}
+.tag-options button {padding:0;font-weight:600}
+.tag-options button::after {content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-3px 3px 0 1px}
+.tag-options button[aria-expanded=true]::after {transform:rotate(225deg);margin-top:3px}
+.tag-options button:hover,.tag-options button.filtered,.tag-options [role=status].error {color:var(--accent)}
+.tag-options input[type=checkbox] {width:15px;height:15px;accent-color:var(--red)}
+.tag-options [role=status] {font-size:12px;color:var(--muted)}
+.tag-options .tag-namespaces {display:flex;align-items:center;gap:4px 16px;flex-wrap:wrap;flex-basis:100%;padding:6px 0 8px;border-block:1px solid var(--line)}
+.tag-options .tag-namespaces label {overflow-wrap:anywhere}
+.tag-options .tag-namespaces label:first-child {font-weight:600}
 .field-label,.title-field,.records-query-label {display:block;margin-bottom:7px;font-size:13px;color:var(--text)}
 .field-label span,.title-field>span {font-size:12px;font-weight:400;color:var(--muted);margin-left:5px}
 .title-field input,.records-query-label input {display:block;margin-top:7px;width:100%}

@@ -116,8 +116,8 @@ async function suggest(kind) {
   const request = new AbortController();
   suggestionRequest = request;
   try {
-    const response = await fetch(`/api/tags?q=${encodeURIComponent(query)}`, {signal:request.signal});
-    if (!response.ok) return;
+    const response = await fetch(window.tagSuggestions.url(query), {signal:request.signal});
+    if (!response.ok) throw new Error("标签建议读取失败");
     const data = await response.json();
     if (request.signal.aborted || query !== $(config.input).value.trim()) return;
     rememberLabels(data.labels);
@@ -125,22 +125,36 @@ async function suggest(kind) {
     suggestions = data.items.filter(tag => !config.values.includes(tag));
     activeSuggestion = -1;
     $(config.list).replaceChildren(...suggestions.map((tag, index) => {
-      const item = element("li");
-      item.append(element("span", "suggestion-name", tagName(tag)));
-      if (tagLabels.get(tag)?.translated) item.append(element("small", "suggestion-original", tag));
+      const item = window.tagSuggestions.option(tag, tagLabels.get(tag));
       item.id = `${kind}-suggestion-${index}`;
-      item.setAttribute("role", "option");
-      item.setAttribute("aria-selected", "false");
       item.onpointerdown = event => { event.preventDefault(); addTag(tag, kind); };
       return item;
     }));
     $(config.list).hidden = !suggestions.length;
     $(config.input).setAttribute("aria-expanded", String(Boolean(suggestions.length)));
-  } catch (error) { if (error.name !== "AbortError") hideSuggestions(kind); }
+  } catch (error) {
+    if (!request.signal.aborted) {
+      hideSuggestions(kind);
+      message("标签建议读取失败，请重试或输入完整标签。");
+    }
+  }
 }
 function configureTagInput(kind) {
   const config = tagUI(kind);
-  $(config.input).oninput = () => { clearTimeout(suggestionTimer); suggestionTimer = setTimeout(() => suggest(kind), 180); };
+  const input = $(config.input);
+  input.oninput = () => {
+    clearTimeout(suggestionTimer);
+    suggestionRequest?.abort();
+    hideSuggestions();
+    suggestionTimer = setTimeout(() => suggest(kind), 180);
+  };
+  input.addEventListener("suggestionschange", () => {
+    clearTimeout(suggestionTimer);
+    hideSuggestions();
+    suggestions = [];
+    suggest(kind);
+  });
+  input.onfocus = () => { if ($(config.list).hidden && input.value.trim()) input.oninput(); };
   $(config.input).onkeydown = event => {
     const open = suggestionKind === kind && !$(config.list).hidden && suggestions.length;
     if ((event.key === "ArrowDown" || event.key === "ArrowUp") && open) {
@@ -488,6 +502,7 @@ async function start() {
     const data=await response.json(),preferences=await preferencesResponse.json();
     window.galleryCards.renderRatingGuide(data.favorite_rating_system);
     catalogActionToken=data.action_token||"";
+    window.tagSuggestions.setup(data,preferences);
     if(searchViews.includes(preferences.search_view))searchView=preferences.search_view;
     $("search-view").value=searchView;$("search-view").disabled=false;
     rememberLabels(preferences.tag_labels);blacklistTags=[...preferences.tag_blacklist];renderTags();

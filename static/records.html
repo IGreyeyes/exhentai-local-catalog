@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/client-updates.css">
   <script src="/gallery-cards.js" defer></script>
   <script src="/cover-retry.js" defer></script>
+  <script src="/tag-suggestions.js" defer></script>
   <script src="/records.js" defer></script>
   <link rel="stylesheet" href="/workspace.css">
   <script src="/workspace.js" defer></script>
@@ -46,6 +47,7 @@
         <div class="record-job-filter" id="record-job-filter" hidden><span id="record-job-label"></span><button class="button secondary" id="clear-record-job" type="button">查看全部任务的失败作品</button></div>
         <section class="search-panel recorded-filters" aria-labelledby="record-filter-title">
           <div class="panel-heading"><h2 id="record-filter-title">查找已记录的作品</h2><span>仅搜索已保存的记录</span></div>
+          <div class="tag-options" data-inputs="record-tag record-exclude-tag" hidden></div>
           <form id="records-form">
             <div class="primary-search-grid records-primary">
               <div><label class="field-label" for="record-tag">标签筛选 <span>可选，可组合</span></label>

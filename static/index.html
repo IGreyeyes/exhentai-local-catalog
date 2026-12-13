@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="/client-updates.css">
   <script src="/gallery-cards.js" defer></script>
   <script src="/cover-retry.js" defer></script>
+  <script src="/tag-suggestions.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/collector.js" defer></script>
   <script src="/service.js" defer></script>
@@ -47,6 +48,7 @@
         </section>
         <section class="search-panel" aria-labelledby="search-title">
           <div class="panel-heading"><h2 id="search-title">查找作品</h2><span>本地检索 · 支持 AND / OR</span></div>
+          <div class="tag-options" data-inputs="tag-input" hidden></div>
           <form id="search-form">
             <div class="finder">
               <div class="search-box"><span data-symbol="search"></span>
@@ -72,6 +74,7 @@
               <label class="title-field">标题关键词 <span>可选</span><input id="title-input" type="search" placeholder="搜索原标题或日文标题" maxlength="200"></label>
               <div class="category-control"><span>作品分类</span><div id="category"></div></div>
               <label>最低评分<select id="minimum"><option value="">不限</option><option>3</option><option>3.5</option><option>4</option><option>4.5</option><option>4.7</option><option>4.8</option><option>4.9</option></select></label>
+              <div class="tag-options" data-inputs="exclude-tag-input" hidden></div>
               <label class="field-label" for="exclude-tag-input">排除标签 <span>可选</span></label>
             <div class="tag-field exclude-tag-field" id="exclude-tag-field"><div id="selected-exclude-tags" class="selected-tags"></div><div class="tag-input-wrap"><input id="exclude-tag-input" type="text" placeholder="含有这些标签的作品不会出现" role="combobox" aria-autocomplete="list" aria-controls="exclude-suggestions" aria-expanded="false" autocomplete="off" maxlength="200"><ul id="exclude-suggestions" role="listbox" hidden></ul></div></div>
             <p class="field-hint">这里仅用于本次搜索。需要长期排除时，可将当前排除标签保存到黑名单。</p>

@@ -25,13 +25,18 @@ class CatalogTests(unittest.TestCase):
             INSERT INTO gallery VALUES (1,'abcdef0123','First book','第一冊','Non-H',100,10,'4.1',0,0,0),(2,'abcdef0123','Second book','第二冊','Non-H',200,20,'4.9',0,0,0),(3,'abcdef0123','Archived book','','Non-H',300,30,'5.0',0,1,0),(4,'abcdef0123','100%_ literal','','Manga',200,40,'3.5',0,0,0),(5,'abcdef0123','Removed book','','Non-H',400,50,'4.0',1,0,0);
             INSERT INTO gid_tid VALUES (1,1),(1,2),(2,1),(3,1),(4,3),(5,1);
         """)
+        artists = {f"big {i:02}": {"name": f"大号 {i:02}"} for i in range(28)}
+        db.executemany("INSERT INTO tag(name) VALUES (?)", [(f"artist:{name}",) for name in artists])
+        db.execute("INSERT INTO tag(name) VALUES ('character:big example'), ('Big plain'), ('Custom:big x:y')")
         db.commit()
         db.close()
         translations = {
             "version": 7,
             "head": {"sha": "test-data", "committer": {"when": "2026-10-02T00:00:00Z"}},
             "data": [
-                {"namespace": "rows", "data": {"language": {"name": "语言"}, "other": {"name": "其他"}}},
+                {"namespace": "rows", "data": {"language": {"name": "语言"}, "other": {"name": "其他"}, "artist": {"name": "画师"}}},
+                {"namespace": "artist", "data": artists},
+                {"namespace": "character", "data": {"big example": {"name": "大号示例"}}},
                 {"namespace": "language", "data": {"chinese": {"name": "汉语"}, "english": {"name": "英语"}, "absent": {"name": "未在目录中"}}},
                 {"namespace": "other", "data": {"anthology": {"name": "选集"}}},
             ],
@@ -187,6 +192,30 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result["labels"]["language:chinese"]["name"], "汉语")
         self.assertEqual(self.catalog.suggest("未在目录中")["items"], [])
 
+    def test_suggestions_hide_namespaces_before_limits(self):
+        with urlopen(self.url + "/api/status") as response:
+            self.assertEqual(json.load(response)["tag_namespaces"], {
+                "artist": "画师", "character": "角色", "language": "语言", "other": "其他", "custom": "custom", "_": "未分类",
+            })
+        self.assertEqual(len(self.catalog.suggest("大号")["items"]), 12)
+        self.assertEqual(self.catalog.suggest("大号", ["artist"])["items"], ["character:big example"])
+        self.assertFalse(self.catalog.suggest("画师：大号", ["artist"])["items"])
+        self.assertFalse(self.catalog.suggest("A:big", ["artist"])["items"])
+        self.assertEqual(self.catalog.suggest("big", self.catalog.status()["tag_namespaces"]), {"items": [], "labels": {}})
+        with urlopen(self.url + "/api/tags?q=BIG&hide_namespace=ARTIST&hide_namespace=_&hide_namespace=custom") as response:
+            result = json.load(response)
+        self.assertEqual(result["items"], ["character:big example"])
+        self.assertEqual(list(result["labels"]), result["items"])
+        self.assertEqual(self.catalog.suggest("big", ["artist' OR 1=1 --"]), self.catalog.suggest("big"))
+        self.assertEqual(self.search(tag="artist:big 00", hide_namespace="artist")["tags"], ["artist:big 00"])
+
+    def test_untranslated_suggestions_filter_before_sql_limit(self):
+        catalog = Catalog(self.path, self.path.with_name("missing.json"))
+        self.assertEqual(catalog.status()["tag_namespaces"]["artist"], "艺术家")
+        self.assertNotIn("character:big example", catalog.suggest("big")["items"])
+        self.assertEqual(catalog.suggest("big", ["artist", "_"])["items"], ["Custom:big x:y", "character:big example"])
+        self.assertEqual(catalog.suggest("big", ["artist", "custom", "character"])["items"], ["Big plain"])
+
     def test_ambiguous_chinese_name_requires_selection(self):
         from translations import Translations
         payload = {"data": [
@@ -230,6 +259,30 @@ class CatalogTests(unittest.TestCase):
                 self.assertEqual(json.load(response)["tag_blacklist"], ["other:anthology"])
         finally:
             self.catalog.set_preferences({"tag_blacklist": []})
+
+    def test_suggestion_preferences_persist_separately_from_blacklist(self):
+        defaults = {"show_prefix": True, "hidden_namespaces": []}
+        settings = {"show_prefix": False, "hidden_namespaces": ["artist", "_"]}
+        self.assertEqual(self.catalog.preferences()["tag_suggestions"], defaults)
+        self.catalog.set_preferences({"tag_blacklist": ["other:anthology"]})
+        try:
+            request = Request(self.url + "/api/preferences", data=json.dumps({"tag_suggestions": settings}).encode(), headers={
+                "Content-Type": "application/json", "X-Catalog-Token": self.server.action_token, "Origin": self.url,
+            })
+            with urlopen(request) as response:
+                self.assertEqual(json.load(response)["tag_suggestions"], settings)
+            with urlopen(self.url + "/api/preferences") as response:
+                saved = json.load(response)
+            self.assertEqual(saved["tag_suggestions"], settings)
+            self.assertEqual(saved["tag_blacklist"], ["other:anthology"])
+            for invalid in (None, {**settings, "show_prefix": 0}, {**settings, "hidden_namespaces": ["missing"]}):
+                with self.assertRaises(ValueError):
+                    self.catalog.set_preferences({"tag_suggestions": invalid})
+            self.catalog.set_preferences({"tag_blacklist": []})
+            self.assertEqual(Catalog(self.path).preferences()["tag_suggestions"], settings)
+        finally:
+            self.catalog.set_preferences({"tag_blacklist": []})
+            self.catalog.set_preferences({"tag_suggestions": defaults})
 
     def test_http_routes_and_error_responses(self):
         with urlopen(self.url + "/api/status") as response:

@@ -137,7 +137,9 @@ class Catalog:
             db.close()
 
     def status(self):
-        return {**self.info, "app_id": APP_ID, "has_favorites": True, "ready": True, "translations": self.translations.status(), "favorite_rating_system": FAVORITE_RATING_SYSTEM}
+        return {**self.info, "app_id": APP_ID, "has_favorites": True, "ready": True,
+                "translations": self.translations.status(), "tag_namespaces": self.translations.tag_namespaces,
+                "favorite_rating_system": FAVORITE_RATING_SYSTEM}
 
     def cover_source(self, gid):
         if isinstance(gid, bool) or not isinstance(gid, int) or gid <= 0:
@@ -153,23 +155,25 @@ class Catalog:
             raise ValueError("当前作品目录没有这张封面。")
         return row[0]
 
-    def suggest(self, query):
+    def suggest(self, query, hidden_namespaces=()):
         query = normalized_tag(query)[:200]
-        if not query:
+        namespaces = self.translations.tag_namespaces
+        hidden = {key.strip().lower() for key in hidden_namespaces} & namespaces.keys()
+        if not query or len(hidden) == len(namespaces):
             return {"items": [], "labels": {}}
+        sql = "SELECT name FROM tag WHERE name LIKE ? ESCAPE '\\'"
+        if hidden:
+            # Filter before LIMIT so a common hidden prefix cannot crowd out other matches.
+            sql += (" AND CASE WHEN instr(name, ':') > 0 THEN lower(substr(name, 1, instr(name, ':') - 1))"
+                    " ELSE '_' END NOT IN (" + ",".join("?" for _ in hidden) + ")")
+        sql += " ORDER BY name LIMIT ?"
         with self.connection() as db:
-            rows = db.execute(
-                "SELECT name FROM tag WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT 12",
-                (like_literal(query) + "%",),
-            ).fetchall()
-            names = [row[0] for row in rows]
+            pattern = like_literal(query) + "%"
+            names = [row[0] for row in db.execute(sql, (pattern, *hidden, 12))]
             if len(names) < 12 and ":" not in query:
-                extra = db.execute(
-                    "SELECT name FROM tag WHERE name LIKE ? ESCAPE '\\' ORDER BY name LIMIT 24",
-                    ("%:" + like_literal(query) + "%",),
-                ).fetchall()
+                extra = db.execute(sql, ("%:" + pattern, *hidden, 24))
                 names = list(dict.fromkeys(names + [row[0] for row in extra]))[:12]
-        translated = self.translations.matches(query)
+        translated = self.translations.matches(query, hidden_namespaces=hidden)
         names = list(dict.fromkeys(translated + names))[:12]
         return {"items": names, "labels": self.translations.labels(names)}
 
@@ -275,12 +279,40 @@ class Catalog:
         finally:
             self.slots.release()
 
+    def tag_suggestion_preferences(self):
+        with self.favorites.connection() as db:
+            row = db.execute("SELECT value FROM app_settings WHERE key='tag_suggestions'").fetchone()
+        if row:
+            try:
+                saved = json.loads(row[0])
+                if (isinstance(saved, dict) and isinstance(saved.get("show_prefix"), bool)
+                        and isinstance(saved.get("hidden_namespaces"), list)):
+                    return {"show_prefix": saved["show_prefix"], "hidden_namespaces": [
+                        key for key in self.translations.tag_namespaces if key in saved["hidden_namespaces"]
+                    ]}
+            except ValueError:
+                pass
+        return {"show_prefix": True, "hidden_namespaces": []}
+
     def preferences(self):
         tags = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags)
         return {"tag_blacklist": list(tags), "tag_labels": self.translations.labels(tags),
+                "tag_suggestions": self.tag_suggestion_preferences(),
                 "records_view": self.favorites.get_record_view(), "search_view": self.favorites.get_search_view()}
 
     def set_preferences(self, payload):
+        if "tag_suggestions" in payload:
+            settings = payload["tag_suggestions"]
+            if set(payload) != {"tag_suggestions"} or not isinstance(settings, dict) or not isinstance(settings.get("show_prefix"), bool):
+                raise ValueError("请单独提交有效的标签候选设置。")
+            hidden = settings.get("hidden_namespaces")
+            if not isinstance(hidden, list) or any(not isinstance(key, str) or key not in self.translations.tag_namespaces for key in hidden):
+                raise ValueError("标签类别无效，请刷新页面后重试。")
+            saved = {"show_prefix": settings["show_prefix"], "hidden_namespaces": list(dict.fromkeys(hidden))}
+            with self.favorites.connection() as db:
+                db.execute("INSERT INTO app_settings(key,value) VALUES('tag_suggestions',?) "
+                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(saved),))
+            return {"tag_suggestions": saved}
         values = payload.get("tag_blacklist")
         if not isinstance(values, list) or len(values) > 200:
             raise ValueError("标签黑名单必须是列表，最多保存 200 项。")
@@ -691,7 +723,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif request.path == "/api/preferences":
                         self.reply(self.server.catalog.preferences())
                     elif request.path == "/api/tags":
-                        self.reply(self.server.catalog.suggest(query.get("q", [""])[0]))
+                        self.reply(self.server.catalog.suggest(query.get("q", [""])[0], query.get("hide_namespace", ())))
                     elif request.path == "/api/tag-labels":
                         self.reply(self.server.catalog.tag_labels(query.get("tag", [])))
                     elif request.path == "/api/search/count":
@@ -705,6 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                 files = {"/": ("index.html", "text/html"), "/records": ("records.html", "text/html"), "/records/": ("records.html", "text/html"), "/maintenance": ("maintenance.html", "text/html"), "/maintenance/": ("maintenance.html", "text/html"), "/maintenance.css": ("maintenance.css", "text/css"), "/service.js": ("service.js", "text/javascript"), "/records.js": ("records.js", "text/javascript"), "/records.css": ("records.css", "text/css"), "/app.js": ("app.js", "text/javascript"), "/collector.js": ("collector.js", "text/javascript"), "/maintenance.js": ("maintenance.js", "text/javascript"), "/style.css": ("style.css", "text/css"), "/favicon.svg": ("favicon.svg", "image/svg+xml"), "/cover-placeholder.svg": ("cover-placeholder.svg", "image/svg+xml")}
                 files["/platform.js"] = ("platform.js", "text/javascript")
                 files["/gallery-cards.js"] = ("gallery-cards.js", "text/javascript")
+                files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
                 files["/cover-retry.js"] = ("cover-retry.js", "text/javascript")
                 files["/client-updates.css"] = ("client-updates.css", "text/css")
                 files["/cloud-sync.js"] = ("cloud-sync.js", "text/javascript")

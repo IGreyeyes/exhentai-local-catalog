@@ -16,6 +16,86 @@ async function start(){
 }
 async function stop(){if(server&&server.exitCode===null){server.kill();await new Promise(resolve=>server.once('exit',resolve));}}
 async function checked(page,id){return page.locator(id+' .category-options input:checked').evaluateAll(nodes=>nodes.map(node=>node.value).sort());}
+async function tagOptions(page){
+  const prefix='input[value="prefix"]',artist='.tag-namespaces input[value="artist"]';
+  const saved=panel=>panel.locator('[role="status"]').filter({hasText:'已保存'}).waitFor();
+  async function suggestions(list,withArtist,withPrefix){
+    const names=withArtist?['艺术家：晴空','角色：星辰','character:big moon']:['角色：星辰','character:big moon'];
+    const originals=withArtist?['artist:big sky','character:big star']:['character:big star'];
+    const expected=values=>values.map(value=>withPrefix?value:value.split(/[:：]/).pop()).sort();
+    await page.waitForFunction(({list,names,originals})=>{
+      const box=document.querySelector(list);
+      const matches=(selector,values)=>JSON.stringify([...box.querySelectorAll(selector)].map(n=>n.textContent).sort())===JSON.stringify(values);
+      return !box.hidden&&matches('.suggestion-name',names)&&matches('.suggestion-original',originals);
+    },{list,names:expected(names),originals:expected(originals)},{timeout:5000});
+  }
+  await page.goto(base+'/records');
+  const records=page.locator('.tag-options');
+  await records.locator('button').click();
+  assert(await records.locator(prefix).isChecked()&&await records.locator(artist).isChecked(),'Expected all suggestions and prefixes by default');
+  await page.locator('#record-tag').fill('big');
+  await suggestions('#record-suggestions',true,true);
+  await records.locator(prefix).uncheck();
+  await saved(records);
+  await suggestions('#record-suggestions',true,false);
+  await records.locator(artist).uncheck();
+  await saved(records);
+  await suggestions('#record-suggestions',false,false);
+  await page.screenshot({path:path.join(project,'logs/filters-tag-options.png')});
+  await page.locator('#record-suggestions .suggestion-name').filter({hasText:'星辰'}).click();
+  assert(await page.locator('#record-chips .tag-original').textContent()==='character:big star','Selected record tag lost its namespace');
+  await page.locator('#record-exclude-tag').fill('big');
+  await suggestions('#record-exclude-suggestions',false,false);
+  await page.setViewportSize({width:390,height:844});
+  await page.screenshot({path:path.join(project,'logs/filters-tag-options-mobile.png')});
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Tag options overflow');
+  const all=records.locator('.tag-namespaces input[value="all"]');
+  await all.check();
+  await suggestions('#record-exclude-suggestions',true,false);
+  await all.uncheck();
+  await saved(records);
+  assert(await page.locator('#record-exclude-suggestions').isHidden(),'All categories off should close suggestions');
+  assert(await page.locator('#record-chips .tag-original').textContent()==='character:big star','Category changes removed selected tag');
+  await all.check();
+  await records.locator(artist).uncheck();
+  await saved(records);
+  await suggestions('#record-exclude-suggestions',false,false);
+  await page.setViewportSize({width:1440,height:1000});
+  await page.goto(base+'/');
+  const search=page.locator('.search-panel > .tag-options');
+  await search.locator('button').click();
+  assert(!await search.locator(prefix).isChecked()&&!await search.locator(artist).isChecked(),'Search lost saved records settings');
+  await page.locator('#tag-input').fill('big');
+  await suggestions('#suggestions',false,false);
+  await page.locator('#suggestions .suggestion-name').filter({hasText:'big moon'}).click();
+  assert(await page.locator('#selected-tags .tag-chip').getAttribute('title')==='character:big moon','Untranslated tag lost its namespace');
+  await page.locator('#open-filter').click();
+  const advanced=page.locator('#filter-dialog .tag-options');
+  await page.locator('#exclude-tag-input').fill('big');
+  await suggestions('#exclude-suggestions',false,false);
+  await advanced.locator(prefix).check();
+  await saved(advanced);
+  await suggestions('#exclude-suggestions',false,true);
+  await page.locator('#cancel-filter').click();
+  await page.reload();
+  await search.locator('button').click();
+  assert(await search.locator(prefix).isChecked()&&!await search.locator(artist).isChecked(),'Reload lost independent prefix and category settings');
+  await page.locator('#reset-filters').click();
+  assert(!await search.locator(artist).isChecked(),'Search reset cleared category preferences');
+  await search.locator(artist).check();
+  await saved(search);
+  await page.route('**/api/preferences',route=>route.fulfill({status:400,json:{error:'测试失败'}}),{times:1});
+  await search.locator(prefix).uncheck();
+  await search.locator('[role="status"].error').filter({hasText:'测试失败'}).waitFor({timeout:3000});
+  await page.route('**/api/preferences',route=>route.abort(),{times:1});
+  await search.locator(prefix).check();
+  await search.locator('[role="status"].error').filter({hasText:'暂无法确认'}).waitFor({timeout:3000});
+  await page.locator('#tag-input').fill('big');
+  await suggestions('#suggestions',true,true);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  assert(await page.locator('#selected-tags .tag-chip').getAttribute('title')==='artist:big sky','Keyboard selection lost canonical tag');
+}
 async function choose(page,id,value,api){
   const values=(Array.isArray(value)?value:value?[value]:[]).slice().sort();
   const pending=page.waitForResponse(response=>response.url().includes(api)&&JSON.stringify(new URL(response.url()).searchParams.getAll('category').sort())===JSON.stringify(values));
@@ -42,6 +122,10 @@ async function choose(page,id,value,api){
     const url=new URL(route.request().url());
     return url.hostname==='127.0.0.1'&&!url.pathname.startsWith('/api/cover/')?route.continue():route.abort();
   });
+  await tagOptions(page);
+  assert(errors.length===0,'Browser errors: '+errors.join('; '));
+  console.log('PASS: tag suggestion prefixes, categories, canonical selection and persistence in all four tag fields.');
+  if(process.argv.includes('--tag-options'))return;
   await page.goto(base+'/?tag=language%3Aenglish&sort=newest');
   await page.waitForSelector('#results .saved-card');
   let data=await choose(page,'#search-category','Manga','/api/search?');

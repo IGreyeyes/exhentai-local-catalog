@@ -63,13 +63,12 @@
       const q=input.value.trim();if(!q)return;
       const active=new AbortController();controller=active;
       try{
-        const response=await fetch(`/api/tags?q=${encodeURIComponent(q)}`,{signal:active.signal});
+        const response=await fetch(window.tagSuggestions.url(q),{signal:active.signal});
         const data=await response.json();if(active.signal.aborted||q!==input.value.trim())return;
         if(!response.ok)throw new Error(data.error||"标签建议读取失败");
         remember(data.labels);suggestions=data.items.filter(tag=>!values.includes(tag));
         list.replaceChildren(...suggestions.map((tag,i)=>{
-          const option=node("li");option.id=prefix+"-option-"+i;option.setAttribute("role","option");option.setAttribute("aria-selected","false");
-          option.append(node("span","suggestion-name",tagName(tag)));if(labels.get(tag)?.translated)option.append(node("small","suggestion-original",tag));
+          const option=window.tagSuggestions.option(tag,labels.get(tag));option.id=prefix+"-option-"+i;
           option.onpointerdown=event=>{event.preventDefault();add(tag);input.focus();};return option;
         }));
         list.hidden=!suggestions.length;input.setAttribute("aria-expanded",String(!list.hidden));
@@ -78,6 +77,8 @@
       }
     }
     input.oninput=()=>{close();timer=setTimeout(suggest,180);};
+    input.addEventListener("suggestionschange",()=>{close();suggest();});
+    input.onfocus=()=>{if(list.hidden&&input.value.trim())input.oninput();};
     input.onblur=close;
     input.onkeydown=event=>{
       if(event.isComposing)return;
@@ -315,6 +316,7 @@
       if(!response.ok||!preferencesResponse.ok)throw new Error(status.error||preferences.error||"无法读取服务状态");
       window.galleryCards.renderRatingGuide(status.favorite_rating_system);
       actionToken=status.action_token||"";
+      window.tagSuggestions.setup(status,preferences);
       if(views.includes(preferences.records_view))view=preferences.records_view;
       else if(legacyView)await post("view",{view:legacyView});
       $("record-view").value=view;$("record-view").disabled=false;

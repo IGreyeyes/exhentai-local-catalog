@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -546,6 +547,17 @@ class Server(ThreadingHTTPServer):
         self.cloud_sync = Subscription(store, self.catalog_gate, sync_busy, self.network,
                                        start=not self.publisher and not self.publish_error
                                        and os.getenv("EXCATALOG_NO_BACKGROUND_SYNC") != "1")
+        self.maintenance.sync_running = lambda: bool(
+            self.cloud_sync.state["running"] or (self.publisher and self.publisher.running))
+        self.catalog_schedule_check = 0
+
+    def service_actions(self):
+        if time.monotonic() >= self.catalog_schedule_check:
+            self.catalog_schedule_check = time.monotonic() + 30
+            try:
+                self.maintenance.check_catalog_schedule(datetime.now(timezone.utc))
+            except (OSError, ValueError) as error:
+                self.maintenance.schedule_error = f"自动更新未启动，将重试。{error}"
 
     def cover_test_url(self, gid=None):
         with self.catalog_gate:
@@ -875,7 +887,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("发布操作不正确。")
             elif self.path.startswith("/api/maintenance/"):
                 manager=self.server.maintenance
-                if self.path in {"/api/maintenance/collector-name", "/api/maintenance/collector-identity-create"}:
+                if self.path == "/api/maintenance/catalog-settings":
+                    result=manager.configure_catalog(payload)
+                elif self.path == "/api/maintenance/catalog-online":
+                    if payload:
+                        raise ValueError("在线更新使用固定的官方目录，不接受额外参数。")
+                    result=manager.start("catalog-online")
+                elif self.path in {"/api/maintenance/collector-name", "/api/maintenance/collector-identity-create"}:
                     if set(payload) != {"collector_name"}:
                         raise ValueError("请只填写采集者昵称。")
                     result = manager.set_collector_name(payload["collector_name"], initialize=self.path.endswith("-create"))

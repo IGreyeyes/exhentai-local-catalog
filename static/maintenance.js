@@ -10,6 +10,7 @@
   let favoritesLocalMessage=null,favoritesRequest=null,favoritesConnectionError="";
   let identityLoadedKey="",identityChecked=null,identityLocalMessage=null,identityEditing=false;
   let catalogRequest=null,catalogLocalError="",catalogConnectionError="",catalogUnconfirmed=false,actionRevision=0;
+  let onlinePending=false,onlineError="",onlineUnknownId=null;
   const identityApiAvailable=()=>Boolean(state?.collector_identity?.collector_id&&typeof state?.collector_identity_initialized==="boolean");
   function identityMessage(text,error=false){identityLocalMessage={text,error};ui("collector-identity-feedback").textContent=text;ui("collector-identity-feedback").classList.toggle("error",error);}
   function identityMatches(){return Boolean(identityChecked&&identityChecked.current_id===state?.collector_identity?.collector_id&&identityChecked.key===fileKey(ui("collector-identity-file").files[0]));}
@@ -66,6 +67,8 @@
   function message(text,error=false){ui("maintenance-status").textContent=text;ui("maintenance-status").classList.toggle("error",error);}
   function controls(){
     const working=Boolean(busy||catalogUnconfirmed||favoritesRequest?.awaiting||state?.busy||window.catalogStopped||!token||!state);
+    for(const id of ["catalog-run","catalog-auto","catalog-backup"])ui(id).disabled=working||!state?.online_catalog;
+    ui("catalog-run").textContent=onlinePending||state?.busy&&state.kind==="catalog-online"?"正在更新…":"立即更新";
     ["maintenance-backup","backup-full","maintenance-prepare","archive-sha256","maintenance-stop","maintenance-stop-request","backup-directory","backup-save-directory","backup-default-directory","backup-automatic","backup-browse","restore-browse","restore-directory","restore-full","maintenance-check-restore"].forEach(id=>ui(id).disabled=working);
     ui("maintenance-apply").disabled=working||!state?.prepared||(state.prepared.older&&!ui("allow-older-import").checked);
     ui("maintenance-apply-no-backup").disabled=ui("maintenance-apply").disabled;
@@ -150,8 +153,41 @@
     ui("translation-feedback").textContent=task?.message||(local.error||"点击「检查更新」查询官方版本；检查本身不会安装词库。");
     ui("translation-feedback").classList.toggle("error",Boolean(failed||local.error));
   }
+  function renderOnlineCatalog(){
+    ui("catalog-online").hidden=!state.online_catalog;
+    if(!state.online_catalog)return;
+    ui("catalog-download-title").textContent="从已上传的压缩包导入";
+    const settings=state.settings||{};
+    ui("catalog-auto").checked=!!settings.catalog_auto;
+    ui("catalog-backup").checked=!!settings.catalog_backup;
+    const due=settings.catalog_due;
+    const schedule=!settings.catalog_auto?"自动更新已关闭":due*1000<=Date.now()?"等待执行本次自动检查":"下次检查 "+shareTime(due);
+    ui("catalog-schedule").textContent=schedule+"。新包校验通过后替换旧压缩包。切换目录会暂停采集，需手动继续。";
+    const task=onlinePending?null:state.kind==="catalog-online"?state:[...(state.catalog_tasks||[])].reverse().find(t=>t.kind==="catalog-online");
+    if(onlineUnknownId!==null&&task&&task.id!==onlineUnknownId){onlineError="";onlineUnknownId=null;}
+    const total=task?.download_size||0,bytes=task?.downloaded||0;
+    const done=task?.phase==="completed",same=!!task?.result?.same_archive;
+    const download=ui("catalog-download-progress"),apply=ui("catalog-update-progress");
+    download.max=total||1;
+    download.value=bytes;
+    if(onlinePending||task?.busy&&!total)download.removeAttribute("value");
+    const format=n=>n<1024**2?number(n)+" B":size(n);
+    ui("catalog-bytes").textContent=task?.reused?"已复用本地文件":total?format(bytes)+" / "+format(total)+" · "+Math.floor(bytes*100/total)+"%":onlinePending||task?.busy?"检查中":"未下载";
+    const step=task?.update_step||0;
+    apply.value=done&&!same?8:Math.max(0,step-1);
+    ui("catalog-steps").textContent=same?"无需更新":done?"已完成":step?"第 "+step+" / 8 步":task&&!task.busy?"未更新":"等待更新";
+    const result=ui("catalog-online-result");
+    result.textContent=onlinePending?"正在提交在线更新请求…":task?
+      (task.automatic?"自动":"手动")+" · "+shareTime(task.started_at)+" · "+task.message:
+      "来源为 GitHub 上的 URenko/e-hentai-db nightly。";
+    result.classList.toggle("error",["failed","interrupted"].includes(task?.phase));
+    const error=ui("catalog-online-error");
+    error.textContent=onlineError||state.catalog_schedule_error||catalogConnectionError;
+    error.hidden=!error.textContent;
+  }
   function renderCatalog(){
     if(!state)return;
+    renderOnlineCatalog();
     const counts=state.backup_summary||{total:(state.backups||[]).length};
     const countText=`当前目录共有 ${number(counts.total)} 份成功备份${counts.full!==undefined?`（完整 ${number(counts.full)} 份，轻量 ${number(counts.data)} 份）`:""}。列表显示最近 10 份，未完成的备份不计入。`;
     ui("backup-count").textContent=countText;ui("catalog-backup-count").textContent=countText;
@@ -174,7 +210,7 @@
     const backup=task?.backup||task?.result?.backup;
     ui("catalog-task-backup").hidden=task?.kind!=="apply";
     ui("catalog-task-backup").textContent=backup?`本次旧版完整备份已保存：${backup.path}`:task?.create_backup===false?"本次选择不备份，不会生成新的备份文件夹。":running?"本次旧版完整备份尚未完成，以完成后的路径提示为准。":"本次未生成成功备份。";
-    const last=[...tasks].reverse().find(item=>item.kind==="apply");
+    const last=[...tasks].reverse().find(item=>item.kind==="apply"||item.kind==="catalog-online"&&item.result?.new);
     ui("catalog-last-result").hidden=!last;
     if(last){
       const saved=last.backup||last.result?.backup,success=last.phase==="completed";
@@ -266,6 +302,10 @@
     if(busy)return false;
     actionRevision++;
     const catalogAction=["prepare","apply"].includes(name);
+    const onlineAction=name==="catalog-online",catalogSettings=name==="catalog-settings";
+    const settingFeedback=ui("catalog-setting-result");
+    if(onlineAction){onlinePending=true;onlineError="";onlineUnknownId=null;renderOnlineCatalog();}
+    if(catalogSettings){settingFeedback.hidden=false;settingFeedback.classList.remove("error");settingFeedback.textContent="正在保存目录设置…";}
     const favoritesAction=name.startsWith("favorites-"),prepareFavorites=name==="favorites-prepare";
     if(favoritesAction){
       favoritesRequest={kind:name,fileKey:prepareFavorites?fileKey(payload):"",knownIds:new Set([state?.id,...(state?.recent_tasks||[]).map(task=>task.id)])};favoritesConnectionError="";
@@ -275,7 +315,7 @@
     busy=true;controls();message(name==="stop"?"正在暂停采集并等待当前请求结束，请稍候…":"正在提交维护操作…");
     try{
       const timeout=prepareFavorites?15000+Math.ceil(payload.size/1024**2)*5000:15000;
-      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction?{signal:AbortSignal.timeout(timeout)}:{})});
+      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction||catalogSettings||onlineAction?{signal:AbortSignal.timeout(timeout)}:{})});
       const result=await response.json();if(!response.ok){const error=new Error(result.error||"操作失败");error.rejected=true;throw error;}
       if(favoritesAction){if(prepareFavorites){favoritesTaskId=result.requested_id;favoritesFileKey=fileKey(payload);}favoritesLocalMessage=null;favoritesRequest=null;}
       if(name==="stop"){
@@ -283,6 +323,8 @@
         message(window.catalogDesktop?"服务已停止，采集进度已保存。请关闭窗口，重新打开应用即可继续使用。":"服务已停止，采集进度已保存。再次使用时，请双击「启动搜索.cmd」，然后刷新本页。");
         document.querySelectorAll("button,input,select").forEach(control=>control.disabled=true);ui("maintenance-stop-confirm").hidden=true;
       }else{
+        if(catalogSettings)settingFeedback.textContent="目录更新设置已保存。";
+        onlinePending=false;
         catalogRequest=null;state={...result,cover_cache:result.cover_cache||state?.cover_cache};render();
         if(name==="settings"){
           ui("backup-directory").value=state.backup_directory;
@@ -291,6 +333,16 @@
       }
       return true;
     }catch(error){
+      if(catalogSettings){
+        settingFeedback.textContent=error.rejected?error.message:"暂时无法确认设置是否保存，正在重新读取。";
+        settingFeedback.classList.add("error");renderOnlineCatalog();
+      }
+      if(onlineAction){
+        onlinePending=false;
+        onlineError=error.rejected?error.message:"暂时无法确认在线更新是否启动，请先核对后台进度。";
+        if(!error.rejected)onlineUnknownId=[...(state.catalog_tasks||[])].reverse().find(t=>t.kind==="catalog-online")?.id||"";
+        renderOnlineCatalog();
+      }
       if(favoritesAction){
         if(error.rejected){favoritesRequest=null;favoritesMessage(error.message,"error",prepareFavorites?"文件检查失败":"合并失败");}
         else{favoritesRequest.awaiting=true;favoritesMessage("未能确认请求结果，操作可能仍在后台运行。正在重新读取状态，请勿重复合并。","warning","结果待确认");}
@@ -326,6 +378,9 @@
   ui("maintenance-check-restore").onclick=()=>{ui("restore-confirm").checked=false;action("prepare-restore",{path:ui("restore-directory").value.trim(),include_catalog:ui("restore-full").checked});};
   ui("maintenance-restore").onclick=()=>{if(state?.prepared_restore&&ui("restore-confirm").checked)action("restore",{prepared_id:state.prepared_restore.id});};
   ui("maintenance-prepare").onclick=()=>action("prepare",{sha256:ui("archive-sha256").value.trim()});
+  ui("catalog-run").onclick=()=>action("catalog-online");
+  ui("catalog-auto").onchange=()=>action("catalog-settings",{catalog_auto:ui("catalog-auto").checked});
+  ui("catalog-backup").onchange=()=>action("catalog-settings",{catalog_backup:ui("catalog-backup").checked});
   ui("translation-check").onclick=()=>action("translations-check");
   ui("translation-update").onclick=()=>action("translations-update");
   ui("favorites-file").onchange=()=>{

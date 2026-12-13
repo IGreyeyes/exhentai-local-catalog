@@ -275,7 +275,29 @@
           </div>
         </section>
         <section class="maintenance-card maintenance-section" id="catalog-section" aria-labelledby="catalog-title">
-          <div class="maintenance-heading"><div><h2 id="catalog-title">更新作品目录</h2><p>导入已下载的新版目录，继续保留你的收藏资料和登录设置。</p></div></div>
+          <div class="maintenance-heading"><div><h2 id="catalog-title">更新作品目录</h2><p id="catalog-current" class="field-hint"></p></div></div>
+          <div id="catalog-online" hidden>
+            <div class="maintenance-row">
+              <h3>服务器在线更新</h3>
+              <button type="button" class="button primary" id="catalog-run" disabled>立即更新</button>
+            </div>
+            <div class="catalog-options">
+              <label class="checkbox"><input id="catalog-auto" type="checkbox" role="switch" disabled>自动更新 · 每天 14:00（北京时间）</label>
+              <label class="checkbox"><input id="catalog-backup" type="checkbox" disabled>在线更新前完整备份</label>
+            </div>
+            <p class="field-hint" id="catalog-schedule"></p>
+            <p class="field-hint" id="catalog-setting-result" role="status" hidden></p>
+            <div class="catalog-meters">
+              <div><label for="catalog-download-progress">下载压缩包</label><span id="catalog-bytes"></span>
+                <progress id="catalog-download-progress" value="0" max="1"></progress>
+              </div>
+              <div><label for="catalog-update-progress">更新目录</label><span id="catalog-steps"></span>
+                <progress id="catalog-update-progress" value="0" max="8"></progress>
+              </div>
+            </div>
+            <p id="catalog-online-result" role="status" class="field-hint"></p>
+            <p id="catalog-online-error" role="alert" class="field-hint error" hidden></p>
+          </div>
           <div class="catalog-download-guide" aria-labelledby="catalog-download-title">
             <div class="catalog-download-heading"><div><h3 id="catalog-download-title">先下载新版作品目录</h3><p>打开 GitHub 发布页，在附件中下载目录压缩包，无需手动解压。</p></div><a id="catalog-download" class="button primary" href="https://github.com/URenko/e-hentai-db/releases/tag/nightly" target="_blank" rel="noopener noreferrer">前往 GitHub 下载目录 ↗</a></div>
             <ol class="catalog-download-steps">
@@ -285,7 +307,6 @@
             </ol>
           </div>
           <p class="path-hint" id="archive-path">—</p><p id="archive-state" class="field-hint"></p>
-          <p id="catalog-current" class="field-hint"></p>
           <div class="catalog-backup-info"><p>备份保存目录：<code id="catalog-backup-path">—</code></p><p id="catalog-backup-count">正在统计备份数量…</p><a href="#backup-section">查看最近备份 / 修改保存位置</a></div>
           <label class="maintenance-hash">SHA-256 校验值（可选）<input id="archive-sha256" type="text" maxlength="64" placeholder="粘贴发布文件的校验值，或留空" autocomplete="off" spellcheck="false"></label>
           <div class="maintenance-row"><span>自动解压 → 检查完整性 → 建立索引</span><button class="button primary" id="maintenance-prepare" disabled>检查并准备新版目录</button></div>

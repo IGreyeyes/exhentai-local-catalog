@@ -1,7 +1,7 @@
 """Local library maintenance and official Tag dictionary updates."""
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import argparse
 import hashlib
@@ -18,6 +18,7 @@ import tempfile
 import time
 
 from initialize_catalog import initialize
+import catalog_download
 from prepare_database import prepare, inspect_database
 from favorites import FavoriteStore
 from favorite_transfer import MAX_FILE_BYTES, ZIP_SIGNATURE, export_transfer, merge_transfer, preview_transfer
@@ -26,6 +27,12 @@ from update_translations import check_latest, compare_version, latest_release, l
 from runtime_paths import helper_command, library_root, resource_root
 
 ROOT = library_root()
+CATALOG_ZONE = timezone(timedelta(hours=8))
+
+
+def next_catalog_check(now):
+    due = now.astimezone(CATALOG_ZONE).replace(hour=14, minute=0, second=0, microsecond=0)
+    return int((due if due > now else due + timedelta(days=1)).timestamp())
 
 
 def save_json(path, value):
@@ -534,32 +541,39 @@ class LibraryMaintenance:
         journal_path.unlink(missing_ok=True)
         return {"backup":backup,"summary":ready["summary"],"include_catalog":ready["include_catalog"],"message":"备份已导入，采集任务保持暂停。导入前的资料已自动备份："+backup["path"]}
 
-    def prepare_archive(self,expected_sha256="",progress=lambda message:None):
-        source=contained(self.root/"e-hentai.db.zstd",self.root)
+    def prepare_archive(self,expected_sha256="",progress=lambda message:None,*,online_stage=None,source=None,step=None):
+        source=contained(source or self.root/"e-hentai.db.zstd",self.root)
         if not source.is_file():raise ValueError("请先将新版 e-hentai.db.zstd 放到项目文件夹中。")
         if expected_sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}",expected_sha256):
             raise ValueError("SHA-256 应为 64 位十六进制字符，也可以留空。")
-        self.prepared_file.unlink(missing_ok=True)
+        if online_stage is None:
+            self.prepared_file.unlink(missing_ok=True)
         progress("计算压缩包校验值")
         source_stat=source.stat()
-        archive_hash=digest_file(source)
+        archive_hash=expected_sha256 if online_stage else digest_file(source)
         if expected_sha256 and archive_hash!=expected_sha256.lower():raise ValueError("压缩包校验值不匹配，请重新下载后再试。")
         current_info=read_json(self.data/"catalog_info.json",{})
         if current_info.get("archive_sha256")==archive_hash:
             return {"same_archive":True,"message":"这个压缩包已经应用过，无需重复导入。"}
         free=shutil.disk_usage(self.root).free
-        if free<self.catalog_path.stat().st_size*2+source_stat.st_size+512*1024**2:
+        required = self.catalog_path.stat().st_size + 512*1024**2
+        if online_stage is None:
+            required += self.catalog_path.stat().st_size + source_stat.st_size
+        if free<required:
             raise ValueError("剩余空间不足以同时保存新版暂存目录和旧版备份。")
         identifier=secrets.token_hex(12)
-        stage=contained(self.staging/identifier,self.root)
-        stage.mkdir(parents=True)
+        stage=online_stage or contained(self.staging/identifier,self.root)
+        if online_stage is None:
+            stage.mkdir(parents=True)
         candidate=stage/"catalog.sqlite3"
+        if step:step(1,"正在解压新版目录")
         progress("正在解压新版目录，现有资料库仍可使用")
         prepare(source,candidate,None,progress=lambda size:progress(f"正在解压新版目录，已解压 {size/1024**3:.2f} GiB"))
-        report=initialize(candidate,progress=progress)
+        report=initialize(candidate,progress=progress,step=step)
         if not report["gallery_count"] or not report["tag_count"]:
             raise ValueError("新版目录为空，未替换当前资料库。")
         checkpoint(candidate)
+        if step:step(6,"校验准备结果")
         progress("校验准备结果")
         if source.stat().st_size!=source_stat.st_size or source.stat().st_mtime_ns!=source_stat.st_mtime_ns or digest_file(source)!=archive_hash:
             raise ValueError("准备过程中压缩包发生变化，请重新检查新文件。")
@@ -568,7 +582,8 @@ class LibraryMaintenance:
         result={"id":identifier,"stage":str(stage),"archive_sha256":archive_hash,"catalog_sha256":digest_file(candidate),"old":current_info,"new":report,"same_archive":False,"prepared_at":datetime.now(timezone.utc).isoformat()}
         result["older"]=(report.get("latest_posted") or 0)<(current_info.get("latest_posted") or 0)
         result["fewer_records"]=report["gallery_count"]<(current_info.get("gallery_count") or 0)
-        save_json(self.prepared_file,result)
+        if online_stage is None:
+            save_json(self.prepared_file,result)
         return result
 
     def prepared(self):
@@ -576,9 +591,9 @@ class LibraryMaintenance:
         if result and (contained(result["stage"],self.staging)/"catalog.sqlite3").is_file():return result
         return None
 
-    def apply(self,identifier,allow_older=False,reload_catalog=lambda:None,progress=lambda message:None,create_backup=True,backup_created=lambda backup:None):
+    def apply(self,identifier,allow_older=False,reload_catalog=lambda:None,progress=lambda message:None,create_backup=True,backup_created=lambda backup:None,*,online=None):
         if not isinstance(create_backup,bool):raise ValueError("备份选项须为开关值。")
-        prepared=self.prepared()
+        prepared=online or self.prepared()
         if not prepared or not isinstance(identifier,str) or not secrets.compare_digest(prepared["id"],identifier):
             raise ValueError("请先检查并准备新版目录，再确认应用更新。")
         stage=contained(prepared["stage"],self.staging)
@@ -624,7 +639,8 @@ class LibraryMaintenance:
             for name in ("catalog.sqlite3","catalog_info.json"):
                 path=contained(previous/name,self.staging)
                 if path.is_file():path.unlink()
-            self.prepared_file.unlink(missing_ok=True)
+            if online is None:
+                self.prepared_file.unlink(missing_ok=True)
             journal_path.unlink()
         except OSError:
             warning="部分旧版暂存文件未能清理，请保留暂存资料。"
@@ -645,8 +661,15 @@ class MaintenanceManager:
         self.catalog_history_path=engine.data/"catalog-update-history.json"
         self.catalog_history=read_json(self.catalog_history_path,[task for task in self.history if task.get("kind") in {"prepare","apply"}])
         self.settings={"backup_on_completion":False,**read_json(self.settings_path,{})}
+        self.online_catalog = not getattr(sys, "frozen", False)
+        self.schedule_error = ""
+        self.sync_running = lambda: False
         self.state=read_json(self.state_path,{"kind":"","phase":"idle","message":"维护工具已就绪。","busy":False})
-        if self.state.get("busy"):self.state.update(busy=False,phase="interrupted",message="上次维护被中断，旧数据和暂存文件已保留；请重新检查。")
+        if self.state.get("busy"):
+            self.state.update(busy=False,phase="interrupted",message="上次维护被中断，旧数据和暂存文件已保留；请重新检查。")
+            if self.state["kind"]=="catalog-online" and re.fullmatch("[0-9a-f]{16}", self.state.get("id","")):
+                self.clear_online_stage()
+                self.state["message"]="上次在线更新被中断，请核对当前目录后重新检查。"
         self.thread=None
         self.stopping=False
         self.pending_auto=None
@@ -695,7 +718,9 @@ finally:
         with self.lock:
             try:catalog_size=self.engine.catalog_path.stat().st_size
             except FileNotFoundError:catalog_size=0
-            return {**self.state,"settings":dict(self.settings),"recent_tasks":list(self.history),"catalog_tasks":list(self.catalog_history),"catalog_info":read_json(self.engine.data/"catalog_info.json",{}),"backup_directory":str(self.engine.backups),"default_backup_directory":str(self.engine.root/"backups"),"archive_path":str(self.engine.root/"e-hentai.db.zstd"),"archive_exists":(self.engine.root/"e-hentai.db.zstd").is_file(),"catalog_size":catalog_size,"prepared":self.engine.prepared(),"prepared_restore":self.engine.prepared_restore(),**self.engine.backup_inventory(),"translations":self.engine.translation_status(),"prepared_favorites":self.engine.prepared_favorites(),**self.engine.collector_identity_status()}
+            return {**self.state,"online_catalog":self.online_catalog,"catalog_schedule_error":self.schedule_error,
+                    "settings":dict(self.settings),"recent_tasks":list(self.history),"catalog_tasks":list(self.catalog_history),
+                    "catalog_info":read_json(self.engine.data/"catalog_info.json",{}),"backup_directory":str(self.engine.backups),"default_backup_directory":str(self.engine.root/"backups"),"archive_path":str(self.engine.root/"e-hentai.db.zstd"),"archive_exists":(self.engine.root/"e-hentai.db.zstd").is_file(),"catalog_size":catalog_size,"prepared":self.engine.prepared(),"prepared_restore":self.engine.prepared_restore(),**self.engine.backup_inventory(),"translations":self.engine.translation_status(),"prepared_favorites":self.engine.prepared_favorites(),**self.engine.collector_identity_status()}
 
     def set_collector_name(self, name, initialize=False):
         with self.lock:
@@ -760,14 +785,95 @@ finally:
             self.engine.backups=directory
         return self.status()
 
-    def start(self,kind,include_catalog=False,expected_sha256="",identifier="",allow_older=False,reason="手动备份",restore_path="",favorites_path="",identity=None,expected_collector_id="",create_backup=True):
+    def configure_catalog(self, options):
+        if not self.online_catalog:
+            raise ValueError("在线更新仅在源码服务器上可用。")
+        if not options or set(options) - {"catalog_auto", "catalog_backup"} or not all(isinstance(x, bool) for x in options.values()):
+            raise ValueError("请提交有效的目录更新开关。")
+        with self.lock:
+            if self.stopping or self.state.get("busy"):
+                raise ValueError("请等待维护任务结束后再修改目录设置。")
+            settings = {**self.settings, **options}
+            if "catalog_auto" in options:
+                settings["catalog_due"] = next_catalog_check(datetime.now(CATALOG_ZONE)) if options["catalog_auto"] else None
+            save_json(self.settings_path, settings)
+            self.settings = settings
+            self.schedule_error = ""
+        return self.status()
+
+    def check_catalog_schedule(self, now):
+        with self.lock:
+            due = self.settings.get("catalog_due")
+            if (not self.online_catalog or not self.settings.get("catalog_auto") or not due or now.timestamp() < due
+                    or self.stopping or self.state.get("busy") or self.exporting_favorites or self.sync_running()):
+                return
+            # Persist the next run so a restart cannot repeat the same daily update.
+            settings = {**self.settings, "catalog_due":next_catalog_check(now)}
+            save_json(self.settings_path, settings)
+            self.settings = settings
+            self.schedule_error = ""
+            self.start("catalog-online", automatic=True)
+
+    def clear_online_stage(self):
+        stage = self.engine.staging/("online-"+self.state["id"])
+        if not (self.engine.data/"catalog-swap.json").exists() and not self.engine.staging.is_symlink() and not stage.is_symlink():
+            shutil.rmtree(stage, ignore_errors=True)
+
+    def update_catalog(self, create_backup):
+        engine = self.engine
+        size, expected = catalog_download.latest_archive(engine.network)
+        info = read_json(engine.data/"catalog_info.json", {})
+        archive = engine.root/catalog_download.ARCHIVE
+        if archive.is_symlink() or engine.staging.is_symlink():
+            raise ValueError("目录压缩包不能是符号链接。")
+        self.publish("正在核对服务器已有压缩包…", download_size=size)
+        reuse = archive.is_file() and archive.stat().st_size == size and digest_file(archive) == expected
+        # Only this job owns the online staging directory. Never remove rollback files during recovery.
+        stage = contained(engine.staging/("online-"+self.state["id"]), engine.data)
+        stage.mkdir(parents=True)
+        try:
+            source = archive if reuse else stage/catalog_download.ARCHIVE
+            if reuse:
+                self.publish("服务器已保存相同的压缩包。", downloaded=size, reused=True)
+            else:
+                catalog_download.download(source, size, expected, engine.network, self.publish, lambda:self.stopping)
+            if info.get("archive_sha256") == expected:
+                if not reuse:
+                    os.replace(source, archive)
+                return {"same_archive":True,"message":"当前作品目录已是最新版，无需切换。"}
+
+            def step(number, message):
+                self.publish(message, update_step=number)
+
+            prepared = engine.prepare_archive(expected, self.publish, online_stage=stage, source=source, step=step)
+            if prepared["older"]:
+                raise ValueError("新版目录的最新作品日期比现有目录旧，已保留当前目录。")
+            if self.stopping:
+                raise InterruptedError("服务正在停止，未切换目录。")
+            if not reuse:
+                os.replace(source, archive)
+            step(7,"正在暂停采集并等待当前请求结束")
+            with self.exclusive():
+                step(8,"正在应用新版目录")
+                return engine.apply(prepared["id"], reload_catalog=self.reload_catalog, progress=self.publish,
+                                    create_backup=create_backup, online=prepared)
+        finally:
+            self.clear_online_stage()
+
+    def start(self,kind,include_catalog=False,expected_sha256="",identifier="",allow_older=False,reason="手动备份",restore_path="",favorites_path="",identity=None,expected_collector_id="",create_backup=True,automatic=False):
         with self.lock:
             if self.stopping:raise ValueError("服务正在停止，暂时不能启动维护。")
             if self.state.get("busy"):raise ValueError("已有维护任务正在运行，请等待完成。")
             # Backups are read-only against the active library and may start automatically.
             if self.exporting_favorites and kind != "backup":
                 raise ValueError("请等待收藏数导出完成后再启动此维护任务。")
-            if kind not in {"backup","prepare","apply","prepare-restore","restore","translations-check","translations-update","favorites-prepare","favorites-import","collector-identity-import"}:raise ValueError("未知维护操作。")
+            if kind=="catalog-online":
+                if not self.online_catalog:
+                    raise ValueError("在线更新仅在源码服务器上可用。")
+                if self.sync_running():
+                    raise ValueError("请等待同步或发布任务结束。")
+                create_backup=self.settings.get("catalog_backup",False)
+            elif kind not in {"backup","prepare","apply","prepare-restore","restore","translations-check","translations-update","favorites-prepare","favorites-import","collector-identity-import"}:raise ValueError("未知维护操作。")
             if kind == "collector-identity-import":
                 if not isinstance(identity, dict):raise ValueError("请先检查采集身份文件。")
                 identity = validate_collector(**identity)
@@ -776,6 +882,8 @@ finally:
             if not isinstance(create_backup,bool) or not isinstance(include_catalog,bool) or not isinstance(allow_older,bool) or not isinstance(expected_sha256,str) or not isinstance(restore_path,str):raise ValueError("维护选项格式不正确。")
             self.state={"kind":kind,"phase":"running","message":"正在准备维护任务…","busy":True,"id":secrets.token_hex(8),"started_at":datetime.now(timezone.utc).isoformat(),"create_backup":create_backup}
             task_id=self.state["id"]
+            if kind=="catalog-online":
+                self.state.update(automatic=automatic, downloaded=0, update_step=0, message="正在查询 GitHub 最新作品目录…")
             save_json(self.state_path,self.state)
             self.thread=threading.Thread(target=self._run,args=(kind,include_catalog,expected_sha256,identifier,allow_older,reason,restore_path,favorites_path,identity,expected_collector_id,create_backup),daemon=False,name="catalog-maintenance")
             self.thread.start()
@@ -786,9 +894,9 @@ finally:
             finished={**self.state,"message":message,"phase":phase,"result":result,"busy":False,"updated_at":datetime.now(timezone.utc).isoformat()}
             self.history=(self.history+[finished])[-10:]
             save_json(self.history_path,self.history)
-            if finished["kind"] in {"prepare","apply"}:
+            if finished["kind"] in {"prepare","apply","catalog-online"}:
                 history=self.catalog_history+[finished]
-                last_apply=next((task for task in reversed(history) if task["kind"]=="apply"),None)
+                last_apply=next((task for task in reversed(history) if task["kind"] in {"apply","catalog-online"} and task.get("phase")=="completed" and (task.get("result") or {}).get("new")),None)
                 self.catalog_history=history[-10:]
                 if last_apply and last_apply not in self.catalog_history:
                     self.catalog_history=[last_apply]+self.catalog_history[-9:]
@@ -797,7 +905,10 @@ finally:
 
     def _run(self,kind,include_catalog,expected_sha256,identifier,allow_older,reason,restore_path,favorites_path,identity,expected_collector_id,create_backup):
         try:
-            if kind=="favorites-prepare":
+            if kind=="catalog-online":
+                result=self.update_catalog(create_backup)
+                message=result["message"]
+            elif kind=="favorites-prepare":
                 result=self.engine.prepare_favorites(favorites_path,self.state["id"],self.publish)
                 message="收藏数文件已校验，请核对新增、更新和保留数量，再确认合并。"
             elif kind=="translations-check":
@@ -826,6 +937,8 @@ finally:
                     else:result=self.engine.apply(identifier,allow_older,self.reload_catalog,self.publish,create_backup,lambda backup:self.publish("旧版完整备份已完成："+backup["path"],backup=backup))
                 message=result["message"]
             self.finish(message,"completed",result)
+        except InterruptedError as error:
+            self.finish(str(error),"interrupted")
         except Exception as error:
             self.finish("维护未完成："+str(error),"failed")
         finally:

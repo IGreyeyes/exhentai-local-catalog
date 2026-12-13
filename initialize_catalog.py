@@ -10,25 +10,28 @@ import time
 from prepare_database import DEFAULT_DATABASE, inspect_database
 
 
-def initialize(path=DEFAULT_DATABASE, progress=None):
+def initialize(path=DEFAULT_DATABASE, progress=None, step=None):
     inspect_database(path)
     started = time.monotonic()
     with closing(sqlite3.connect(path)) as db:
         print("Checking SQLite integrity...", flush=True)
+        if step: step(2, "检查 SQLite 完整性")
         if progress: progress("检查 SQLite 完整性")
         check = [row[0] for row in db.execute("PRAGMA quick_check")]
         if check != ["ok"]:
             raise ValueError(f"SQLite integrity check failed: {check}")
         db.execute("PRAGMA cache_size=-65536")
-        for name, sql in (
+        for index, (name, sql) in enumerate((
             ("tag lookup", "CREATE INDEX IF NOT EXISTS local_tid_gid ON gid_tid(tid, gid)"),
             ("publication order", "CREATE INDEX IF NOT EXISTS local_posted_gid ON gallery(posted DESC, gid DESC)"),
-        ):
+        ), start=3):
             print(f"Preparing {name} index...", flush=True)
+            if step: step(index, "建立标签查询索引" if name=="tag lookup" else "建立发布时间索引")
             if progress: progress("建立标签查询索引" if name=="tag lookup" else "建立发布时间索引")
             db.execute(sql)
             db.commit()
         print("Updating query planner statistics...", flush=True)
+        if step: step(5, "更新统计并清点作品记录")
         if progress: progress("更新查询统计并清点作品记录")
         db.execute("ANALYZE")
         db.commit()

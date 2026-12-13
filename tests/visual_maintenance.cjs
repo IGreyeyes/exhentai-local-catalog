@@ -7,7 +7,7 @@ fs.mkdirSync(output,{recursive:true});
 const fixture=fs.mkdtempSync(path.join(output,'excatalog-maintenance-'));
 let server,browser;
 async function main(){
-  server=spawn('py',['-3.14','-X','utf8','-u',path.join(__dirname,'visual_maintenance_server.py'),fixture],{windowsHide:true});
+  server=spawn(path.join(project,'.venv-desktop/Scripts/python.exe'),['-X','utf8','-u',path.join(__dirname,'visual_maintenance_server.py'),fixture],{windowsHide:true});
   const base=await new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>reject(new Error('Fixture startup timed out')),15000);
     readline.createInterface({input:server.stdout}).on('line',line=>{if(line.startsWith('http://')){clearTimeout(timer);resolve(line);}});
@@ -18,6 +18,36 @@ async function main(){
   page.on('pageerror',error=>errors.push(error.message));
   await page.goto(base+'/maintenance#catalog-section');
   await page.waitForFunction(()=>!document.querySelector('#maintenance-prepare').disabled);
+  if(process.argv.includes('--online')){
+    const auto=page.locator('#catalog-auto'),backup=page.locator('#catalog-backup');
+    assert(!await auto.isChecked()&&!await backup.isChecked(),'Online defaults must be off');
+    await auto.check();
+    await page.waitForFunction(()=>document.querySelector('#catalog-schedule').textContent.includes('14:00'));
+    await page.reload();
+    await page.waitForFunction(()=>!document.querySelector('#catalog-run').disabled);
+    assert(await auto.isChecked(),'Lost automatic setting');
+    await auto.uncheck();
+    await page.waitForFunction(()=>document.querySelector('#catalog-schedule').textContent.includes('已关闭'));
+    await page.locator('#catalog-run').click();
+    await page.waitForFunction(()=>{const p=document.querySelector('#catalog-download-progress');return p.value>0&&p.value<p.max});
+    await page.locator('#catalog-section').screenshot({path:path.join(output,'catalog-online-downloading.png')});
+    await page.waitForFunction(()=>document.querySelector('#catalog-update-progress').value>0);
+    assert(await page.locator('#catalog-run').isDisabled(),'Duplicate start still enabled');
+    await page.locator('#catalog-section').screenshot({path:path.join(output,'catalog-online-applying.png')});
+    await page.waitForFunction(()=>document.querySelector('#catalog-update-progress').value===8);
+    await page.reload();
+    await page.waitForFunction(()=>document.querySelector('#catalog-current').textContent.includes('4 条作品'));
+    assert((await page.locator('#catalog-online-result').textContent()).includes('未创建备份'),'Final result missing');
+    assert((await page.locator('#catalog-backup-count').textContent()).includes('0 份成功备份'),'Unexpected backup');
+    await page.setViewportSize({width:390,height:970});
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Online controls overflow');
+    await page.locator('#catalog-section').screenshot({path:path.join(output,'catalog-online-mobile.png')});
+    await page.locator('#catalog-run').click();
+    await page.waitForFunction(()=>document.querySelector('#catalog-online-result').textContent.includes('已是最新版'));
+    assert(!errors.length,errors.join('; '));
+    console.log('PASS: online settings, two progress bars, replacement, persistence and mobile layout');
+    return;
+  }
   assert(await page.locator('#catalog-download').getAttribute('href')==='https://github.com/URenko/e-hentai-db/releases/tag/nightly','Catalog download points to the wrong release');
   assert(await page.locator('#catalog-download').getAttribute('target')==='_blank','Download must open separately');
   assert(await page.locator('.catalog-download-steps li').count()===3,'Download steps are incomplete');

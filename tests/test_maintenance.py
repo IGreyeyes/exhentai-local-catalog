@@ -5,6 +5,9 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from unittest.mock import patch
 import io
+import hashlib
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import shutil
 import sqlite3
@@ -16,7 +19,7 @@ import unittest
 
 from app import Catalog, Server
 from initialize_catalog import initialize
-from maintenance import LibraryMaintenance, MaintenanceManager, checkpoint, contained, digest_file, read_json, recover_import, save_json, sqlite_backup
+from maintenance import CATALOG_ZONE, LibraryMaintenance, MaintenanceManager, checkpoint, contained, digest_file, read_json, recover_import, save_json, sqlite_backup
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -59,6 +62,148 @@ class MaintenanceTests(unittest.TestCase):
 
     def prepare(self):
         with redirect_stdout(io.StringIO()):return self.engine.prepare_archive()
+
+    def mock_nightly(self, broken=False, truncate=False, posted=200):
+        self.archive(posted=posted)
+        archive=self.root/'e-hentai.db.zstd'
+        content=archive.read_bytes()
+        archive.write_bytes(b'original')
+        requests=[]
+        class Nightly(BaseHTTPRequestHandler):
+            def log_message(self,*args):pass
+            def do_GET(self):
+                requests.append((self.path,self.headers.get('Range')))
+                if self.path=='/latest':
+                    digest=hashlib.sha256(content if not broken else b'bad').hexdigest()
+                    payload=json.dumps({'tag_name':'nightly','assets':[{'name':archive.name,'size':len(content),'digest':'sha256:'+digest}]}).encode()
+                    self.send_response(200)
+                elif self.headers.get('Range')=='bytes=100-':
+                    payload=content[100:]
+                    self.send_response(206)
+                    self.send_header('Content-Range',f'bytes 100-{len(content)-1}/{len(content)}')
+                else:
+                    self.send_response(200)
+                    payload=content[:100] if truncate else content
+                self.send_header('Content-Length',str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+        server=ThreadingHTTPServer(('127.0.0.1',0),Nightly)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base=f'http://127.0.0.1:{server.server_port}'
+        self.enterContext(patch('catalog_download.RELEASE_URL',base+'/latest'))
+        self.enterContext(patch('catalog_download.ARCHIVE_URL',base+'/archive'))
+        return archive,content,requests
+
+    def online_finished(self, manager, phase='completed'):
+        manager.thread.join(15)
+        self.assertFalse(manager.thread.is_alive())
+        status=manager.status()
+        self.assertEqual(status['phase'],phase,status['message'])
+        return status
+
+    def test_catalog_online_manual_progress_resumes_and_replaces(self):
+        archive,content,requests=self.mock_nightly(truncate=True)
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        states=[]
+        publish=manager.publish
+        def record(message,**updates):
+            publish(message,**updates)
+            states.append(dict(manager.state))
+        manager.publish=record
+        with redirect_stdout(io.StringIO()):
+            manager.start('catalog-online')
+            status=self.online_finished(manager)
+        self.assertFalse(status['create_backup'])
+        self.assertEqual(status['downloaded'],len(content))
+        self.assertEqual({s.get('update_step') for s in states},set(range(9)))
+        self.assertIn(('/archive','bytes=100-'),requests)
+        self.assertEqual(archive.read_bytes(),content)
+        self.assertEqual(self.count(),3)
+        self.assertEqual(status['backup_summary']['total'],0)
+        self.assertFalse(list(self.engine.staging.iterdir()))
+        manager.start('catalog-online')
+        self.assertTrue(self.online_finished(manager)['result']['same_archive'])
+        self.assertEqual(sum(path=='/archive' for path,_ in requests),2)
+
+    def test_catalog_online_invalid_archive_preserves_old_files(self):
+        archive,_,_=self.mock_nightly(broken=True)
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        manager.start('catalog-online')
+        self.assertIn('SHA-256',self.online_finished(manager,'failed')['message'])
+        self.assertEqual(archive.read_bytes(),b'original')
+        self.assertEqual(self.count(),2)
+        self.assertFalse(list(self.engine.staging.iterdir()))
+
+    def test_catalog_online_restart_cleans_only_interrupted_stage(self):
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        stage=self.engine.staging/'online-0123456789abcdef'
+        stage.mkdir(parents=True)
+        (stage/'e-hentai.db.zstd').write_bytes(b'partial')
+        offline=self.engine.staging/'prepared'
+        offline.mkdir()
+        save_json(manager.state_path,dict(kind='catalog-online',id='0123456789abcdef',busy=True))
+        restarted=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        self.assertEqual(restarted.state['phase'],'interrupted')
+        self.assertFalse(stage.exists())
+        self.assertTrue(offline.exists())
+        self.assertEqual(self.count(),2)
+
+    def test_catalog_online_older_archive_blocked(self):
+        archive,_,_=self.mock_nightly(posted=10)
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        with redirect_stdout(io.StringIO()):
+            manager.start('catalog-online')
+            self.assertIn('旧',self.online_finished(manager,'failed')['message'])
+        self.assertEqual(archive.read_bytes(),b'original')
+        self.assertEqual(self.count(),2)
+
+    def test_catalog_online_failed_switch_keeps_live_database(self):
+        archive,content,requests=self.mock_nightly()
+        reloads=[]
+        def reload():
+            reloads.append(self.count())
+            if len(reloads)==1:raise RuntimeError('reload failed')
+        manager=MaintenanceManager(self.engine,nullcontext,reload)
+        with redirect_stdout(io.StringIO()):
+            manager.start('catalog-online')
+            self.online_finished(manager,'failed')
+            self.assertEqual(reloads,[3,2])
+            self.assertEqual(self.count(),2)
+            self.assertEqual(archive.read_bytes(),content)
+            manager.start('catalog-online')
+            self.online_finished(manager)
+        self.assertEqual(sum(path=='/archive' for path,_ in requests),1)
+
+    def test_catalog_online_schedule_opt_in_persistence_and_busy(self):
+        archive,content,requests=self.mock_nightly()
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        manager.check_catalog_schedule(datetime.now(CATALOG_ZONE))
+        self.assertFalse(requests)
+        self.assertIsNone(manager.thread)
+        with self.assertRaises(ValueError):manager.configure_catalog({'catalog_auto':'true'})
+        manager.configure_catalog({'catalog_auto':True,'catalog_backup':True})
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        due=datetime.fromtimestamp(manager.settings['catalog_due'],CATALOG_ZONE)
+        self.assertEqual((due.hour,due.minute),(14,0))
+        manager.check_catalog_schedule(due-timedelta(seconds=1))
+        manager.sync_running=lambda:True
+        manager.check_catalog_schedule(due)
+        self.assertIsNone(manager.thread)
+        manager.sync_running=lambda:False
+        with redirect_stdout(io.StringIO()):
+            manager.check_catalog_schedule(due)
+            status=self.online_finished(manager)
+        self.assertTrue(status['automatic'])
+        self.assertEqual(status['backup_summary']['full'],1)
+        self.assertEqual(archive.read_bytes(),content)
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        manager.check_catalog_schedule(due+timedelta(minutes=1))
+        self.assertIsNone(manager.thread)
+        manager.configure_catalog({'catalog_auto':False})
+        manager.check_catalog_schedule(due+timedelta(days=2))
+        self.assertIsNone(manager.thread)
 
     def count(self,path=None):
         with closing(sqlite3.connect(path or self.catalog)) as db:return db.execute('SELECT COUNT(*) FROM gallery').fetchone()[0]

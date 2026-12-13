@@ -121,9 +121,23 @@
 .favorites-rule-example :is(th,td) {overflow-wrap:anywhere}
 .cloud-upload-guide {border-color:var(--blue)}
 .cloud-guide-active {outline:2px solid var(--blue);outline-offset:4px}
+#catalog-online {padding:4px 0 20px;margin-bottom:20px;border-bottom:1px solid var(--line)}
+#catalog-online h3 {margin:0}
+.catalog-options {display:flex;flex-wrap:wrap;gap:0 24px;margin-top:4px}
+.catalog-meters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 24px;margin:16px 0 8px}
+.catalog-meters>div {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:6px 10px;font-size:14px}
+.catalog-meters span {color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}
+#catalog-online progress {width:100%;height:7px;margin:0;border:0;border-radius:6px;overflow:hidden;accent-color:var(--accent)}
+#catalog-online progress::-webkit-progress-bar {background:var(--edge)}
+#catalog-online progress::-webkit-progress-value {background:var(--accent)}
+#catalog-online #catalog-update-progress::-webkit-progress-value {background:var(--blue)}
+#catalog-online .error {color:var(--accent)}
+@media(max-width:720px){.catalog-meters {grid-template-columns:1fr}.catalog-options .checkbox {margin:6px 0}}
 .catalog-download-heading>div {flex:1 1 270px}
 .catalog-download-heading h3 {margin-bottom:5px}
-.catalog-download-steps {margin:12px 0 20px}
+#catalog-download,#catalog-run {min-height:44px;font-size:14px}
+.catalog-download-steps {margin:12px 0 20px;list-style:none;padding-left:0}
+.catalog-download-steps li {display:flex;align-items:baseline;gap:10px}
 .catalog-download-guide {padding-bottom:2px;border-bottom:1px solid var(--line);margin-bottom:16px}
 .catalog-backup-info p+p {margin-top:6px}
 .catalog-feedback.running strong {color:var(--blue)}

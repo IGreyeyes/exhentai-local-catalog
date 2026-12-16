@@ -585,7 +585,7 @@ class Server(ThreadingHTTPServer):
     @contextmanager
     def exclusive_maintenance(self):
         with self.catalog_gate:
-            self.collector.pause()
+            self.collector.pause(cause="资料库维护，采集暂停")
             thread=self.collector.thread
             if thread and thread.is_alive():
                 thread.join(timeout=35)
@@ -697,7 +697,10 @@ class Handler(BaseHTTPRequestHandler):
         request = urlparse(self.path)
         try:
             query = parse_qs(request.query, max_num_fields=64)
-            if request.path == "/api/network":
+            if request.path == "/api/collector/diagnostics":
+                self.reply(self.server.collector.diagnostics.page(query.get("category", [""])[0],
+                                                                 query.get("before", [""])[0]))
+            elif request.path == "/api/network":
                 self.reply(self.server.network.status())
             elif request.path == "/api/network/cover":
                 self.reply({"url": self.server.cover_test_url(parse_qs(request.query).get("gid", [None])[0])})

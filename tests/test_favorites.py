@@ -5,6 +5,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import json
+import os
 import io
 import sqlite3
 import tempfile
@@ -530,6 +531,23 @@ class FavoriteCollectionTests(unittest.TestCase):
         self.assertEqual(self.calls[-1],3)
         self.assertEqual(self.collector.store.latest()['failed'],0)
 
+    def change_verification_access(self):
+        settings = {'host':'e-hentai.org', 'proxy':'http://127.0.0.1:7890'}
+        if os.name == "nt":
+            self.collector.configure(settings)
+            return
+        # Linux uses system proxy settings. A failed encrypted save must not
+        # invalidate the current session or persist an unprotected address.
+        before = self.collector.status()
+        with self.assertRaisesRegex(ValueError, "无法加密保存"):
+            self.collector.configure(settings)
+        after = self.collector.status()
+        for key in ("verification_issue", "verification_unavailable", "verified", "proxy"):
+            self.assertEqual(before[key], after[key])
+        with self.collector.store.connection() as db:
+            self.assertNotIn("127.0.0.1", db.execute("SELECT value FROM app_settings WHERE key='collector_proxy'").fetchone()[0])
+        self.collector.configure({'host':'e-hentai.org', 'ipb_member_id':'123'})
+
     def test_skip_confirmation_requires_current_issue_and_survives_only_same_access(self):
         self.collector.configure({'host':'e-hentai.org'})
         self.collector.fetcher=lambda *args:parse_favorite_count('Gallery Not Available')
@@ -542,7 +560,7 @@ class FavoriteCollectionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'先暂停采集'):self.collector.skip_unavailable(issue['id'])
         self.collector.configure({'host':'e-hentai.org','interval':2.5})
         self.assertEqual(self.collector.status()['verification_issue']['id'],issue['id'])
-        self.collector.configure({'host':'e-hentai.org','proxy':'http://127.0.0.1:7890'})
+        self.change_verification_access()
         self.assertEqual(self.collector.status()['verification_deferred'],0)
         with self.assertRaises(ValueError):self.collector.skip_unavailable(issue['id'])
         with self.collector.store.connection() as db:
@@ -1051,7 +1069,7 @@ class FavoriteCollectionTests(unittest.TestCase):
         self.collector.settings['interval']=0.00001
         self.collector.fetcher=self.fetch;self.collector.last_request=0
         self.assertEqual(self.collector.verify(self.query)['gid'],1)
-        self.collector.configure({'host':'e-hentai.org','proxy':'http://127.0.0.1:7890'})
+        self.change_verification_access()
         self.assertEqual(self.collector.status()['verification_unavailable'],0)
         self.collector.last_request=0
         result=self.collector.verify(self.query)

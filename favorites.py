@@ -23,6 +23,7 @@ import sqlite3
 import threading
 import time
 
+from collector_diagnostics import CollectorDiagnostics, network_reason
 from collector_identity import read_identity, validate_collector
 from credentials import _dpapi
 
@@ -206,8 +207,12 @@ def source_page_notice(html, gallery_fields=None):
     parser = SourceNoticeParser()
     parser.feed(html)
     lower = re.sub(r"\s+", " ", " ".join(parser.text)).lower()
-    if any(text in lower for text in ("ip address has been", "temporarily banned", "excessive pageloads", "too many requests")):
-        return RateLimitPaused("源站返回请求受限提示，已暂停并设置保护冷却。浏览器可打开同一作品后，可点击“浏览器已恢复，单次验证”检查客户端访问；请同时核对 Cookie 和代理。", 3600)
+    for marker, label in (("excessive pageloads", "页面访问过多"), ("too many requests", "请求过多"),
+                          ("temporarily banned", "临时封禁"), ("ip address has been", "IP 受限")):
+        if marker in lower:
+            notice = RateLimitPaused("源站返回请求受限提示，已暂停并设置保护冷却。浏览器可打开同一作品后，可点击“浏览器已恢复，单次验证”检查客户端访问；请同时核对 Cookie 和代理。", 3600)
+            notice.reason = label
+            return notice
     if any(text in lower for text in ("just a moment...", "verify you are human", "checking your browser")):
         return CollectionPaused("源站要求浏览器验证，已暂停。请在源站完成验证；程序不会自动处理验证页。")
     if any(text in lower for text in ("please log in", "please login", "not logged in", "must be logged in", "must log in")):
@@ -268,8 +273,36 @@ class SameGalleryRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, newurl):
         old, new = urlparse(request.full_url), urlparse(newurl)
         if new.scheme != "https" or new.hostname != old.hostname or new.path.rstrip("/") != old.path.rstrip("/"):
-            raise CollectionPaused("源站跳转到了登录页或其他地址，已停止请求。请检查登录状态。")
+            error = CollectionPaused("源站跳转到了登录页或其他地址，已停止请求。请检查登录状态。")
+            error.redirect_status = code
+            raise error
         return super().redirect_request(request, fp, code, message, headers, newurl)
+
+
+def diagnostic_reason(error, trace):
+    """Map response types to fixed labels only, including errors from test transports."""
+    status = trace.get("status")
+    if isinstance(error, RateLimitPaused):
+        if status == 429:
+            return "源站限流"
+        return "网页提示" + getattr(error, "reason", "请求受限")
+    if isinstance(error, GalleryAccessUncertain):
+        return "作品访问受限，未确认删除"
+    if isinstance(error, GalleryUnavailable):
+        return "作品已移除或未找到"
+    if isinstance(error, RetryableFetch):
+        if status and status >= 500:
+            return "源站服务异常"
+        return "网络响应中断或不完整"
+    if status in (401, 403):
+        return "源站拒绝访问"
+    if "浏览器验证" in str(error):
+        return "需要浏览器验证"
+    if "未找到可靠" in str(error):
+        return "未识别到收藏数字段"
+    if "登录" in str(error):
+        return "登录或跳转异常"
+    return "源站响应或页面解析异常"
 
 
 def fetch_favorites(settings, gid, token, network=None):
@@ -285,8 +318,13 @@ def fetch_favorites(settings, gid, token, network=None):
     elif settings.get("proxy"):
         handlers.append(ProxyHandler({"https": settings["proxy"], "http": settings["proxy"]}))
     opener = build_opener(*handlers)
+    trace = settings.get("_trace", {})
+    request = Request(url, headers=headers)
     try:
-        with opener.open(Request(url, headers=headers), timeout=25) as response:
+        with opener.open(request, timeout=25) as response:
+            status = getattr(response, "status", None)
+            if type(status) is int:
+                trace["status"] = status
             retry_after = response.headers.get("Retry-After", "")
             if "text/html" not in response.headers.get("Content-Type", "").lower():
                 raise CollectionPaused("源站没有返回作品网页，请检查账号权限及 Cookie。")
@@ -303,6 +341,7 @@ def fetch_favorites(settings, gid, token, network=None):
             raise
     except HTTPError as error:
         code = error.code
+        trace["status"] = code
         retry_after = error.headers.get("Retry-After", "")
         if code in {404, 410}:
             try:
@@ -320,6 +359,7 @@ def fetch_favorites(settings, gid, token, network=None):
                     raise GalleryUnavailable(f"{notice}（HTTP {code}）") from None
                 if isinstance(notice, RateLimitPaused):
                     notice.cooldown = max(notice.cooldown, retry_after_seconds(retry_after))
+                    trace["reason"] = diagnostic_reason(notice, trace)
                 raise type(notice)(f"{notice}（HTTP {code}）", notice.cooldown) from None
             raise GalleryAccessUncertain(f"源站返回 HTTP {code}，但未确认作品已删除；未将本条记为作品失败。若浏览器可打开同一链接，请核对 Cookie、账号权限及客户端 HTTP 代理；浏览器也无法打开时，可确认不可访问并跳过。") from None
         error.close()
@@ -331,10 +371,17 @@ def fetch_favorites(settings, gid, token, network=None):
         if code >= 500:
             raise RetryableFetch(f"源站暂时不可用（HTTP {code}）。") from None
         raise CollectionPaused(f"源站返回 HTTP {code}，已暂停。") from None
+    except CollectionPaused as error:
+        if hasattr(error, "redirect_status"):
+            trace["status"] = error.redirect_status
+        raise
     except HTTPException:
         raise RetryableFetch("网络响应中断或格式异常，请检查网络或代理后重试。") from None
-    except (URLError, TimeoutError, ConnectionError, OSError):
+    except (URLError, TimeoutError, ConnectionError, OSError) as error:
+        trace["reason"] = network_reason(error)
         raise RetryableFetch("网络连接失败或超时，请检查系统代理或网络。") from None
+    finally:
+        trace["proxied"] = request.has_proxy() or bool(getattr(request, "_tunnel_host", None))
 
 
 def collection_error_details(error):
@@ -701,6 +748,7 @@ class Collector:
         self.catalog, self.store, self.fetcher = catalog, catalog.favorites, fetcher
         if network is not None and fetcher is fetch_favorites:
             self.fetcher = lambda settings, gid, token: fetch_favorites(settings, gid, token, network=network)
+        self.diagnostics = CollectorDiagnostics(catalog.path)
         self.on_completed = on_completed
         self.lock = threading.RLock()
         self.thread = None
@@ -747,13 +795,16 @@ class Collector:
                 self.saved_auto_pause = DEFAULT_AUTO_PAUSE.copy()
             saved = db.execute("SELECT value FROM app_settings WHERE key='collector_auto_resume_rate_limit'").fetchone()
             self.saved_auto_resume_rate_limit = bool(saved and saved[0] == "true")
-            db.execute("UPDATE jobs SET state='paused',message='服务重启后已暂停。请重新配置并验证登录信息，再继续。' WHERE state IN ('running','preparing')")
+            interrupted = db.execute("UPDATE jobs SET state='paused',message='服务重启后已暂停。请重新配置并验证登录信息，再继续。' WHERE state IN ('running','preparing') RETURNING id").fetchall()
             row = db.execute("SELECT MAX(cooldown_until) FROM jobs").fetchone()
             self.cooldown_until = row[0] or 0
             stored = db.execute("SELECT value FROM collector_state WHERE key='cooldown_until'").fetchone()
             self.cooldown_until = max(self.cooldown_until,stored[0] if stored else 0)
             stored = db.execute("SELECT value FROM collector_state WHERE key='cooldown_probe_after'").fetchone()
             self.cooldown_probe_after = stored[0] if stored else 0
+
+        for job in interrupted:
+            self.diagnostics.record("任务", "服务重启，未完成的任务已暂停", job=job[0])
 
     def status(self):
         with self.lock:
@@ -764,6 +815,7 @@ class Collector:
             if self.rate_limit_recovery and self.rate_limit_recovery["phase"] in {"waiting", "checking"}:
                 schedule = None
             return {
+                "diagnostic_warning": self.diagnostics.write_error,
                 "configured": bool(self.settings), "verified": self.verified,
                 "verification_unavailable": len(self.verification_unavailable),
                 "verification_deferred": len(self.verification_issues),
@@ -870,10 +922,17 @@ class Collector:
                 self.verification_issues.clear()
         return self.status()
 
-    def _fetch(self, settings, gid, token):
+    def _fetch(self, settings, gid, token, trace):
         started = time.monotonic()
-        count = self.fetcher(settings,gid,token)
-        self.response_times.append(max(0,time.monotonic()-started))
+        try:
+            count = self.fetcher({**settings, "_trace": trace}, gid, token)
+        except (CollectionPaused, GalleryUnavailable, RetryableFetch) as error:
+            trace.setdefault("reason", diagnostic_reason(error, trace))
+            raise
+        finally:
+            elapsed = max(0, time.monotonic() - started)
+            trace["elapsed"] = round(elapsed * 1000)
+        self.response_times.append(elapsed)
         return count if isinstance(count, GalleryCounts) else GalleryCounts(count)
 
     def _eligibility(self, cutoff):
@@ -1080,14 +1139,19 @@ class Collector:
                     self.store.remember_cooldown_probe(self.cooldown_probe_after)
                 self.last_request=time.monotonic()
                 self.verified=False
+                trace = {}
+                action = "冷却期间手动验证" if recovering else "手动验证"
                 try:
-                    count=self._fetch(self.settings.copy(),row["gid"],row["token"])
+                    count=self._fetch(self.settings,row["gid"],row["token"],trace)
                 except GalleryAccessUncertain as error:
+                    self.diagnostics.record("验证", action+"待确认", job=job_id, **trace)
                     self.verification_issues[row["gid"]]={"id":secrets.token_urlsafe(24),"gid":row["gid"],"token":row["token"],"job_id":job_id,"host":self.settings["host"],"url":gallery_url(self.settings["host"],row["gid"],row["token"]),"error":str(error),"in_queue":bool(row["needs_collection"])}
                     raise ValueError(f"验证已停止：{error}\n作品链接：{gallery_url(self.settings['host'],row['gid'],row['token'])}\n再次点击验证会尝试其他候选，本条暂未记为失败；若已在浏览器确认打不开，请点击“确认不可访问并跳过”。") from None
                 except CollectionPaused as error:
                     self.cooldown_until=max(self.cooldown_until,time.time()+error.cooldown)
                     self.store.remember_cooldown(self.cooldown_until)
+                    self.diagnostics.record("限流恢复" if isinstance(error, RateLimitPaused) else "验证",
+                                            action+"未通过", job=job_id, until=math.ceil(self.cooldown_until) if error.cooldown else 0, **trace)
                     raise ValueError(f"验证已停止：{error}\n作品链接：{gallery_url(self.settings['host'],row['gid'],row['token'])}") from None
                 except GalleryUnavailable as error:
                     with self.store.connection() as db:
@@ -1096,10 +1160,12 @@ class Collector:
                         if job_id:
                             db.execute("UPDATE tasks SET state='failed',failure_reused=0,attempts=?,error=? WHERE job_id=? AND gid=?",(attempts,str(error),job_id,row["gid"]))
                         self.store._save_failure(db,row["gid"],row["token"],self.settings["host"],error,attempts,job_id)
+                    self.diagnostics.record("验证", action+"遇到不可用作品", job=job_id, **trace)
                     self.verification_unavailable.add(row["gid"])
                     unavailable.append({"gid":row["gid"],"url":gallery_url(self.settings["host"],row["gid"],row["token"]),"error":str(error)})
                     continue
                 except RetryableFetch as error:
+                    self.diagnostics.record("网络", action+"请求失败", job=job_id, **trace)
                     raise ValueError(str(error)) from None
                 finally:
                     self.last_request=time.monotonic()
@@ -1114,6 +1180,7 @@ class Collector:
                     self.cooldown_until=0
                     self.cooldown_probe_after=0
                 self.verified=True
+                self.diagnostics.record("验证", action+"成功", job=job_id, **trace)
                 return {"verified":True,"gid":row["gid"],"favorite_count":count.favorite_count,"rating_count":count.rating_count,"unavailable":unavailable,"verification_only":not bool(row["needs_collection"]),"cooldown_cleared":recovering}
             last=unavailable[-1]
             if retry_in:
@@ -1352,7 +1419,7 @@ class Collector:
         self.thread = threading.Thread(target=self._run, args=(job_id,self.settings.copy()), daemon=True, name="favorite-collector")
         self.thread.start()
 
-    def pause(self, cancel=False):
+    def pause(self, cancel=False, *, cause="手动暂停"):
         with self.lock:
             self.preview_data = None
             self.interrupt.set()
@@ -1365,7 +1432,16 @@ class Collector:
             else:
                 self.rate_limit_recovery = None
             with self.store.connection() as db:
-                db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=(SELECT MAX(id) FROM jobs) AND state IN "+("('running','paused','awaiting_next')" if cancel else "('running','paused')"), ("cancelled" if cancel else "paused",message,int(time.time())))
+                # A shutdown or maintenance pause must preserve an earlier source failure.
+                eligible = "('running','paused','awaiting_next')" if cancel else "('running')"
+                changed = db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=(SELECT MAX(id) FROM jobs) "
+                                     f"AND state IN {eligible} RETURNING id",
+                                     ("cancelled" if cancel else "paused",message,int(time.time()))).fetchone()
+            if changed:
+                stopped = recovery and recovery["phase"] in {"waiting", "checking"}
+                self.diagnostics.record("限流恢复" if stopped else "任务", "手动结束任务" if cancel else cause,
+                                        job=changed["id"], reason="已取消自动恢复" if stopped else "",
+                                        attempt=recovery["attempt"] if stopped else 0)
         return self.status()
 
     def resume(self, retry_failed=False, preview_id=None):
@@ -1399,6 +1475,8 @@ class Collector:
                         updated = db.execute("UPDATE jobs SET message=?,updated_at=? WHERE id=? AND state='running'", (message,int(time.time()),job_id)).rowcount
                     if not updated:
                         return False
+                    self.diagnostics.record("任务", "定时休息开始" if resting else "休息结束，继续采集", job=job_id,
+                                            until=math.ceil(time.time()+settings["auto_pause_rest_minutes"]*60) if resting else 0)
                     self.schedule = schedule = {**schedule, "phase": "resting" if resting else "collecting",
                         "deadline": time.monotonic()+settings["auto_pause_rest_minutes" if resting else "auto_pause_work_minutes"]*60,
                         "completed_rests": schedule["completed_rests"]+(0 if resting else 1)}
@@ -1420,7 +1498,7 @@ class Collector:
         self.rate_limit_recovery = {"phase": phase, "attempt": attempt, "max_attempts": len(RATE_LIMIT_RETRY_DELAYS),
                                     "message": message, "retry_at": retry_at}
 
-    def _record_source_pause(self, job_id, error, attempts, delay=None):
+    def _record_source_pause(self, job_id, error, attempts, trace, delay=None, checking=False):
         with self.lock:
             if self.interrupt.is_set():
                 delay = None
@@ -1432,6 +1510,8 @@ class Collector:
                 self.store.remember_cooldown(self.cooldown_until)
             self.preview_data = None
             if self.interrupt.is_set():
+                self.diagnostics.record("限流恢复" if checking else "任务", "停止期间收到请求异常",
+                                        job=job_id, attempt=attempts if checking else 0, **trace)
                 return None
             if delay is not None:
                 message = f"源站限制请求，正在冷却。到期后将进行第 {attempts + 1} 次单条验证。"
@@ -1447,6 +1527,19 @@ class Collector:
             with self.store.connection() as db:
                 db.execute("UPDATE jobs SET state=?,message=?,cooldown_until=?,updated_at=? WHERE id=? AND state='running'",
                            ("running" if delay is not None else "paused", message, self.cooldown_until, int(now), job_id))
+            limited = isinstance(error, RateLimitPaused)
+            if checking:
+                self.diagnostics.record("限流恢复", "自动验证未通过", job=job_id, attempt=attempts, **trace)
+            if delay is not None:
+                title = "冷却后将自动验证"
+            elif limited and attempts:
+                title = "恢复次数已用完，采集暂停"
+            else:
+                title = "采集暂停"
+            self.diagnostics.record("限流恢复" if limited or checking else "异常", title, job=job_id,
+                                    attempt=attempts + 1 if delay is not None else attempts,
+                                    until=self.cooldown_until if self.cooldown_until > now else 0,
+                                    **({} if checking else trace))
             return max(0, self.cooldown_until - now) if delay is not None else None
 
     def _wait_rate_limit(self, seconds):
@@ -1462,11 +1555,16 @@ class Collector:
 
     def _run(self, job_id, settings):
         phase = "读取任务"
+        saved = 0
         recovery_attempts = 0
         recovery_wait = None
         checking_recovery = False
         try:
             with self.lock:
+                if self.interrupt.is_set():
+                    return
+                self.diagnostics.record("任务", "开始或继续采集", job=job_id,
+                                        reason=f"{settings['host']} · 间隔 {settings['interval']:g} 秒")
                 if settings.get("auto_pause_enabled") and not self.interrupt.is_set():
                     self.schedule = {"job_id":job_id, "phase":"collecting", "deadline":time.monotonic()+settings["auto_pause_work_minutes"]*60,
                         "work_minutes":settings["auto_pause_work_minutes"], "rest_minutes":settings["auto_pause_rest_minutes"], "completed_rests":0}
@@ -1487,6 +1585,7 @@ class Collector:
                         recovery_attempts += 1
                         message = f"正在进行第 {recovery_attempts} 次限流恢复验证，只请求当前队列中的一条作品。"
                         self._set_rate_limit_recovery("checking", recovery_attempts, message)
+                    self.diagnostics.record("限流恢复", "开始自动验证", job=job_id, attempt=recovery_attempts)
                     checking_recovery = True
                     recovery_wait = None
                 phase = "读取队列"
@@ -1501,6 +1600,9 @@ class Collector:
                             message=f"第 {round_limit} 轮已处理完。"+("已自动停止，进度已保存；点击“继续下一轮”后才会继续。" if has_next else "全部轮次已处理完，进度已保存。")+(f"有 {failed} 条失败项，可单独重试。" if failed else "")
                         updated=db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=? AND state='running'", ("awaiting_next" if has_next else "completed_with_errors" if failed else "completed",message,int(time.time()),job_id)).rowcount
                 if row is None:
+                    if updated:
+                        self.diagnostics.record("任务", "本轮结束，等待继续" if has_next else "任务处理结束",
+                                                job=job_id, reason=f"本次成功 {saved} 条，任务累计失败 {failed} 条")
                     if updated and not has_next and self.on_completed:
                         try:self.on_completed(job_id)
                         except Exception:pass
@@ -1511,7 +1613,8 @@ class Collector:
                 retry_after = 0
                 try:
                     phase = "读取网页"
-                    count = self._fetch(settings, row["gid"], row["token"])
+                    trace = {}
+                    count = self._fetch(settings, row["gid"], row["token"], trace)
                     phase = "保存收藏数"
                     with self.lock if checking_recovery else nullcontext():
                         resumed = checking_recovery and not self.interrupt.is_set()
@@ -1523,20 +1626,30 @@ class Collector:
                                 self.store.clear_cooldown(db)
                                 message = "限流后的单条验证成功，已自动继续原采集队列。"
                                 db.execute("UPDATE jobs SET message=? WHERE id=?", (message, job_id))
+                        saved += 1
                         if resumed:
+                            self.diagnostics.record("限流恢复", "自动验证成功，继续原队列", job=job_id,
+                                                    attempt=recovery_attempts, **trace)
                             self.cooldown_until = self.cooldown_probe_after = 0
                             self.verified = True
                             self._set_rate_limit_recovery("succeeded", recovery_attempts, message)
                             if self.schedule:
                                 self.schedule = {**self.schedule, "phase": "collecting",
                                                  "deadline": time.monotonic() + settings["auto_pause_work_minutes"] * 60}
+                        elif checking_recovery:
+                            self.diagnostics.record("限流恢复", "验证成功，已按要求停止", job=job_id,
+                                                    attempt=recovery_attempts, **trace)
+                        elif row["attempts"]:
+                            self.diagnostics.record("网络", "重试成功", job=job_id, attempt=row["attempts"]+1, **trace)
+                        if saved == 1 or saved % 100 == 0:
+                            self.diagnostics.record("任务", f"本次已成功采集 {saved} 条", job=job_id, **trace)
                     with self.lock:
                         self.verification_issues.pop(row["gid"],None)
                     checking_recovery = False
                 except (RetryableFetch, GalleryUnavailable, GalleryAccessUncertain) as error:
                     if checking_recovery:
                         phase = "保存限流恢复结果"
-                        self._record_source_pause(job_id, error, recovery_attempts)
+                        self._record_source_pause(job_id, error, recovery_attempts, trace, checking=True)
                         return
                     phase = "保存失败记录"
                     attempts = row["attempts"]+1
@@ -1545,6 +1658,10 @@ class Collector:
                         db.execute("UPDATE tasks SET state=?,attempts=?,error=? WHERE job_id=? AND gid=?", ("failed" if terminal else "pending",attempts,str(error),job_id,row["gid"]))
                         if terminal:self.store._save_failure(db,row["gid"],row["token"],settings["host"],error,attempts,job_id)
                         db.execute("UPDATE jobs SET message=?,updated_at=? WHERE id=? AND state='running'", (str(error) + (" 已记录失败项，继续后续队列。" if terminal else " 正在等待后重试。"),int(time.time()),job_id))
+                    self.diagnostics.record("网络" if isinstance(error, RetryableFetch) else "作品",
+                                            "已记为失败项" if terminal else "请求失败，等待重试", job=job_id,
+                                            attempt=attempts, until=0 if terminal else math.ceil(time.time()+max(settings["interval"],10*attempts)),
+                                            **trace)
                     if terminal:
                         with self.lock:
                             self.verification_issues.pop(row["gid"],None)
@@ -1556,7 +1673,8 @@ class Collector:
                     if (isinstance(error, RateLimitPaused) and settings.get("auto_resume_rate_limit")
                             and recovery_attempts < len(RATE_LIMIT_RETRY_DELAYS)):
                         delay = RATE_LIMIT_RETRY_DELAYS[recovery_attempts]
-                    recovery_wait = self._record_source_pause(job_id, error, recovery_attempts if checking_recovery or isinstance(error, RateLimitPaused) else 0, delay)
+                    attempts = recovery_attempts if checking_recovery or isinstance(error, RateLimitPaused) else 0
+                    recovery_wait = self._record_source_pause(job_id, error, attempts, trace, delay, checking_recovery)
                     if recovery_wait is None:
                         return
                 finally:
@@ -1571,6 +1689,8 @@ class Collector:
                     line = trace.tb_lineno
                 trace = trace.tb_next
             logging.getLogger(__name__).error("Collector paused: type=%s phase=%s sqlite=%s line=%s", kind, phase, code or "none", line)
+            self.diagnostics.record("异常", "采集异常停止", job=job_id, reason=f"{phase} · {code or kind}",
+                                    attempt=recovery_attempts if checking_recovery else 0)
             message = f"采集遇到错误（{code or kind}；阶段：{phase}），已暂停；已有收藏数和队列保留。{advice}"
             with self.lock:
                 recovery = self.rate_limit_recovery
@@ -1587,6 +1707,6 @@ class Collector:
                 self.schedule = None
 
     def close(self):
-        self.pause()
+        self.pause(cause="服务关闭，采集暂停")
         if self.thread:
             self.thread.join(timeout=30)

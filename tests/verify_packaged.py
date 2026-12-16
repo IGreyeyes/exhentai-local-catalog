@@ -99,6 +99,11 @@ def verify(program_directory=None):
                 raise TimeoutError("Packaged service did not start")
             base = f"http://127.0.0.1:{runtime['port']}"
             token = get("/api/status")["action_token"]
+            if get("/api/collector/diagnostics") != {"events": [], "more": False, "warning": ""}:
+                raise AssertionError("A fresh isolated library should have an empty journal")
+            with opener.open(base + "/", timeout=10) as response:
+                if b'id="collector-diagnostics"' not in response.read():
+                    raise AssertionError("Missing collector diagnostics UI")
             network = get("/api/network")
             if network["enabled"] or network["has_password"] or network["fallback"] != "system":
                 raise AssertionError("Packaged proxy must start with system defaults and no credentials")

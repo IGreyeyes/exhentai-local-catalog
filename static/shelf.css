@@ -335,3 +335,25 @@ body .empty-state p {color:var(--muted)}
 }
 
 
+
+/* Collector event history is a manual snapshot, separate from the progress poll. */
+#collector-diagnostics {margin:0 0 16px;min-width:0}
+#collector-diagnostics summary {cursor:pointer}
+#diagnostic-category {width:auto;min-width:115px}
+#diagnostic-status {color:var(--positive);font-size:13px;margin:8px 0}
+#diagnostic-status.error,#diagnostic-warning {color:var(--accent)}
+#diagnostic-events {list-style:none;max-height:min(46vh,480px);overflow:auto;margin:0 0 10px;padding:0;user-select:text}
+#diagnostic-events li {display:grid;grid-template-columns:150px 72px minmax(0,1fr);align-items:center;gap:4px 10px;padding:11px 0;border-top:1px solid var(--line);font-size:13px}
+#diagnostic-events time,#diagnostic-events small {color:var(--muted);font-size:12px}
+#diagnostic-events small {grid-column:3;overflow-wrap:anywhere}
+#diagnostic-events small:empty {display:none}
+#diagnostic-events span {color:var(--blue);background:var(--aside);padding:2px 8px;border-radius:5px;justify-self:start;font-size:12px}
+#diagnostic-events [data-category="限流恢复"] span {color:var(--gold)}
+#diagnostic-events :is([data-category="网络"],[data-category="异常"]) span {color:var(--accent)}
+@media(max-width:760px){
+  #diagnostic-events li {grid-template-columns:1fr auto}
+  #diagnostic-events strong,#diagnostic-events small {grid-column:1/-1}
+  #collector-panel #collector-diagnostics .settings-content {padding:12px}
+  #collector-diagnostics .collector-buttons {gap:6px}
+  #collector-diagnostics .button {padding:0 9px;font-size:12px}
+}

@@ -116,6 +116,26 @@
               <div class="collector-buttons"><button class="button primary" id="collector-next-round" hidden>继续下一轮</button><button class="button secondary" id="collector-pause">暂停本轮</button><button class="button primary" id="collector-resume">继续本轮</button><button class="button secondary" id="collector-retry">重试失败项</button><button class="button primary" id="collector-next-batch" hidden>预估并追加下一批</button><a class="button secondary collector-records-link" href="/records">查看已记录作品 ↗</a><button class="button secondary" id="collector-refresh-results">刷新搜索结果</button><button class="button secondary" id="collector-cancel">结束任务</button></div>
               <p class="round-save-note" id="collector-save-note" hidden>关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。</p>
             </section>
+            <p id="diagnostic-warning" role="alert" hidden></p>
+            <details class="settings-group" id="collector-diagnostics">
+              <summary><span data-symbol="chart-no-axes-column"></span>采集诊断日志<span>中断、重试与恢复</span><i data-symbol="chevron-down"></i></summary>
+              <div class="settings-content">
+                <div class="collector-buttons">
+                  <select id="diagnostic-category" aria-label="筛选日志分类">
+                    <option value="">全部事件</option><option>限流恢复</option><option>网络</option><option>验证</option><option>异常</option><option>任务</option><option>作品</option>
+                  </select>
+                  <button type="button" class="button secondary" id="diagnostic-refresh">刷新日志</button>
+                  <button type="button" class="button secondary" id="diagnostic-copy" disabled>复制当前页</button>
+                </div>
+                <p class="field-hint">按本机时间从新到旧显示，保留最近 5,000 条。仅记录请求是否使用代理，无法识别上游节点。</p>
+                <p id="diagnostic-status" role="status" aria-live="polite"></p>
+                <ol id="diagnostic-events" aria-label="采集事件"></ol>
+                <div class="collector-buttons">
+                  <button type="button" class="button secondary" id="diagnostic-newer" hidden>上一页</button>
+                  <button type="button" class="button secondary" id="diagnostic-older" hidden>下一页</button>
+                </div>
+              </div>
+            </details>
             <form id="collector-settings" autocomplete="off">
               <h3 class="step-heading"><span>01</span> 访问与采集设置</h3>
               <p id="collection-scope" class="scope-note">可先搜索后建立采集计划，也可选择「评分全库采集」，直接按评分采集整个作品目录。</p>

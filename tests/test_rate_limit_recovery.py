@@ -249,7 +249,131 @@ class RateLimitRecoveryTests(unittest.TestCase):
         self.assertFalse(restarted['configured'])
         self.assertTrue(restarted['auto_resume_rate_limit'])
         self.assertIsNone(restarted['rate_limit_recovery'])
+        events = self.collector.diagnostics.page()["events"]
+        self.assertIn("重启", events[0]["title"])
+        self.assertIn("取消自动恢复", events[1]["reason"])
         self.assertEqual(self.calls, [4])
+
+    def test_diagnostics_distinguish_page_notice_http_limit_and_recovery(self):
+        self.mock_origin(RESTRICTED_PAGE, (429, b"ignored PRIVATE_BODY", 10800), GALLERY)
+        self.configure(auto_resume_rate_limit=True)
+        self.skip_rate_limit_wait()
+        self.start()
+        self.finish()
+        events = self.collector.diagnostics.page("限流恢复")["events"][::-1]
+        self.assertEqual([(e["title"], e["attempt"], e["status"]) for e in events], [
+            ("冷却后将自动验证", 1, 200), ("开始自动验证", 1, None),
+            ("自动验证未通过", 1, 429), ("冷却后将自动验证", 2, None),
+            ("开始自动验证", 2, None), ("自动验证成功，继续原队列", 2, 200)])
+        self.assertEqual(events[0]["reason"], "网页提示页面访问过多")
+        self.assertEqual(events[3]["until"] - events[0]["until"], 10800)
+        self.assertNotIn("PRIVATE_BODY", str(events))
+        self.assertNotIn("abcdef0123", str(events))
+
+    def test_recovery_failure_and_persistent_history(self):
+        self.mock_origin(RESTRICTED_PAGE, (503, b"private_error", None))
+        self.configure(auto_resume_rate_limit=True)
+        self.skip_rate_limit_wait()
+        self.start()
+        self.assertEqual(self.finish()["job"]["pending"], 4)
+        log = Collector(Catalog(self.path)).diagnostics
+        events = log.page()["events"]
+        self.assertEqual(events[0]["title"], "采集暂停")
+        self.assertEqual(events[1]["status"], 503)
+        self.assertEqual(events[1]["attempt"], 1)
+        self.assertTrue(events[1]["elapsed"] >= 0)
+        self.assertNotIn("private_error", str(events))
+
+    def test_diagnostic_api_empty_filter_paging_retention(self):
+        server = Server(("127.0.0.1", 0), self.collector.catalog)
+        root = self.start_http(server)+"/api/collector/diagnostics"
+        def get(query=""):
+            with self.opener.open(root+query, timeout=5) as response:
+                return json.load(response)
+        self.assertEqual(get()["events"], [])
+        log = server.collector.diagnostics
+        log.PAGE, log.LIMIT = 2, 4
+        for n in range(6):
+            log.record("任务" if n%2 else "网络", "事件", job=n)
+        first = get()
+        self.assertEqual([e["job"] for e in first["events"]], [5, 4])
+        self.assertTrue(first["more"])
+        self.assertEqual([e["job"] for e in get("?before=5")["events"]], [3, 2])
+        self.assertEqual([e["job"] for e in get("?category=%E7%BD%91%E7%BB%9C")["events"]], [4, 2])
+        for q in ("?before=-1", "?category=invalid"):
+            with self.assertRaises(HTTPError) as caught:
+                get(q)
+            self.assertEqual(caught.exception.code, 400)
+            caught.exception.close()
+
+    def test_log_directory_unwritable_does_not_pause_queue(self):
+        self.mock_origin(GALLERY)
+        self.configure()
+        self.collector.diagnostics.path = self.path / "invalid"
+        self.start()
+        state = self.finish()
+        self.assertEqual(state["job"]["state"], "completed")
+        self.assertIn("未能写入", state["diagnostic_warning"])
+
+    def test_tls_proxy_exception_does_not_expose_request_data(self):
+        import ssl
+        from urllib.error import URLError
+        def fail(request, timeout):
+            request.set_proxy("127.0.0.1:12345", "http")
+            raise URLError(ssl.SSLError("PRIVATE_DETAIL"))
+        self.configure()
+        self.collector.settings["cookies"] = "PRIVATE_COOKIE"
+        with patch("favorites.build_opener", return_value=SimpleNamespace(open=fail)):
+            with self.assertRaises(ValueError):
+                self.collector.verify({"tag":["language:english"]})
+        event = self.collector.diagnostics.page()["events"][0]
+        self.assertEqual(event["proxied"], 1)
+        self.assertIn("TLS", event["reason"])
+        self.assertIsNone(event["status"])
+        for text in ("PRIVATE_DETAIL","PRIVATE_COOKIE","127.0.0.1","abcdef0123","language:english"):
+            self.assertNotIn(text,str(event))
+
+    def test_loopback_proxy_rejection_hides_credentials(self):
+        from network_settings import DEFAULTS, NetworkSettings
+        from test_network_settings import FakeProxy
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), FakeProxy)
+        proxy.calls = []
+        self.start_http(proxy)
+        network = NetworkSettings(self.path.parent)
+        self.collector = Collector(self.collector.catalog, network=network)
+        self.configure()
+        self.collector.settings["cookies"] = "PRIVATE_COOKIE"
+        config = {**DEFAULTS, "enabled": True, "port": proxy.server_port,
+                  "username": "test-user", "password": "PRIVATE_PROXY"}
+        with patch.object(network, "snapshot", return_value=config):
+            with self.assertRaises(ValueError):
+                self.collector.verify({"tag":["language:english"]})
+        self.assertEqual(proxy.calls[0][0], "CONNECT")
+        event = self.collector.diagnostics.page()["events"][0]
+        self.assertEqual(event["reason"], "代理认证失败（HTTP 407）")
+        self.assertIsNone(event["status"])
+        self.assertTrue(event["proxied"])
+        self.assertNotIn("PRIVATE", str(event))
+
+    def test_shutdown_preserves_failure(self):
+        self.mock_origin((403, b"not authorized", None))
+        self.configure()
+        self.start()
+        job = self.finish()["job"]
+        self.collector.close()
+        self.assertEqual(job["message"], self.collector.status()["job"]["message"])
+        self.assertEqual(self.collector.diagnostics.page()["events"][0]["status"], 403)
+
+    def test_retry_and_success_are_distinct(self):
+        self.mock_origin((503, b"", None), GALLERY)
+        self.configure()
+        with patch.object(self.collector, "_wait_for_request", return_value=True):
+            self.start()
+            self.finish()
+        retry, failure = self.collector.diagnostics.page("网络")["events"]
+        self.assertEqual((failure["status"],failure["attempt"]),(503,1))
+        self.assertGreater(failure["until"],failure["at"])
+        self.assertEqual((retry["status"],retry["attempt"]),(200,2))
 
 
 if __name__ == '__main__':

@@ -8,6 +8,8 @@
   const verificationWaitSeconds=120;
   const ui=id=>document.getElementById(id);
   function acceptState(data){
+    ui("diagnostic-warning").hidden=!data.diagnostic_warning;
+    ui("diagnostic-warning").textContent=data.diagnostic_warning||"";
     state=data;statusReceivedAt=performance.now();render();
   }
   ui("collector-interval").onchange=()=>{
@@ -533,6 +535,77 @@
   ["resume","retry"].forEach(name=>ui(`collector-${name}`).onclick=()=>action("preview",{operation:name}));
   ui("collector-next-batch").onclick=()=>action("preview",{operation:"next_batch"});
   ui("collector-next-round").onclick=()=>action("preview",{operation:"next_round"});
+  const journal=ui("collector-diagnostics"), filter=ui("diagnostic-category");
+  const events=ui("diagnostic-events"), note=ui("diagnostic-status"), copy=ui("diagnostic-copy");
+  const newer=ui("diagnostic-newer"), older=ui("diagnostic-older"), reload=ui("diagnostic-refresh");
+  let cursors=[""], rows=[], category="";
+  const stamp=seconds=>new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false});
+  function journalFeedback(message,error=false){
+    note.textContent=message;
+    note.classList.toggle("error",error);
+  }
+  function journalBusy(busy){
+    for(const control of [filter,newer,older,reload])control.disabled=busy;
+    copy.disabled=busy||!rows.length;
+  }
+  function eventLines(row){
+    const details=[];
+    if(row.job)details.push("任务 #"+row.job);
+    if(row.attempt)details.push('第 '+row.attempt+' 次');
+    if(row.reason)details.push(row.reason);
+    if(row.status)details.push("HTTP "+row.status);
+    if(row.proxied!=null)details.push(row.proxied?"经代理":"直连");
+    if(row.elapsed!=null)details.push(row.elapsed+" 毫秒");
+    if(row.until)details.push("预计到 "+stamp(row.until));
+    return [stamp(row.at),row.category,row.title,details.join(" · ")];
+  }
+  function eventItem(row){
+    const item=document.createElement("li");
+    item.dataset.category=row.category;
+    eventLines(row).forEach((text,i)=>{
+      const part=document.createElement(["time","span","strong","small"][i]);
+      part.textContent=text;
+      item.append(part);
+    });
+    return item;
+  }
+  async function readEvents(next=[""]){
+    if(reload.disabled)return;
+    journalBusy(true);
+    journalFeedback("正在读取采集日志…");
+    const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),10000);
+    try{
+      const params=new URLSearchParams({category:filter.value,before:next.at(-1)});
+      const response=await fetch("/api/collector/diagnostics?"+params,{signal:controller.signal,cache:"no-store"});
+      const data=await response.json();
+      if(!response.ok||!Array.isArray(data.events))throw new Error(data.error||"日志响应异常。");
+      events.replaceChildren(...data.events.map(eventItem));
+      events.scrollTop=0;
+      rows=data.events;cursors=next;category=filter.value;
+      newer.hidden=next.length===1;
+      older.hidden=!data.more;
+      const result=rows.length?'已读取第 '+next.length+' 页，共 '+rows.length+' 条。':
+        (next.length>1?"更早的记录已清理，请刷新。":category?"该分类暂无记录。":"暂无记录。验证访问或开始采集后，事件会显示在这里。");
+      journalFeedback(result+(data.warning||""),!!data.warning);
+    }catch(error){
+      filter.value=category;
+      const reason=error.name==="AbortError"?"读取超时。":error instanceof TypeError?"无法连接服务。":error.message;
+      journalFeedback("读取失败，"+reason+(rows.length?" 仍显示上次结果。":""),true);
+    }finally{clearTimeout(timer);journalBusy(false);}
+  }
+  journal.ontoggle=()=>{if(journal.open)readEvents();};
+  filter.onchange=reload.onclick=()=>readEvents();
+  newer.onclick=()=>readEvents(cursors.slice(0,-1));
+  older.onclick=()=>readEvents([...cursors,String(rows.at(-1).id)]);
+  copy.onclick=async()=>{
+    journalBusy(true);journalFeedback("正在复制…");
+    try{
+      await navigator.clipboard.writeText(rows.map(row=>eventLines(row).join("  ")).join("\n"));
+      journalFeedback("已复制当前页 "+rows.length+" 条日志。");
+    }catch(error){
+      journalFeedback(error.name==="AbortError"?"已取消复制。":"复制失败，请检查剪贴板权限或手动选择日志文本。",true);
+    }finally{journalBusy(false);}
+  };
   ui("collector-view-progress").onclick=showJob;
   ui("collector-confirm").onclick=()=>{if(preview){const selected=preview;action(selected.operation,{query:selected.queryText,preview_id:selected.preview_id});}};
   ui("collector-dismiss").onclick=()=>{invalidatePreview();feedback("已取消本次预估，未开始抓取。");updateControls();};

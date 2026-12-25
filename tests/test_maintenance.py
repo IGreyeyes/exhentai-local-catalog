@@ -311,6 +311,23 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(read_json(path/'manifest.json')['include_catalog'])
         self.assertEqual(len(self.engine.list_backups()),1)
 
+    def test_tag_directory_reloads_translation_and_counts_after_catalog_switch(self):
+        with Server(("127.0.0.1", 0), self.library) as server:
+            def tag():
+                return server.catalog.browse_tags({})["items"][0]
+            self.assertEqual((tag()["count"], tag()["name"]), (2, "英语"))
+            dictionary = self.data / "tag-translations.json"
+            payload = json.loads(dictionary.read_text(encoding="utf-8"))
+            payload["data"][0]["data"]["english"]["name"] = "英文原版"
+            dictionary.write_text(json.dumps(payload), encoding="utf-8")
+            server.reload_translations()
+            self.assertEqual(server.catalog.browse_tags({"q":["原版"]})["total"], 1)
+            self.archive()
+            ready = self.prepare()
+            self.engine.apply(ready["id"], reload_catalog=server.reload_catalog)
+            self.assertEqual((tag()["count"], tag()["name"]), (3, "英文原版"))
+            self.assertEqual(server.catalog.search({"tag":[tag()["tag"]]})["total"], 3)
+
     def test_prepare_and_apply_preserve_favorites_and_translation(self):
         self.archive()
         translation=digest_file(self.data/'tag-translations.json')

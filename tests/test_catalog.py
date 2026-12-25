@@ -192,6 +192,51 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result["labels"]["language:chinese"]["name"], "汉语")
         self.assertEqual(self.catalog.suggest("未在目录中")["items"], [])
 
+    def test_tag_directory_counts_history_and_pages_all_tags_including_unused(self):
+        with urlopen(self.url + "/api/tags/browse?limit=3") as response:
+            result = json.load(response)
+        self.assertEqual((result["total"], result["pages"]), (34, 12))
+        self.assertEqual([(item["tag"], item["count"]) for item in result["items"]],
+                         [("language:english", 4), ("other:anthology", 1), ("language:chinese", 1)])
+        self.assertEqual(result["items"][0]["name"], "英语")
+        self.assertEqual(result["namespaces"]["_"], "未分类")
+        pages = [self.catalog.browse_tags({"limit":["3"], "page":[str(page)]}) for page in range(1, 13)]
+        items = [item for data in pages for item in data["items"]]
+        self.assertEqual({item["tag"] for item in items}, self.catalog.available_tags)
+        self.assertEqual(len(items), len(self.catalog.available_tags))
+        self.assertTrue(all(item["count"] == 0 for item in items[3:]))
+        self.assertEqual(self.catalog.browse_tags({"limit":["3"], "page":["500"]}), pages[-1])
+
+    def test_tag_directory_initial_namespace_translation_and_selection(self):
+        browse = self.catalog.browse_tags
+        tags = browse({"sort":["az"], "initial":["B"], "q":["大号"]})
+        self.assertEqual(tags["total"], 29)
+        self.assertEqual([item["tag"] for item in tags["items"]][-2:], ["artist:big 27", "character:big example"])
+        self.assertEqual(browse({"q":["画师：大号"]})["total"], 28)
+        self.assertEqual(browse({"namespace":["artist"], "q":["BIG 1"]})["total"], 10)
+        self.assertEqual(browse({"namespace":["character"], "q":["中文"]})["total"], 0)
+        self.assertEqual(browse({"q":["中文"]})["items"][0]["tag"], "language:chinese")
+        self.assertEqual(browse({"initial":["#"]})["items"], [])
+        self.assertEqual(browse({"q":["%"]})["total"], 0)
+        self.assertEqual(browse({"sort":["az"]})["items"][0]["tag"], "other:anthology")
+        plain = browse({"namespace":["_"]})["items"][0]
+        self.assertEqual((plain["name"], plain["tag"]), ("", "Big plain"))
+        self.assertEqual(self.search(tag=plain["tag"])["tags"], ["Big plain"])
+        self.assertEqual(self.search(tag="language:english", exclude_tag="Custom:big x:y")["total"], 2)
+        no_dictionary = Catalog(self.path, self.path.with_name("missing.json"))
+        self.assertEqual(no_dictionary.browse_tags({"q":["english"]})["items"][0]["name"], "")
+
+    def test_tag_directory_page_and_invalid_parameters(self):
+        for path, marker in (("/tags", 'id="tag-list"'), ("/tags/", 'id="tag-apply"'),
+                             ("/tags.js", "/api/tags/browse"), ("/tags.css", ".tag-entry")):
+            with urlopen(self.url + path) as response:
+                self.assertIn(marker, response.read().decode("utf-8"))
+        for parameter in ("sort=posted", "initial=aa", "namespace=missing", "page=test", "limit=2.5", "q=" + "a"*201):
+            with self.assertRaises(HTTPError) as failure:
+                urlopen(self.url + "/api/tags/browse?" + parameter)
+            self.assertEqual(failure.exception.code, 400)
+            failure.exception.close()
+
     def test_suggestions_hide_namespaces_before_limits(self):
         with urlopen(self.url + "/api/status") as response:
             self.assertEqual(json.load(response)["tag_namespaces"], {

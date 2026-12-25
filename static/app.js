@@ -217,6 +217,18 @@ function filters() {
   if ($("include-inactive").checked) params.set("include_inactive", "1");
   return params;
 }
+window.tagSuggestions.connectBrowser("search", () => {
+  const params = filters();
+  const raw = $("tag-input").value.trim();
+  if (raw) {
+    const match = typedTag(raw);
+    if (match) params.append("tag", match);
+    else params.set("title", raw);
+  }
+  const exclude = $("exclude-tag-input").value.trim();
+  if (exclude) params.append("exclude_tag", exclude);
+  return params;
+});
 function setBusy(busy) {
   $("search-button").disabled = busy||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
   $("results").setAttribute("aria-busy", String(busy));

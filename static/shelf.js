@@ -42,6 +42,13 @@
   const links=[...sidebar.querySelectorAll(".nav-item")];
   const glyphs=["search","library-big","cloud-download","database","globe","history","circle-help"];
   links.forEach((a,i)=>a.querySelector("span")?.replaceWith(icon(glyphs[i])));
+  const browse=make("a","nav-item tag-browser-link","全部标签");
+  browse.href="/tags";browse.prepend(icon("tags"));
+  if(document.body.classList.contains("tags-page")){
+    browse.classList.add("selected");browse.setAttribute("aria-current","page");
+    browse.href=location.href;
+  }
+  links[0].after(browse);
   sidebar.querySelector(".nav-caption").textContent="资料库";
   const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};

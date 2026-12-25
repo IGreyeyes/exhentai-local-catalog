@@ -120,6 +120,14 @@
     tagFields.forEach(field=>field.write(params));
     return params;
   }
+  window.tagSuggestions.connectBrowser("records", () => {
+    const params=filters();
+    for(const [id,key] of [["record-tag","tag"],["record-exclude-tag","exclude_tag"]]){
+      const value=$(id).value.trim();
+      if(value)params.append(key,value);
+    }
+    return params;
+  });
   async function post(path,payload){
     const response=await fetch(`/api/records/${path}`,{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":actionToken},body:JSON.stringify(payload),keepalive:path==="view"});
     const data=await response.json();if(!response.ok)throw new Error(data.error||"操作失败");return data;

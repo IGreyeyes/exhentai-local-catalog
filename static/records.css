@@ -1,6 +1,8 @@
 /* Search widgets shared by catalog and saved records. */
 .tag-options {display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;color:var(--text);font-size:13px}
 .search-panel>.tag-options {margin-bottom:10px}
+.tag-options .tag-browser-link {display:inline-flex;align-items:center;gap:5px;font-weight:600;min-height:28px}
+.tag-options .tag-browser-link .glyph {width:16px;height:16px}
 .tag-options button,.tag-options label {display:inline-flex;align-items:center;gap:7px;min-height:26px;cursor:pointer;font:inherit;color:inherit}
 .tag-options button {padding:0;font-weight:600}
 .tag-options button::after {content:"";width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:-3px 3px 0 1px}

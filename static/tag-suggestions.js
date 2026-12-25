@@ -114,5 +114,14 @@ window.tagSuggestions = (() => {
     }
     render("");
   }
-  return {setup, url, option};
+  function connectBrowser(from, filters) {
+    document.addEventListener("click", event => {
+      const link = event.target.closest("a.tag-browser-link");
+      if (!link) return;
+      const params = filters();
+      params.set("from", from);
+      link.href = "/tags?" + params;
+    });
+  }
+  return {setup, url, option, connectBrowser};
 })();

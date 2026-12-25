@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>全部标签 · EX资料库</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/client-updates.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/shelf.css">
+  <link rel="stylesheet" href="/tags.css">
+  <script src="/workspace.js" defer></script>
+  <script src="/shelf.js" defer></script>
+  <script src="/tags.js" defer></script>
+</head>
+<body class="tags-page">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
+      <div class="nav-caption">资料库</div>
+      <a class="nav-item" href="/"><span></span>标签搜索</a>
+      <a class="nav-item" href="/records"><span></span>已记录</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>收藏数采集</a>
+      <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
+      <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
+      <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
+      <a class="nav-item nav-contact" href="/contact"><span></span>联系我们</a>
+    </aside>
+    <main id="main-content" tabindex="-1">
+      <header class="topbar"><span><strong>全部标签</strong></span><div class="topbar-actions"></div></header>
+      <div class="main-content tag-directory">
+        <div class="tag-toolbar">
+          <div class="tag-order" role="group" aria-label="标签排序">
+            <button value="popular" aria-pressed="true"><span data-symbol="trending-up"></span>热门</button>
+            <button value="az" aria-pressed="false">A–Z</button>
+          </div>
+          <label class="tag-lookup"><span data-symbol="search"></span><input id="tag-query" type="search" placeholder="查找中文译名或英文标签" aria-label="查找中文译名或英文标签" maxlength="200" autocomplete="off"></label>
+          <button id="tag-reset"><span data-symbol="rotate-ccw"></span>重置筛选</button>
+        </div>
+        <div id="tag-groups" class="tag-choices" role="group" aria-label="标签类别"></div>
+        <div id="tag-letters" class="tag-choices" role="group" aria-label="英文名首字母" hidden></div>
+        <div class="tag-summary">
+          <div><strong id="tag-status" role="status">正在统计标签…</strong><span>数字为全库作品数，含历史和已移除记录</span></div>
+          <div id="tag-step" hidden>
+            <button class="icon-tool" id="tag-prev" aria-label="上一页"><span data-symbol="chevron-left"></span></button>
+            <span id="tag-position"></span>
+            <button class="icon-tool" id="tag-next" aria-label="下一页"><span data-symbol="chevron-right"></span></button>
+          </div>
+        </div>
+        <section id="tag-list" aria-label="可选标签" aria-busy="true"></section>
+        <div class="tag-empty" id="tag-empty" hidden>
+          <span data-symbol="search-x"></span><p id="tag-reason"></p>
+          <button id="tag-retry" class="button secondary">重试</button>
+        </div>
+        <nav id="tag-pages" aria-label="标签翻页" hidden>
+          <div id="tag-numbers"></div>
+          <form id="tag-jump"><label>跳至 <input type="number" id="tag-page" min="1" required aria-label="标签页码"> 页</label><button class="button secondary">跳转</button></form>
+        </nav>
+      </div>
+      <section class="tag-tray" aria-label="已选标签">
+        <div class="tray-inner">
+          <div class="tag-selection">
+            <strong id="tag-selected-count">已选 0 项</strong>
+            <div id="tag-selected"></div>
+            <button id="tag-clear" hidden>清空已选</button>
+          </div>
+          <div class="tag-actions">
+            <div class="tag-operation" role="group" aria-label="点击标签时">
+              <button value="tag" aria-pressed="true"><span data-symbol="plus"></span>包含</button>
+              <button value="exclude_tag" aria-pressed="false"><span data-symbol="circle-slash"></span>排除</button>
+            </div>
+            <span role="status" id="tag-feedback"></span>
+            <select id="tag-match" aria-label="包含标签匹配方式"><option value="and">全部匹配</option><option value="or">任一匹配</option></select>
+            <button id="tag-cancel" class="button secondary">取消</button>
+            <button id="tag-apply" class="button primary" disabled>搜索作品</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/release-notes.js"></script>
+  <script src="/platform.js"></script>
+</body>
+</html>

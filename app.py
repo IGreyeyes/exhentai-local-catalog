@@ -20,7 +20,7 @@ import threading
 import time
 
 from prepare_database import DEFAULT_DATABASE, inspect_database
-from translations import Translations
+from translations import SEARCH_ALIASES, Translations
 from favorites import Collector, FavoriteStore, JOIN_FAVORITES, JOIN_RATINGS, gallery_url
 from maintenance import LibraryMaintenance, MaintenanceManager, recover_import
 from covers import CoverCache, CoverUnavailable, download_public_cover, normalize_cover_url
@@ -123,6 +123,7 @@ class Catalog:
         with self.connection() as db:
             self.available_tags = {row[0] for row in db.execute("SELECT name FROM tag")}
         self.translations = Translations(translations_path or self.path.with_name("tag-translations.json"), self.available_tags)
+        self._tag_orders = None
 
     @contextmanager
     def connection(self):
@@ -183,6 +184,59 @@ class Catalog:
             raise ValueError("标签数量或长度超出限制。")
         return {"labels": self.translations.labels(tags)}
 
+    def browse_tags(self, query):
+        order = query.get("sort", ["popular"])[0]
+        namespace = query.get("namespace", [""])[0].lower()
+        initial = query.get("initial", [""])[0].lower()
+        term = query.get("q", [""])[0].strip().casefold().replace("：", ":")
+        if order not in {"popular", "az"} or (initial and not re.fullmatch("[a-z#]", initial)):
+            raise ValueError("请选择有效的标签排序方式和首字母。")
+        if namespace and namespace not in self.translations.tag_namespaces:
+            raise ValueError("标签类别不存在，请重置筛选。")
+        if len(term) > 200:
+            raise ValueError("标签关键词不能超过 200 个字符。")
+        try:
+            page = max(1, int(query.get("page", ["1"])[0]))
+            limit = min(120, max(1, int(query.get("limit", ["60"])[0])))
+        except ValueError:
+            raise ValueError("页码和每页标签数必须是整数。") from None
+
+        # Built on first visit under catalog_gate. A catalog swap creates a new
+        # Catalog, while translation changes need no recount or reordering.
+        if self._tag_orders is None:
+            rows = []
+            with self.connection() as db:
+                counts = dict(db.execute("SELECT tid, COUNT(DISTINCT gid) FROM gid_tid GROUP BY tid"))
+                for tid, tag in db.execute("SELECT id, name FROM tag"):
+                    prefix, sep, name = tag.partition(":")
+                    rows.append((tag, prefix.lower() if sep else "_",
+                                 (name if sep else tag).casefold(), counts.get(tid, 0)))
+            rows.sort(key=lambda row: (row[2], row[0]))
+            self._tag_orders = {"az": rows, "popular": sorted(rows, key=lambda row: -row[3])}
+
+        rows = self._tag_orders[order]
+        if namespace:
+            rows = [row for row in rows if row[1] == namespace]
+        if initial == "#":
+            rows = [row for row in rows if not "a" <= row[2][:1] <= "z"]
+        elif initial:
+            rows = [row for row in rows if row[2].startswith(initial)]
+        if term:
+            names = self.translations.catalog_names
+            prefix, sep, keyword = term.partition(":")
+            if sep:
+                prefix = ALIASES.get(prefix, self.translations.namespace_keys.get(prefix, prefix))
+                rows = [row for row in rows if row[1] == prefix]
+                term = keyword.strip()
+            rows = [row for row in rows if term in row[2] or term in names.get(row[0], "").casefold()
+                    or any(term in alias for alias in SEARCH_ALIASES.get(row[0], ()))]
+        pages = max(1, math.ceil(len(rows) / limit))
+        page = min(page, pages)
+        items = [{"tag": tag, "namespace": ns, "name": self.translations.names.get(tag, ""), "count": count}
+                 for tag, ns, _, count in rows[(page - 1) * limit:page * limit]]
+        return {"items": items, "total": len(rows), "page": page, "pages": pages, "limit": limit,
+                "namespaces": self.translations.tag_namespaces}
+
     def build_filter(self, db, tags, title, include_inactive, categories, excluded_tags=(), tag_mode="and", minimum_rating=0):
         clauses, params, resolved = [], [], []
         for name in tags:
@@ -235,8 +289,11 @@ class Catalog:
         tag_mode = query.get("tag_mode", ["and"])[0]
         if tag_mode not in {"and", "or"}:
             raise ValueError("标签匹配方式请选择 AND（全部满足）或 OR（任意满足）。")
-        tags = tuple(sorted(set(normalized_tag(tag) for tag in query.get("tag", []) if tag.strip())))
-        explicit_excluded = tuple(sorted(set(normalized_tag(tag) for tag in query.get("exclude_tag", []) if tag.strip())))
+        def parse_tags(key):
+            return tuple(sorted({tag if tag in self.available_tags else normalized_tag(tag)
+                                 for tag in query.get(key, []) if tag.strip()}))
+        tags = parse_tags("tag")
+        explicit_excluded = parse_tags("exclude_tag")
         title = query.get("title", [""])[0].strip()
         if len(tags) > 12 or len(explicit_excluded) > 200 or any(len(tag) > 200 for tag in (*tags, *explicit_excluded)) or len(title) > 200:
             raise ValueError("最多同时包含 12 个标签、排除 200 个标签，每项不超过 200 个字符。")
@@ -739,6 +796,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(self.server.catalog.preferences())
                     elif request.path == "/api/tags":
                         self.reply(self.server.catalog.suggest(query.get("q", [""])[0], query.get("hide_namespace", ())))
+                    elif request.path == "/api/tags/browse":
+                        self.reply(self.server.catalog.browse_tags(query))
                     elif request.path == "/api/tag-labels":
                         self.reply(self.server.catalog.tag_labels(query.get("tag", [])))
                     elif request.path == "/api/search/count":
@@ -753,6 +812,9 @@ class Handler(BaseHTTPRequestHandler):
                 files["/platform.js"] = ("platform.js", "text/javascript")
                 files["/gallery-cards.js"] = ("gallery-cards.js", "text/javascript")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
+                files["/tags"] = files["/tags/"] = ("tags.html", "text/html")
+                files["/tags.js"] = ("tags.js", "text/javascript")
+                files["/tags.css"] = ("tags.css", "text/css")
                 files["/cover-retry.js"] = ("cover-retry.js", "text/javascript")
                 files["/client-updates.css"] = ("client-updates.css", "text/css")
                 files["/cloud-sync.js"] = ("cloud-sync.js", "text/javascript")

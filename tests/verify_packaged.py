@@ -115,7 +115,7 @@ def verify(program_directory=None):
             encrypted = (root / "data" / "network-settings.ehproxy").read_bytes()
             if b"test-packaged-proxy-password" in encrypted or b"test-packaged-proxy-user" in encrypted:
                 raise AssertionError("Packaged proxy preferences were not encrypted")
-            for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js"):
+            for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js", "tags.js", "tags.css"):
                 with opener.open(base + "/" + asset, timeout=10) as response:
                     if response.status != 200 or not response.read():
                         raise AssertionError(f"Packaged asset missing: {asset}")
@@ -125,6 +125,9 @@ def verify(program_directory=None):
                 raise AssertionError("Packaged tag suggestion settings were not saved")
             if get("/api/tags?q=eng&hide_namespace=language")["items"] or get("/api/tags?q=eng")["items"] != ["language:english"]:
                 raise AssertionError("Packaged tag suggestion category filter failed")
+            directory_tags = get("/api/tags/browse?sort=az&initial=E")
+            if [(entry["tag"], entry["count"]) for entry in directory_tags["items"]] != [("language:english", 1)]:
+                raise AssertionError("Packaged tag directory must include hidden suggestions and counts")
             if post("/api/covers/retry", {}, token) != {"cleared": 0, "waiting": 0}:
                 raise AssertionError("Packaged cover retry API failed")
             for page in ("/", "/records", "/maintenance"):

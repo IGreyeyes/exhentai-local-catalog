@@ -187,7 +187,7 @@ def verify_desktop(report_path, fixture_root=None):
                 report["renderer"] = window.gui.renderer
                 if report["renderer"] != "edgechromium":
                     raise AssertionError("Embedded renderer is not WebView2")
-                for page, selector in (("/", "#search-form"), ("/records", "#records-list"), ("/contact", "#contact-qq-qr"), ("/maintenance", "#favorites-export")):
+                for page, selector in (("/", "#search-form"), ("/tags", "#tag-list"), ("/records", "#records-list"), ("/contact", "#contact-qq-qr"), ("/maintenance", "#favorites-export")):
                     stage("loading " + page)
                     if page != "/":
                         window.events.loaded.clear()
@@ -198,6 +198,23 @@ def verify_desktop(report_path, fixture_root=None):
                     if not state["content"] or state["bridge"] != "function" or state["platform"] != "function":
                         raise AssertionError(state)
                     report["checks"].append({"page": page, **state})
+                    if page == "/tags":
+                        promise("""new Promise((resolve,reject)=>{
+                            let tries=0;
+                            const timer=setInterval(()=>{
+                                const entry=document.querySelector('.tag-entry');
+                                if(entry){clearInterval(timer);entry.click();resolve(true);}
+                                else if(++tries>100){clearInterval(timer);reject(new Error('Tag directory did not load'));}
+                            },50);
+                        })""")
+                        chosen = window.evaluate_js("""({
+                            tag:document.querySelector('#tag-selected button')?.value,
+                            disabled:document.querySelector('#tag-apply').disabled,
+                            overflow:document.documentElement.scrollWidth>innerWidth+1
+                        })""")
+                        if chosen != {"tag":"language:english", "disabled":False, "overflow":False}:
+                            raise AssertionError(chosen)
+                        report["checks"].append("tag directory and selection in packaged WebView2")
                     if page == "/contact":
                         contact = promise("new Promise(resolve=>{const image=document.querySelector('#contact-qq-qr'),link=document.querySelector('#contact-github');let tries=0;const timer=setInterval(()=>{if(image.complete||++tries>100){clearInterval(timer);resolve({width:image.naturalWidth,height:image.naturalHeight,url:link.href,target:link.target,selected:document.querySelector('.nav-contact').getAttribute('aria-current'),overflow:document.documentElement.scrollWidth>innerWidth+1});}},50);})")
                         if (contact["width"] != 840 or contact["height"] != 840

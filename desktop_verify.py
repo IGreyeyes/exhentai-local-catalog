@@ -37,6 +37,52 @@ def verify_first_run(report_path):
 
     with tempfile.TemporaryDirectory(prefix="excatalog-first-run-") as directory:
         root = Path(directory)
+        release_network = threading.Event()
+
+        def verify_stalled_update(window, api):
+            from client_version import APP_VERSION, PACKAGE_NAME, REPOSITORY
+
+            def wait_ui(condition):
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    if window.evaluate_js(condition):
+                        return
+                    time.sleep(0.05)
+                raise AssertionError("Update UI did not reach " + condition)
+
+            stalled = threading.Event()
+            def stall(*args, **kwargs):
+                stalled.set()
+                release_network.wait(20)
+                return io.BytesIO(b"")
+
+            updater = api._updates
+            wait_ui("!!document.querySelector('#client-check-update:enabled')")
+            updater.opener.open = stall
+            window.evaluate_js("document.querySelector('#client-check-update').click()")
+            assert stalled.wait(3)
+            wait_ui("document.querySelector('#client-notes-read').textContent==='取消检查'")
+            window.evaluate_js("document.querySelector('#client-notes-read').click()")
+            wait_ui("document.querySelector('#client-update-title').textContent==='已取消检查'")
+            assert updater.status()["phase"] == "cancelled" and not updater.lock.locked()
+            report["checks"].append("cancelled a stalled release check in WebView2 before the connection returned")
+
+            if not report["frozen"]:
+                return
+            future = ".".join([*APP_VERSION.split(".")[:2], str(int(APP_VERSION.split(".")[2]) + 1)])
+            asset = {"name": PACKAGE_NAME, "size": 1, "digest": "sha256:" + "0"*64,
+                     "browser_download_url": f"https://github.com/{REPOSITORY}/releases/download/v{future}/{PACKAGE_NAME}"}
+            updater.opener.open = lambda *a, **kw: io.BytesIO(json.dumps({"tag_name": "v"+future, "assets": [asset]}).encode())
+            window.evaluate_js("document.querySelector('#client-retry-check').click()")
+            wait_ui("!document.querySelector('#client-install-update').hidden")
+            stalled.clear()
+            updater.opener.open = stall
+            window.evaluate_js("document.querySelector('#client-install-update').click()")
+            assert stalled.wait(3)
+            wait_ui("document.querySelector('#client-notes-read').textContent==='取消更新'")
+            assert updater.state["phase"] == "downloading"
+            report["closing_with_stalled_download"] = True
+
         def start_with_check(start, **kwargs):
             def check():
                 window, api = windows[0]
@@ -71,6 +117,7 @@ def verify_first_run(report_path):
                     (root / "e-hentai.db.zstd").write_bytes(zstd.compress(source.read_bytes()))
                     (root / "data").mkdir(exist_ok=True)
                     (root / "data" / "tag-translations.json").write_text('{"data":[]}', encoding="utf-8")
+                    api._updates.acknowledge()
                     reloaded.clear()
                     assert api.retry_startup().get("starting")
                     if not reloaded.wait(25):
@@ -80,6 +127,7 @@ def verify_first_run(report_path):
                     assert api._session.server is not None
                     assert "error" in api.retry_startup(), "Main page must not restart the service"
                     report["checks"].append("adding a valid archive and retrying extracts and indexes it, then opens the search page without restarting the application")
+                    verify_stalled_update(window, api)
                     report["passed"] = True
                 except Exception:
                     report["error"] = traceback.format_exc()
@@ -91,7 +139,22 @@ def verify_first_run(report_path):
              patch("desktop.webbrowser.open", side_effect=lambda target: opened.append(target) or True), \
              patch("desktop.os.startfile", side_effect=lambda target: opened.append(target)), \
              patch("desktop.ClientUpdater.start_startup_check", return_value={"phase": "failed", "message": "Isolated check"}):
-            open_desktop(root)
+            try:
+                open_desktop(root)
+                if report.get("closing_with_stalled_download"):
+                    updater = windows[0][1]._updates
+                    if not updater.lock.acquire(timeout=3):
+                        raise AssertionError("Download blocked native window close")
+                    updater.lock.release()
+                    if updater.status()["phase"] != "cancelled" or updater.workspace is not None:
+                        raise AssertionError("Download was not discarded during close")
+                    report["checks"].append("closed the native window during a stalled download and removed the temporary files")
+            except Exception:
+                report["passed"] = False
+                report["error"] = traceback.format_exc()
+            finally:
+                release_network.set()
+                report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0 if report["passed"] else 1
 
 

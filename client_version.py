@@ -1,22 +1,22 @@
 """Public release metadata. Bump the version and notes for every client release."""
 
-APP_VERSION = "1.5.5"
-RELEASE_TITLE = "全部标签浏览与多选"
+APP_VERSION = "1.5.6"
+RELEASE_TITLE = "修复弱网下客户端更新无法取消和退出的问题"
 REPOSITORY = "IGreyeyes/exhentai-local-catalog"
 PACKAGE_NAME = "ExCatalog-Windows-x64.zip"
-RELEASE_NOTES = """# v1.5.5 · 全部标签浏览与多选
+RELEASE_NOTES = """# v1.5.6 · 修复弱网下客户端更新无法取消和退出的问题
 
-## v1.5.5 · 本次更新
+## v1.5.6 · 本次更新
 
-- 从侧栏、标签搜索或「已记录」打开「全部标签」，按热门或 A–Z 浏览。支持按类别、英文首字母和中英文关键词查找。
-- 每个标签旁显示全库作品数，包含历史版本和已移除记录。未翻译的标签显示原文。
-- 支持跨页多选、包含和排除，可选全部匹配或任一匹配。应用后回到原页面筛选，保留其他筛选条件。不会修改黑名单或启动采集。
+- 自动检查、手动检查、下载和重试时都可取消。更新弹窗中也可以按 Esc，取消后可重新检查或下载。
+- 网络无响应时，关闭主窗口会停止本次更新，保存进度后退出。取消后不会自动安装，迟到的网络响应也不会重新弹窗。
+- 点击「安装并重新打开」后，请等待安装完成。
 
 **Windows 升级**
 
-可用「检查客户端更新」。手动升级请先备份并退出，校验并完整解压 ZIP，只替换程序、`_internal` 和说明文件，保留 `data`、`logs`、`backups` 和 `e-hentai.db.zstd`。
+旧版更新仍可能卡住。建议先备份并退出，校验并完整解压 ZIP，只替换 `ExCatalog.exe`、`_internal` 和说明文件，保留 `data`、`logs`、`backups` 和 `e-hentai.db.zstd`。
 
 **Linux 源码升级**
 
-暂停采集、备份并停服。核对版本与 Python 3.14 环境，本次无新增依赖或资料库迁移。保留资料和私有配置，更新源码及静态资源后重启，检查服务、标签页和队列。按提示重新填写 Cookie，验证后手动继续。
+本次修复仅涉及 Windows 客户端，服务器可不升级。如需同步版本，暂停采集、备份并停服，核对版本和 Python 3.14 环境。无新增依赖或资料库迁移。保留资料和私有配置，更新源码与静态资源后重启，检查服务和队列。按提示重填 Cookie，验证后手动继续。
 """

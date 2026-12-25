@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 
@@ -140,11 +141,144 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertEqual(self.updater.startup_status()["phase"],"completed")
         self.assertFalse(self.updater.take_startup_prompt()["prompt"])
         offline=updates.ClientUpdater(self.root)
-        with patch.object(offline.opener,"open",side_effect=TimeoutError("Offline test")) as network, patch.object(offline.direct_opener,"open",side_effect=TimeoutError("Offline test")) as direct, patch("desktop_updates.time.sleep"):
+        with patch.object(offline.opener,"open",side_effect=TimeoutError("Offline test")) as network, patch.object(offline.direct_opener,"open",side_effect=TimeoutError("Offline test")) as direct, patch("desktop_updates.ClientUpdater._retry_delay"):
             offline.start_startup_check();offline._startup_thread.join(5)
             self.assertEqual(offline.start_startup_check()["phase"],"failed")
             self.assertEqual(network.call_count + direct.call_count, updates.NETWORK_ATTEMPTS)
         self.assertFalse(offline.take_startup_prompt()["prompt"])
+
+    def wait_for_update(self, seconds=2):
+        self.assertTrue(self.updater.lock.acquire(timeout=seconds), "Update worker did not stop")
+        self.updater.lock.release()
+        return self.updater.status()
+
+    def test_cancel_stalled_startup_then_check_again_before_old_response_arrives(self):
+        entered, finish, closed = threading.Event(), threading.Event(), threading.Event()
+
+        class LateResponse(io.BytesIO):
+            def close(self):
+                super().close()
+                closed.set()
+
+        def stalled(*args, **kwargs):
+            entered.set()
+            finish.wait(10)
+            return LateResponse(json.dumps(self.release()).encode())
+
+        try:
+            with patch.object(self.updater.opener, "open", side_effect=stalled):
+                self.updater.start_startup_check()
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.updater.cancel()["phase"], "cancelling")
+                self.assertEqual(self.wait_for_update()["phase"], "cancelled")
+            self.assertEqual(self.updater.start_startup_check()["phase"], "cancelled")
+            self.assertFalse(self.updater.take_startup_prompt()["prompt"])
+            with patch.object(self.updater.opener, "open", return_value=io.BytesIO(json.dumps({"tag_name": APP_VERSION}).encode())):
+                self.assertEqual(self.updater.check(background=True)["phase"], "checking")
+                self.assertFalse(self.wait_for_update()["release"]["available"])
+        finally:
+            finish.set()
+        self.assertTrue(closed.wait(2))
+        self.assertFalse(self.updater.release["available"])
+        self.assertEqual(self.updater.status()["phase"], "checked")
+
+    def test_cancel_interrupts_real_retry_delay(self):
+        waiting = threading.Event()
+        original = self.updater._retry_delay
+
+        def delay(attempt):
+            if attempt:
+                waiting.set()
+                original(3)  # Four seconds unless interrupted.
+
+        with patch.object(self.updater, "_retry_delay", side_effect=delay), \
+                patch.object(self.updater.opener, "open", side_effect=TimeoutError()) as first, \
+                patch.object(self.updater.direct_opener, "open") as retry:
+            self.updater.check(background=True)
+            self.assertTrue(waiting.wait(2))
+            self.updater.cancel()
+            self.assertEqual(self.wait_for_update()["phase"], "cancelled")
+            self.assertEqual(first.call_count, 1)
+            retry.assert_not_called()
+        self.assertIsNone(self.updater.release)
+
+    def test_cancel_stalled_http_body_cleans_partial_and_allows_new_download(self):
+        raw = archive_bytes()
+        sent, disconnected = threading.Event(), threading.Event()
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                requests.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if len(requests) == 1:
+                    self.wfile.write(raw[:64])
+                    sent.set()
+                    self.connection.settimeout(8)
+                    try:
+                        if self.connection.recv(1) == b"":
+                            disconnected.set()
+                    except ConnectionResetError:
+                        disconnected.set()
+                else:
+                    self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        program = self.installed_fixture()
+        self.updater.opener = build_opener(ProxyHandler({}))
+        self.updater.release = updates.release_info(self.release(raw))
+        self.updater.release["url"] = f"http://127.0.0.1:{server.server_port}/archive"
+        try:
+            with patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
+                self.updater.prepare()
+                self.assertTrue(sent.wait(3))
+                deadline = time.monotonic() + 2
+                while not self.updater.status()["percent"] and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertGreater(self.updater.status()["percent"], 0)
+                partial = self.updater.workspace
+                self.assertEqual(self.updater.cancel()["phase"], "cancelling")
+                self.assertEqual(self.wait_for_update()["phase"], "cancelled")
+                self.assertTrue(disconnected.wait(2))
+                self.assertFalse(partial.exists())
+                self.assertIsNone(self.updater.workspace)
+                with self.assertRaises(ValueError):
+                    self.updater.launch_installer()
+                self.updater.prepare()
+                self.assertEqual(self.wait_for_update(5)["phase"], "ready")
+                self.assertEqual(requests, [None, None])
+                self.assertEqual((program / "ExCatalog.exe").read_bytes(), b"old-exe")
+                self.assertEqual((program / "data" / "favorites.sqlite3").read_bytes(), b"private-records")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_cancel_during_preparation_cannot_publish_an_installer(self):
+        raw = archive_bytes()
+        self.updater.release = updates.release_info(self.release(raw))
+        called = threading.Event()
+
+        def cancel_unpack(archive, destination, *, check_cancelled):
+            called.set()
+            self.updater.cancel()
+            check_cancelled()
+
+        with patch("sys.frozen", True, create=True), patch.object(self.updater.opener, "open", return_value=io.BytesIO(raw)), \
+                patch.object(updates, "unpack_package", side_effect=cancel_unpack):
+            self.updater.prepare()
+            self.assertEqual(self.wait_for_update()["phase"], "cancelled")
+        self.assertTrue(called.is_set())
+        self.assertIsNone(self.updater.workspace)
+        with self.assertRaises(ValueError):
+            self.updater.launch_installer()
 
     def unpack(self, raw):
         archive = self.root / "package.zip"
@@ -220,7 +354,7 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertEqual(handler.call_args_list[1].args, ({},))
 
     def test_release_check_recovers_from_reset_and_uses_direct_fallback(self):
-        with patch.object(self.updater.opener, "open", side_effect=URLError(ConnectionResetError(10054, "simulated reset"))), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(json.dumps(self.release()).encode())) as direct, patch("desktop_updates.time.sleep"):
+        with patch.object(self.updater.opener, "open", side_effect=URLError(ConnectionResetError(10054, "simulated reset"))), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(json.dumps(self.release()).encode())) as direct, patch("desktop_updates.ClientUpdater._retry_delay"):
             self.assertTrue(self.updater.check()["available"])
         self.assertEqual(direct.call_count, 1)
         self.assertFalse(self.updater.lock.locked())
@@ -229,7 +363,7 @@ class ClientUpdateTests(unittest.TestCase):
         document = json.dumps(self.release()).encode()
         short = DownloadResponse(document[:37])
         short.headers["Content-Length"] = str(len(document))
-        with patch.object(self.updater.opener, "open", return_value=short), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(document)), patch("desktop_updates.time.sleep"):
+        with patch.object(self.updater.opener, "open", return_value=short), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(document)), patch("desktop_updates.ClientUpdater._retry_delay"):
             self.assertTrue(self.updater.check()["available"])
 
     def simulated_download(self, raw, responses, checksum=None):
@@ -244,7 +378,7 @@ class ClientUpdateTests(unittest.TestCase):
             if isinstance(value, Exception):
                 raise value
             return value
-        with patch.object(self.updater.opener, "open", side_effect=open_response), patch.object(self.updater.direct_opener, "open", side_effect=open_response), patch("desktop_updates.time.sleep"), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
+        with patch.object(self.updater.opener, "open", side_effect=open_response), patch.object(self.updater.direct_opener, "open", side_effect=open_response), patch("desktop_updates.ClientUpdater._retry_delay"), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
             self.updater.prepare()
             self.assertTrue(self.updater.lock.acquire(timeout=5))
             self.updater.lock.release()
@@ -355,7 +489,7 @@ class ClientUpdateTests(unittest.TestCase):
             self.updater.opener = build_opener(ProxyHandler({}))
             self.updater.release = updates.release_info(self.release(raw))
             self.updater.release["url"] = f"http://127.0.0.1:{server.server_port}/package.zip"
-            with patch("desktop_updates.time.sleep"):
+            with patch("desktop_updates.ClientUpdater._retry_delay"):
                 self.updater._download_archive(self.root / "download.zip")
             self.assertEqual(ranges, [None, "bytes=37-"])
             self.assertEqual((self.root / "download.zip").read_bytes(), raw)
@@ -375,11 +509,36 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertEqual(self.download(archive_bytes())["phase"], "ready")
         self.assertEqual((self.updater.workspace / "helper" / "ExCatalog.exe").read_bytes(), b"old-exe")
         self.assertEqual((self.updater.workspace / "payload" / "ExCatalog.exe").read_bytes(), b"new-exe")
-        self.updater.state["phase"] = "installing"
+        self.updater.begin_install()
+        with self.assertRaisesRegex(ValueError, "已开始安装"):
+            self.updater.cancel()
         with patch("desktop_updates.subprocess.Popen") as launch:
             self.updater.launch_installer()
         self.assertEqual(launch.call_args.args[0][1],"--apply-client-update")
         self.assertEqual(launch.call_args.kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"],"1")
+
+    def test_cancel_just_after_download_discards_ready_payload(self):
+        self.assertEqual(self.download(archive_bytes())["phase"], "ready")
+        workspace = self.updater.workspace
+        self.assertEqual(self.updater.info()["pending_update"]["phase"], "ready")
+        self.assertEqual(self.updater.cancel()["phase"], "cancelled")
+        self.assertFalse(workspace.exists())
+        self.assertIsNone(self.updater.info()["pending_update"])
+        self.assertTrue(self.updater.release["available"])
+        with self.assertRaises(ValueError):
+            self.updater.begin_install()
+
+    def test_closing_blocks_new_checks_but_deferred_close_allows_retry(self):
+        self.updater.set_closing(True)
+        with self.assertRaisesRegex(ValueError, "正在退出"):
+            self.updater.check(background=True)
+        self.updater.set_closing(False)
+        with patch.object(self.updater.opener, "open", return_value=io.BytesIO(json.dumps(self.release()).encode())):
+            self.updater.start_startup_check()
+            self.assertEqual(self.wait_for_update()["phase"], "checked")
+        self.assertEqual(self.updater.cancel()["phase"], "cancelled")
+        self.assertFalse(self.updater.take_startup_prompt()["prompt"])
+        self.assertIsNone(self.updater.release)
 
     @unittest.skipUnless(os.name == "nt", "Windows update helper")
     def test_native_helper_waits_for_exited_parent_and_installs(self):

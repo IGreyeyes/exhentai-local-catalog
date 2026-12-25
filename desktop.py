@@ -160,7 +160,7 @@ class DesktopApi:
         return self._update_action(acknowledge)
 
     def check_client_update(self):
-        return self._update_action(self._updates.check)
+        return self._update_action(lambda: self._updates.check(background=True))
 
     def start_client_update_check(self):
         return self._update_action(self._updates.start_startup_check)
@@ -175,7 +175,10 @@ class DesktopApi:
         return self._update_action(self._updates.prepare)
 
     def client_update_status(self):
-        return self._update_action(lambda: dict(self._updates.state))
+        return self._update_action(self._updates.status)
+
+    def cancel_client_update(self):
+        return self._update_action(self._updates.cancel)
 
     def install_client_update(self):
         return self._update_action(lambda: self._install_callback() if self._install_callback else {"error": "更新入口尚未准备好。"})
@@ -306,10 +309,12 @@ def open_desktop(root):
         try:
             window.set_title("正在保存进度并退出…")
             session.close()
+            api._updates.cancel()
             state["closed"] = True
             window.destroy()
         except Exception as error:
             logging.exception("Desktop close was deferred")
+            api._updates.set_closing(False)
             window.set_title(TITLE)
             notice(str(error))
             state["closing"] = False
@@ -324,11 +329,9 @@ def open_desktop(root):
             if api._dialog_lock.locked():
                 notice("文件保存窗口已打开，请先完成保存或取消，再退出应用。")
                 return False
-            if api._updates.lock.locked() and api._updates.startup_status()["phase"] != "checking":
-                notice("正在检查或下载客户端更新，请等待处理完成后退出。")
-                return False
             if not state["closing"]:
                 state["closing"] = True
+                api._updates.set_closing(True)
                 threading.Thread(target=stop, name="safe-desktop-exit", daemon=False).start()
             return False
 
@@ -336,12 +339,10 @@ def open_desktop(root):
         with gate:
             if state["closing"] or state["starting"] or api._dialog_lock.locked():
                 raise ValueError("请等待当前窗口操作结束，再安装更新。")
-            if api._updates.state["phase"] != "ready":
-                raise ValueError("请先下载并校验新版客户端。")
             if session.server.maintenance.status().get("busy") or session.server.maintenance.picker_lock.locked():
                 raise ValueError("请先完成维护任务或关闭文件选择窗口，再安装更新。")
+            api._updates.begin_install()
             state["closing"] = True
-            api._updates.state = {"phase": "installing", "message": "正在保存采集进度并安装更新…", "percent": 100}
 
         def install():
             try:
@@ -368,6 +369,7 @@ def open_desktop(root):
     try:
         webview.start(lambda: None if needs_catalog else start(), gui="edgechromium", private_mode=True)
     finally:
+        api._updates.set_closing(True)
         session.close(wait_for_maintenance=True)
     return 0
 

@@ -189,6 +189,8 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("error",api.acknowledge_client_notes())
         self.assertIn("error",api.acknowledge_cloud_upload_guide())
         self.assertIn("error",api.start_client_update_check())
+        self.assertIn("error",api.cancel_client_update())
+        self.assertIn("error",api.client_update_status())
         self.assertEqual(api._updates.startup_status()["phase"],"idle")
         with patch.object(api._updates,"check") as check:
             self.assertIn("error",api.check_client_update())

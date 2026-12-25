@@ -61,7 +61,7 @@ class RateLimitUpdateTests(unittest.TestCase):
         self.opener.start()
         self.direct=patch.object(self.updater.direct_opener,'open',side_effect=self.respond)
         self.direct.start()
-        self.sleeps=patch('desktop_updates.time.sleep')
+        self.sleeps=patch('desktop_updates.ClientUpdater._retry_delay')
         self.sleeps.start()
 
     def tearDown(self):

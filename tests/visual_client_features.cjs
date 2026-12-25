@@ -11,7 +11,7 @@ fs.mkdirSync(output,{recursive:true});
 let server,browser;
 
 async function main(){
-  server=spawn('py',['-3.14','-X','utf8','-u',path.join(__dirname,'visual_collector_server.py'),fixture,'features'],{windowsHide:true});
+  server=spawn('python',['-X','utf8','-u',path.join(__dirname,'visual_collector_server.py'),fixture,'features'],{windowsHide:true});
   const base=await new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>reject(new Error('Fixture startup timed out')),15000);
     readline.createInterface({input:server.stdout}).on('line',line=>{if(line.startsWith('http://')){clearTimeout(timer);resolve(line);}});
@@ -29,12 +29,13 @@ async function main(){
   assert(await page.evaluate(()=>localStorage.getItem('records-view'))==='minimal','Migrated view was not saved');
   await page.locator('.record-select').first().check();
   for(const view of views){
-    await page.selectOption('#record-view',view);
+    await page.locator('.shelf-switch button[value="'+view+'"]').click();
     assert(await page.locator('.saved-card').count()===6,'Record count changed in '+view);
     assert((await page.locator('#selected-record-count').textContent()).includes('1'),'Selection lost in '+view);
-    const metrics=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth-innerWidth,cardOverflow:[...document.querySelectorAll('.saved-card')].some(card=>card.scrollWidth>card.clientWidth+1),category:[...document.querySelectorAll('.gallery-category')].map(e=>getComputedStyle(e).backgroundColor)}));
+    const metrics=await page.evaluate(()=>({overflow:document.documentElement.scrollWidth-innerWidth,cardOverflow:[...document.querySelectorAll('.saved-card')].some(card=>card.scrollWidth>card.clientWidth+1),category:[...document.querySelectorAll('.gallery-category')].map(e=>e.textContent)}));
     assert(metrics.overflow<=1&&!metrics.cardOverflow,'Layout overflow in '+view);
-    assert(new Set(metrics.category).size>=5,'Category colors are indistinguishable');
+    if(view==='thumbnails')assert(await page.locator('.book-tile .book-metrics').count()===6,'Missing thumbnail metrics');
+    else assert(new Set(metrics.category).size===6,'Missing category labels in '+view);
     await page.locator('#records-heading').scrollIntoViewIfNeeded();
     await page.screenshot({path:path.join(output,'features-'+view+'.png')});
   }
@@ -46,26 +47,20 @@ async function main(){
   assert(await page.inputValue('#record-view')==='thumbnails','Fresh browser process lost the saved view');
   await page.setViewportSize({width:390,height:844});
   for(const view of views){
-    await page.selectOption('#record-view',view);
+    await page.locator('.shelf-switch button[value="'+view+'"]').click();
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'Mobile overflow in '+view);
   }
-  await page.goto(base+'/');await page.locator('#collector-panel').evaluate(e=>e.open=true);
-  assert(await page.inputValue('#collector-interval')==='4','Default interval is not 4');
-  const warnings=[];
-  const reject=async dialog=>{warnings.push(dialog.message());await dialog.dismiss();};
-  page.on('dialog',reject);await page.selectOption('#collector-interval','1');page.off('dialog',reject);
-  assert(await page.inputValue('#collector-interval')==='4','Cancelled risk warning did not restore 4');
-  const accept=async dialog=>{warnings.push(dialog.message());await dialog.accept();};
-  page.on('dialog',accept);
-  for(const seconds of ['3.5','3','2.5','2','1.5','1']){await page.selectOption('#collector-interval',seconds);assert(await page.inputValue('#collector-interval')===seconds,'Fast interval not selectable');}
-  page.off('dialog',accept);assert(warnings.length===7&&warnings.every(text=>text.includes('封禁')),'Missing fast interval warning');
-  await page.reload();assert(await page.inputValue('#collector-interval')==='4','Fast interval survived page reload');
+  await page.goto(base+'/#collector-panel');
+  assert(await page.inputValue('#collector-interval')==='3','Default interval is not 3');
+  const intervals=['3','2.5','2','1.5','1','0.5'];
+  for(const seconds of intervals){await page.selectOption('#collector-interval',seconds);assert(await page.inputValue('#collector-interval')===seconds,'Interval not selectable');}
+  await page.reload();assert(await page.inputValue('#collector-interval')==='3','Unapplied interval survived page reload');
 
   await page.addInitScript(({version,notes})=>{
     window.pywebview={api:{save_attachment:async()=>({}),
       client_info:async()=>({version,notes,show_notes:localStorage.getItem('test-client-notes')!=='read',can_install:true}),
       acknowledge_client_notes:async()=>{localStorage.setItem('test-client-notes','read');return {acknowledged:true};},
-      check_client_update:async()=>({available:true,latest_version:'1.2.0',notes:'# 测试新版更新说明\n\n- **清晰的分项**：支持 `代码文字`。\n- <img src=x onerror=alert(1)> 应当作为普通文字显示。\n\n说明段落。'}),
+      check_client_update:async()=>({phase:'checked',release:{available:true,latest_version:'1.2.0',notes:'# 测试新版更新说明\n\n- **清晰的分项**：支持 `代码文字`。\n- <img src=x onerror=alert(1)> 应当作为普通文字显示。\n\n说明段落。'}}),
       prepare_client_update:async()=>({phase:'downloading'}),client_update_status:async()=>({phase:'ready',percent:100,message:'新版已准备好'}),
       install_client_update:async()=>({installing:true})}};
     addEventListener('load',()=>dispatchEvent(new Event('pywebviewready')));
@@ -73,7 +68,7 @@ async function main(){
   await page.setViewportSize({width:1440,height:1000});await page.reload();
   await page.locator('#client-update-dialog[open]').waitFor();
   assert((await page.locator('#client-notes-read').textContent())==='已读','Read notes button missing');
-  const expectedNoteItems=metadata.notes.split(/\r?\n/).filter(line=>/^\d+\.\s/.test(line)).length;
+  const expectedNoteItems=metadata.notes.split(/\r?\n/).filter(line=>/^(?:\d+\.|-)\s/.test(line)).length;
   assert(await page.locator('.client-note-list li').count()===expectedNoteItems,'Update notes are not a structured list');
   assert(await page.locator('.client-release-notes strong').count()>=1,'Update highlights are not bold');
   const modal=await page.locator('#client-update-dialog').evaluate(e=>({width:e.getBoundingClientRect().width,font:getComputedStyle(e.querySelector('.client-release-notes')).fontSize,display:getComputedStyle(e).display,overflow:e.scrollWidth>e.clientWidth+1}));
@@ -93,6 +88,6 @@ async function main(){
   await page.screenshot({path:path.join(output,'features-client-update.png')});
   await page.locator('#client-install-update').click();assert((await page.locator('.client-update-message').textContent()).includes('保存'),'Install state missing');
   assert(errors.length===0,'Browser script errors: '+errors.join('; '));
-  console.log(JSON.stringify({passed:true,views:views.length,mobileViews:views.length,oldViewMigrated:true,riskWarnings:warnings.length,rememberedView:true,browserRestart:true,notesAcknowledged:true,updateButtons:true,updateStyles:true,structuredNotes:true,smallDialog:true,safeReleaseText:true,scriptErrors:errors}));
+  console.log(JSON.stringify({passed:true,views:views.length,mobileViews:views.length,oldViewMigrated:true,intervals:intervals.length,rememberedView:true,browserRestart:true,notesAcknowledged:true,updateButtons:true,updateStyles:true,structuredNotes:true,smallDialog:true,safeReleaseText:true,scriptErrors:errors}));
 }
-main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server){server.kill();await new Promise(resolve=>server.once('exit',resolve));}fs.rmSync(fixture,{recursive:true,force:true});});
+main().catch(error=>{console.error(error);process.exitCode=1;}).finally(async()=>{if(browser)await browser.close();if(server&&server.exitCode===null){server.kill();await new Promise(resolve=>server.once('exit',resolve));}fs.rmSync(fixture,{recursive:true,force:true,maxRetries:5,retryDelay:150});});

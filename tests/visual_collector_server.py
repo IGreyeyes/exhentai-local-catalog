@@ -66,6 +66,8 @@ def main():
                 message='网络连接失败，已尝试 3 次。' if gid==4 else '<img src=x onerror=alert(1)> 模拟错误' if gid==5 else '作品不可访问（HTTP 404）。'
                 db.execute("INSERT OR REPLACE INTO tasks(job_id,gid,token,state,attempts,error) VALUES (1,?,'abcdef0123','failed',3,?)",(gid,message))
                 catalog.favorites._save_failure(db,gid,'abcdef0123','e-hentai.org',message,3,1)
+    # A cold Chrome page opens more than five loopback connections at once.
+    Server.request_queue_size = 32
     server = Server(('127.0.0.1',0),catalog)
     def fetch(settings,gid,token):
         if len(sys.argv)>2 and sys.argv[2]=='auto-pause':time.sleep(0.3)

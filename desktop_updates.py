@@ -1,7 +1,8 @@
 """Verified GitHub release downloads and rollback-capable desktop installation."""
 
+from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath
-from http.client import IncompleteRead, RemoteDisconnected
+from http.client import HTTPResponse, IncompleteRead, RemoteDisconnected
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
@@ -11,8 +12,10 @@ import errno
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -32,6 +35,13 @@ PROGRAM_FILES = ("ExCatalog.exe", "_internal", "README.md", "DESKTOP.md", "DEVEL
 MAX_PACKAGE_BYTES = 256 * 1024**2
 MAX_UNPACKED_BYTES = 1024**3
 NETWORK_ATTEMPTS = 4
+NETWORK_TIMEOUT = 20
+CANCELLED_CHECK = "已取消检查，可重新检查。"
+CANCELLED_DOWNLOAD = "已取消更新，当前版本未更改。可重新下载。"
+
+
+class UpdateCancelled(Exception):
+    pass
 
 
 def retryable_network_error(error):
@@ -88,7 +98,7 @@ def release_info(document):
     return result
 
 
-def unpack_package(archive, destination):
+def unpack_package(archive, destination, *, check_cancelled=None):
     """Validate the entire archive before extracting any file."""
     destination = Path(destination).resolve()
     entries, seen, total = [], set(), 0
@@ -121,13 +131,18 @@ def unpack_package(archive, destination):
             raise ValueError("更新包缺少程序或内置运行环境。")
         destination.mkdir(parents=True, exist_ok=True)
         for entry, relative in entries:
+            if check_cancelled:
+                check_cancelled()
             target = destination.joinpath(*relative.parts)
             if entry.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with package.open(entry) as source, target.open("xb") as output:
-                    shutil.copyfileobj(source, output)
+                    while chunk := source.read(256 * 1024):
+                        if check_cancelled:
+                            check_cancelled()
+                        output.write(chunk)
     return destination
 
 
@@ -175,8 +190,10 @@ class ClientUpdater:
         self.workspace = None
         self.state = {"phase": "idle", "message": "", "percent": 0}
         self.lock = threading.Lock()
+        self._control = threading.RLock()
+        self._cancel = threading.Event()
+        self._closing = False
         self._notes_lock = threading.RLock()
-        self._startup_lock = threading.Lock()
         self._startup_phase = "idle"
         self._startup_release = None
         self._startup_error = ""
@@ -195,36 +212,139 @@ class ClientUpdater:
             return build_opener(self.network.handler())
         return self.opener if attempt % 2 == 0 else self.direct_opener
 
-    @staticmethod
-    def _retry_delay(attempt):
+    def _check_cancelled(self):
+        if self._cancel.is_set():
+            raise UpdateCancelled()
+
+    def _retry_delay(self, attempt):
         if attempt:
-            time.sleep(min(2 ** (attempt - 1), 4))
+            if self.state["phase"] == "checking":
+                self.state["message"] = f"连接中断，正在第 {attempt}/{NETWORK_ATTEMPTS - 1} 次重试检查…"
+            self._cancel.wait(min(2 ** (attempt - 1), 4))
+        self._check_cancelled()
+
+    @contextmanager
+    def _response(self, attempt, request, limit):
+        """Keep blocking DNS, proxy and socket I/O away from the update writer.
+
+        Each request owns its queue. A late response can never write a file or
+        change the state of a subsequent update.
+        """
+        self._check_cancelled()
+        cancelled = self._cancel
+        inbox = queue.Queue(maxsize=4)
+        opener = self._network_opener(attempt)
+
+        def receive():
+            try:
+                with opener.open(request, timeout=NETWORK_TIMEOUT) as response:
+                    inbox.put(response)
+                    remaining = limit
+                    read = response.read1 if isinstance(response, HTTPResponse) else response.read
+                    while remaining and not cancelled.is_set():
+                        chunk = read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        inbox.put(chunk)
+                        remaining -= len(chunk)
+                inbox.put(None)
+            except queue.ShutDown:
+                return
+            except Exception as error:
+                try:
+                    inbox.put(error)
+                except queue.ShutDown:
+                    if isinstance(error, HTTPError):
+                        error.close()
+
+        def next_item():
+            deadline = time.monotonic() + NETWORK_TIMEOUT
+            while True:
+                self._check_cancelled()
+                try:
+                    item = inbox.get(timeout=0.1)
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("等待 GitHub 响应超时。")
+                    continue
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        threading.Thread(target=receive, name="client-update-network", daemon=True).start()
+        response = None
+        try:
+            response = next_item()
+            yield response, iter(next_item, None)
+        finally:
+            inbox.shutdown(immediate=True)
+            # Wake an active HTTP read without waiting for BufferedReader.close().
+            if isinstance(response, HTTPResponse) and not response.isclosed():
+                with suppress(AttributeError, OSError):
+                    response.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+
+    def status(self):
+        with self._control:
+            if self.lock.locked() and self._cancel.is_set():
+                return {"phase": "cancelling", "message": "正在取消，请稍候…", "percent": self.state["percent"]}
+            return dict(self.state)
+
+    def cancel(self):
+        workspace = None
+        with self._control:
+            phase = self.state["phase"]
+            if phase == "installing":
+                raise ValueError("已开始安装，请等待客户端重新打开。")
+            if self.lock.locked():
+                self._cancel.set()
+            # The job may have finished between the last UI poll and the click.
+            elif phase == "ready":
+                workspace, self.workspace = self.workspace, None
+                self.state = {"phase": "cancelled", "message": CANCELLED_DOWNLOAD, "percent": 0}
+            elif phase == "checked":
+                self.release = self._startup_release = None
+                self._startup_prompted = True
+                self.state = {"phase": "cancelled", "message": CANCELLED_CHECK, "percent": 0}
+            result = self.status()
+        if workspace:
+            shutil.rmtree(workspace, ignore_errors=True)
+        return result
+
+    def set_closing(self, closing):
+        with self._control:
+            self._closing = closing
+            if closing and self.lock.locked():
+                self._cancel.set()
+
+    def begin_install(self):
+        with self._control:
+            if self.state["phase"] != "ready" or not self.workspace:
+                raise ValueError("请先下载并校验新版客户端。")
+            self.state = {"phase": "installing", "message": "正在保存采集进度并安装更新…", "percent": 100}
+
+    def _begin(self, phase, message):
+        if self._closing:
+            raise ValueError("正在退出客户端。")
+        if self.state["phase"] in {"ready", "installing"} or not self.lock.acquire(blocking=False):
+            raise ValueError("客户端更新正在处理，请稍候。")
+        self._cancel = threading.Event()
+        self.state = {"phase": phase, "message": message, "percent": 0}
 
     def start_startup_check(self):
-        with self._startup_lock:
+        with self._control:
             if self._startup_phase == "idle":
+                self._begin("checking", "正在自动检查客户端更新…")
                 self._startup_phase = "checking"
-                self._startup_thread = threading.Thread(target=self._check_at_startup, name="client-startup-update-check", daemon=True)
+                self._startup_thread = threading.Thread(target=self._run_check, kwargs={"startup": True}, name="client-startup-update-check", daemon=True)
                 self._startup_thread.start()
         return self.startup_status()
 
-    def _check_at_startup(self):
-        try:
-            release = self.check()
-            with self._startup_lock:
-                self._startup_release = release
-                self._startup_phase = "completed"
-        except Exception as error:
-            with self._startup_lock:
-                self._startup_error = str(error)
-                self._startup_phase = "failed"
-
     def startup_status(self):
-        with self._startup_lock:
+        with self._control:
             return {"phase": self._startup_phase, "release": self._startup_release, "error": self._startup_error}
 
     def take_startup_prompt(self):
-        with self._startup_lock:
+        with self._control:
             if self._startup_phase == "completed" and self._startup_release and self._startup_release["available"] and not self._startup_prompted:
                 self._startup_prompted = True
                 return {"prompt": True, "release": self._startup_release}
@@ -252,7 +372,13 @@ class ClientUpdater:
         with self._notes_lock:
             state = self._notes_state()
             notes, _ = announcement_notes(APP_VERSION, RELEASE_NOTES, self.history.entries)
+            with self._control:
+                pending = None
+                if self.state["phase"] in {"downloading", "ready", "installing"} or (
+                        self.state["phase"] == "checking" and self._startup_phase != "checking"):
+                    pending = {**self.status(), "release": self.release}
             return {"version": APP_VERSION, "notes": notes,
+                    "pending_update": pending,
                     "releases_url": f"https://github.com/{REPOSITORY}/releases",
                     "show_notes": state.get("acknowledged_version") != APP_VERSION,
                     "upload_guide_url": self._guide_url(state),
@@ -289,13 +415,13 @@ class ClientUpdater:
             self._retry_delay(attempt)
             request=Request(url,method=method,headers={'User-Agent':'ExCatalog/'+APP_VERSION,'Accept-Encoding':'identity'})
             try:
-                with self._network_opener(attempt).open(request,timeout=25) as response:
+                with self._response(attempt, request, 0 if method == 'HEAD' else limit + 1) as (response, chunks):
                     final_url=response.geturl()
                     if method=='HEAD':
                         if getattr(response,'status',200)!=200 or response.headers.get('Content-Type','').split(';')[0].strip().lower()=='text/html':
                             raise ValueError('客户端大小查询返回了无效响应，请打开发布页手动核对。')
                         return None,response.headers,final_url
-                    raw=response.read(limit+1)
+                    raw=b"".join(chunks)
                     length=response.headers.get('Content-Length','')
                     if length.isdecimal() and len(raw)<min(int(length),limit+1):
                         raise IncompleteRead(b'',int(length)-len(raw))
@@ -339,8 +465,8 @@ class ClientUpdater:
             request = Request(f"https://api.github.com/repos/{REPOSITORY}/releases/latest", headers={
                 "Accept": "application/vnd.github+json", "User-Agent": "ExCatalog/" + APP_VERSION})
             try:
-                with self._network_opener(attempt).open(request, timeout=25) as response:
-                    raw = response.read(1024**2 + 1)
+                with self._response(attempt, request, 1024**2 + 1) as (response, chunks):
+                    raw = b"".join(chunks)
                     length = getattr(response, "headers", {}).get("Content-Length", "")
                     if length.isdecimal() and len(raw) < min(int(length), 1024**2 + 1):
                         raise IncompleteRead(b"", int(length) - len(raw))
@@ -356,35 +482,57 @@ class ClientUpdater:
         if len(raw)>1024**2:raise ValueError('发布信息超过大小限制。')
         return release_info(json.loads(raw))
 
-    def check(self):
-        if not self.lock.acquire(blocking=False):
-            raise ValueError("客户端更新正在处理，请稍候。")
-        try:
+    def check(self, *, background=False):
+        with self._control:
+            self._begin("checking", "正在检查客户端更新…")
+            self._startup_prompted = True
+            self._startup_release = None
             self.release = None
-            self.release = self._check_public_release() if time.time()<self._api_limited_until else self._check_api_release()
-            if self.release["available"]:
-                self.release["history_message"] = ""
-                self.release["notes"], self.release["included_versions"] = announcement_notes(
-                    self.release["latest_version"], self.release["notes"], self.history.entries)
+            if background:
+                threading.Thread(target=self._run_check, name="client-update-check", daemon=True).start()
+                return self.status()
+        return self._run_check(propagate=True)
+
+    def _run_check(self, *, startup=False, propagate=False):
+        failure = None
+        try:
+            release = self._check_public_release() if time.time() < self._api_limited_until else self._check_api_release()
+            if release["available"]:
+                release["history_message"] = ""
+                release["notes"], release["included_versions"] = announcement_notes(
+                    release["latest_version"], release["notes"], self.history.entries)
             else:
-                self.release["notes"], self.release["included_versions"] = announcement_notes(APP_VERSION, RELEASE_NOTES, self.history.entries)
-            return self.release
-        finally:
+                release["notes"], release["included_versions"] = announcement_notes(APP_VERSION, RELEASE_NOTES, self.history.entries)
+        except Exception as error:
+            failure = error
+        with self._control:
+            if self._cancel.is_set():
+                self.state = {"phase": "cancelled", "message": CANCELLED_CHECK, "percent": 0}
+            elif failure:
+                self.state = {"phase": "error", "message": str(failure), "percent": 0}
+            else:
+                self.release = release
+                self.state = {"phase": "checked", "message": "检查完成。", "percent": 100, "release": release}
+            if startup:
+                self._startup_phase = {"checked": "completed", "error": "failed", "cancelled": "cancelled"}[self.state["phase"]]
+                self._startup_release = self.release
+                self._startup_error = str(failure) if self._startup_phase == "failed" else ""
             self.lock.release()
+            if propagate and failure:
+                raise failure
+            return self.release
 
     def prepare(self):
         if not getattr(sys, "frozen", False):
             raise ValueError("源码运行请使用 GitHub Desktop 更新；自动安装仅供打包后的桌面客户端使用。")
-        if not self.release or not self.release["available"]:
-            raise ValueError("请先检查更新，确认存在新版客户端。")
-        if not self.lock.acquire(blocking=False):
-            raise ValueError("客户端更新正在处理，请稍候。")
-        if self.state["phase"] == "ready":
-            self.lock.release()
-            return dict(self.state)
-        self.state = {"phase": "downloading", "message": "正在下载并校验客户端…", "percent": 0}
-        threading.Thread(target=self._download, name="client-update-download", daemon=False).start()
-        return dict(self.state)
+        with self._control:
+            if not self.release or not self.release["available"]:
+                raise ValueError("请先检查更新，确认存在新版客户端。")
+            if self.state["phase"] == "ready":
+                return self.status()
+            self._begin("downloading", "正在下载并校验客户端…")
+            threading.Thread(target=self._download, name="client-update-download", daemon=False).start()
+            return self.status()
 
     def _download_archive(self, archive):
         """Resume interrupted transfers, then verify the complete release digest."""
@@ -399,7 +547,7 @@ class ClientUpdater:
                 headers["Range"] = f"bytes={count}-"
             request = Request(self.release["url"], headers=headers)
             try:
-                with self._network_opener(attempt).open(request, timeout=45) as response:
+                with self._response(attempt, request, size + 1) as (response, chunks):
                     status = getattr(response, "status", 200)
                     response_end = size
                     if status == 206:
@@ -418,7 +566,8 @@ class ClientUpdater:
                         raise ValueError("更新包下载响应不正确，已拒绝安装。")
                     self.state["message"] = "正在下载并校验客户端…"
                     with archive.open("ab" if count else "wb") as output:
-                        while chunk := response.read(256 * 1024):
+                        for chunk in chunks:
+                            self._check_cancelled()
                             count += len(chunk)
                             if count > response_end or count > MAX_PACKAGE_BYTES:
                                 raise ValueError("下载包大小与 GitHub 发布信息不符。")
@@ -441,30 +590,40 @@ class ClientUpdater:
             raise ValueError("客户端 SHA-256 校验失败，已拒绝安装。")
 
     def _download(self):
+        def copy_file(source, target):
+            self._check_cancelled()
+            return shutil.copy2(source, target)
+
         try:
-            if self.workspace:
-                shutil.rmtree(self.workspace)
             self.workspace = Path(tempfile.mkdtemp(prefix="excatalog-update-"))
             archive = self.workspace / PACKAGE_NAME
             self._download_archive(archive)
+            self._check_cancelled()
             self.state["message"] = "校验通过，正在准备更新…"
-            unpack_package(archive, self.workspace / "payload")
+            unpack_package(archive, self.workspace / "payload", check_cancelled=self._check_cancelled)
             # Run the current trusted updater from a copy, outside the target directory.
             program = Path(sys.executable).resolve().parent
             helper = self.workspace / "helper"
             helper.mkdir()
-            shutil.copy2(sys.executable, helper / "ExCatalog.exe")
-            shutil.copytree(program / "_internal", helper / "_internal")
+            copy_file(sys.executable, helper / "ExCatalog.exe")
+            shutil.copytree(program / "_internal", helper / "_internal", copy_function=copy_file)
+            self._check_cancelled()
             plan = {"parent_pid": os.getpid(), "target": str(program), "data_root": str(self.root.resolve())}
             (self.workspace / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-            self.state = {"phase": "ready", "message": "新版已准备好，点击「安装并重新打开」完成更新。", "percent": 100}
+            with self._control:
+                self._check_cancelled()
+                self.state = {"phase": "ready", "message": "新版已准备好，点击「安装并重新打开」完成更新。", "percent": 100}
+                self.lock.release()
         except Exception as error:
-            self.state = {"phase": "error", "message": str(error), "percent": 0}
             if self.workspace:
                 shutil.rmtree(self.workspace, ignore_errors=True)
                 self.workspace = None
-        finally:
-            self.lock.release()
+            with self._control:
+                if self._cancel.is_set():
+                    self.state = {"phase": "cancelled", "message": CANCELLED_DOWNLOAD, "percent": 0}
+                else:
+                    self.state = {"phase": "error", "message": str(error), "percent": 0}
+                self.lock.release()
 
     def launch_installer(self):
         if self.state["phase"] not in {"ready", "installing"} or not self.workspace:

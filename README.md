@@ -109,9 +109,11 @@
 
 ## 升级与保留资料
 
-点击客户端的 **检查客户端更新**，按提示下载并安装；仅检查版本不会自动安装。
+点击 **检查客户端更新** 查看新版说明，再按需下载。校验通过后，点击 **安装并重新打开** 才会开始安装。
 
-手动升级时，先在维护页备份并关闭应用。将新版解压到临时文件夹，再替换原目录中的 `ExCatalog.exe`、完整 `_internal` 和说明文件。
+从 v1.5.6 起，启动时可点击 **取消自动检查**。手动检查、下载、重试或准备更新时，点击 **取消检查**、**取消更新** 或按 Esc 即可停止本次操作。看到取消提示后，可关闭弹窗或重试。网络卡住时也可直接关闭主窗口，客户端会停止更新、保存进度并退出。已经开始安装时请等待自动重新打开。
+
+旧版客户端尚无上述取消功能，网络不稳时建议手动升级。先在维护页备份并关闭应用，按 `SHA256SUMS.txt` 校验新版 ZIP，完整解压到临时文件夹，再替换原目录中的 `ExCatalog.exe`、完整 `_internal` 和说明文件。
 
 **请保留原有 `data`、`logs`、`backups` 和 `e-hentai.db.zstd`。** 个人收藏数、阅读状态和采集进度保存在 `data` 中，无需重新采集或下载数据库。v1.0.0 首次升级、旧版检查更新报错时，使用手动升级。
 
@@ -131,6 +133,6 @@ Linux 服务器运行源码时：先暂停采集、备份资料并停止服务�
 
 ---
 
-[v1.5.5 更新说明](RELEASE_NOTES.md) · [源码与构建](DEVELOPMENT.md) · [桌面高级选项](DESKTOP.md) · [同步服务部署](DEVELOPMENT.md)
+[v1.5.6 更新说明](RELEASE_NOTES.md) · [源码与构建](DEVELOPMENT.md) · [桌面高级选项](DESKTOP.md) · [同步服务部署](DEVELOPMENT.md)
 
 数据来源：[URenko/e-hentai-db](https://github.com/URenko/e-hentai-db)；中文标签：[EhTagTranslation/Database](https://github.com/EhTagTranslation/Database)。译文归 EhTagTranslation 全体编辑者所有，采用 [CC BY-NC-SA 3.0 CN](https://creativecommons.org/licenses/by-nc-sa/3.0/cn/) 许可。详见 [第三方说明](THIRD_PARTY_NOTICES.md)。

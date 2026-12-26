@@ -71,8 +71,10 @@
                     <option value="history">历史补全</option>
                     <option value="week">刷新近 7 天</option>
                     <option value="month">刷新近 30 天</option>
+                    <option value="recent">自定义刷新天数</option>
                     <option value="dates">补齐上传时间</option>
                   </select>
+                  <label class="n-days" id="recent-range" hidden>近 <input id="recent-days" aria-label="手动刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" value="14" required> 天</label>
                   <button class="button primary" id="start" disabled><span data-symbol="play"></span>开始采集</button>
                 </div>
                 <p id="kind-hint" class="n-help"></p>
@@ -115,12 +117,19 @@
                 <h2 id="schedule-title"><span data-symbol="clock-3"></span>定时采集</h2>
                 <button class="button secondary" id="schedule" disabled aria-pressed="false">开启定时采集</button>
               </div>
-              <dl class="n-plan">
-                <div><dt>增量更新</dt><dd>每 6 小时</dd></div>
-                <div><dt>刷新近 7 天</dt><dd>每天</dd></div>
-                <div><dt>刷新近 30 天</dt><dd>每周</dd></div>
-                <div><dt>历史补全</dt><dd id="batch-label">每 6 小时分批执行</dd></div>
-              </dl>
+              <form id="windows">
+                <dl class="n-plan">
+                  <div><dt>增量更新</dt><dd>每 6 小时</dd></div>
+                  <div><dt>每天刷新</dt><dd><label class="n-days">近 <input id="daily-days" aria-label="每天刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" required disabled> 天</label></dd></div>
+                  <div><dt>每周刷新</dt><dd><label class="n-days">近 <input id="weekly-days" aria-label="每周刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" required disabled> 天</label></dd></div>
+                  <div><dt>历史补全</dt><dd id="batch-label">每 6 小时分批执行</dd></div>
+                </dl>
+                <div class="n-actions">
+                  <button class="button secondary" id="save-windows" disabled>保存刷新范围</button>
+                  <span class="n-help">可填 1～3650 天</span>
+                </div>
+                <p class="n-note" id="windows-note" role="status"></p>
+              </form>
               <p class="n-help">每批页数只限制定时历史补全，手动可持续到末页。收藏数全部已知时不再自动从头补全。速度按最近 12 次保存估算，暂停和限流等待不计入速度。</p>
               <p class="n-help" id="next-run"></p>
               <p class="n-note" id="schedule-note" role="status"></p>

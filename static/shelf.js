@@ -183,10 +183,13 @@
   topbar.append(tools);applyPrefs();
 
   const collector=byId("collector-panel");
+  let savedY=0;
   function route(){
     if(!collector)return;
     hideNav();
     const active=location.hash==="#collector-panel";
+    const switching=active!==document.body.classList.contains("collecting-page");
+    if(switching&&active)savedY=scrollY;
     document.body.classList.toggle("collecting-page",active);
     topbar.querySelector("strong").textContent=active?"E/EX 采集":"综合搜索";
     for(const a of links.slice(0,3)){
@@ -195,22 +198,21 @@
       if(current)a.setAttribute("aria-current","page");else a.removeAttribute("aria-current");
     }
     if(active)collector.open=true;
+    if(switching)scrollTo(0,active?0:savedY);
   }
   if(collector){
     const searchLink=sidebar.querySelector('a.nav-item[href="/"]');
-    let savedY=0;
     function switchTo(active){
       hideNav();
       if(active===document.body.classList.contains("collecting-page"))return;
-      if(active)savedY=scrollY;
       history.pushState(null,"",location.pathname+location.search+(active?"#collector-panel":""));
-      route();scrollTo(0,active?0:savedY);
+      route();
     }
-    for(const a of [searchLink,railStatus,...document.querySelectorAll('.nav-collector, a[href="#collector-panel"]')]){
+    for(const a of [searchLink,...document.querySelectorAll('a[href="#collector-panel"], a[href="/#collector-panel"]')]){
       a.addEventListener("click",e=>{
-        if(e.ctrlKey||e.metaKey||e.shiftKey)return;
-        e.stopImmediatePropagation();e.preventDefault();switchTo(a!==searchLink);
-      },true);
+        if(e.defaultPrevented||e.button!==0||e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+        e.preventDefault();switchTo(a!==searchLink);
+      });
     }
     collector.querySelector("summary").onclick=e=>e.preventDefault();
     addEventListener("hashchange",route);

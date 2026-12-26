@@ -53,6 +53,8 @@ def verify(program_directory=None):
         if not root.is_relative_to((PROJECT / "logs").resolve()):
             raise AssertionError("Unexpected temporary directory")
         database = make_library(root)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE gallery SET posted=? WHERE gid=1", (int(time.time())-2*86400,))
         before = hashlib.sha256(database.read_bytes()).digest()
         process = subprocess.Popen([str(exe), "--data-root", str(root), "--serve", "--port", "0"], env=environment, creationflags=subprocess.CREATE_NO_WINDOW)
         runtime = None
@@ -127,6 +129,10 @@ def verify(program_directory=None):
             post("/api/nh/collector", {"action":"configure", "interval":7, "batch":60}, token)
             if get("/api/nh/collector")["interval"] != 7:
                 raise AssertionError("N collection settings were not applied")
+            post("/api/nh/collector", {"action":"windows", "daily":4, "weekly":18}, token)
+            windows = get("/api/nh/collector")
+            if windows["windows"] != {"week":4,"month":18} or windows["scheduled"] or windows["busy"]:
+                raise AssertionError("Custom N windows must be saved without starting collection")
             report["nh_collector"] = "packaged assets, idle status and collector settings"
             suggestions = {"show_prefix": False, "hidden_namespaces": ["language"]}
             post("/api/preferences", {"tag_suggestions": suggestions}, token)
@@ -174,6 +180,12 @@ def verify(program_directory=None):
                 raise AssertionError('Packaged client version does not match this release')
             if get('/api/collector')['auto_pause_enabled'] or get('/api/collector')['schedule'] is not None:
                 raise AssertionError('Packaged collector must start with scheduled breaks disabled')
+            post('/api/collector/settings', {'host':'e-hentai.org','collection_mode':'recent',
+                                             'recent_days':4,'skip_existing':True}, token)
+            recent = post('/api/collector/preview', {}, token)
+            if recent['query'].get('recent_days') != ['4'] or (recent['pending'],recent['refresh_count']) != (1,1):
+                raise AssertionError("Packaged recent preview must include fresh cached works")
+            report['recent_windows'] = 'N daily and weekly windows saved, E/EX cached work in manual refresh preview'
             configured=post('/api/collector/settings',{'host':'e-hentai.org','collection_mode':'rating_full','rating_priority':False,'skip_existing':True},token)
             if configured['collection_mode']!='rating_full' or not configured['rating_priority']:
                 raise AssertionError('Packaged full-library rating mode is unavailable')

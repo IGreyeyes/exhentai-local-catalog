@@ -28,9 +28,15 @@
 .n-badge[data-phase=completed],.n-badge[data-phase=running] {color:var(--positive)}
 .n-badge[data-phase=failed] {color:var(--accent);background:var(--blush)}
 .n-badge[data-phase=paused],.n-badge[data-phase=pausing] {color:var(--gold)}
-.n-start {margin:20px 0 10px}
-.n-start select {flex:1;width:100%}
+.n-start {margin:20px 0 10px;flex-wrap:wrap}
+.n-start select {flex:1 1 150px;width:100%;min-width:0}
 .n-start button {flex:none}
+.n-days {display:inline-flex;align-items:center;gap:7px;white-space:nowrap;font-size:13px}
+.n-days input {width:82px;min-width:0;height:36px;padding:0 7px;text-align:center;font-variant-numeric:tabular-nums}
+#windows {margin-bottom:12px}
+#windows .n-actions {justify-content:space-between;color:var(--muted);font-size:12px}
+#windows button {min-height:32px;padding:5px 10px;font-size:12px}
+#windows .n-days input {height:32px}
 #job {margin-top:16px}
 #job .n-head {font-size:14px}
 #new-task:not([hidden])+#job {padding-top:16px;border-top:1px solid var(--line)}
@@ -87,6 +93,7 @@
   .n-fields label {font-size:12px}
   .n-start {flex-wrap:wrap}
   .n-start select {flex-basis:130px}
+  .n-start:has(#recent-range:not([hidden])) select {flex-basis:100%}
   .n-start button {padding-inline:10px}
   #recent th:first-child {width:66px}
   #recent th:last-child {width:72px}

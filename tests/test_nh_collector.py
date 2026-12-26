@@ -341,6 +341,54 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result["catalog"], self.index.status())
         self.assertEqual(nh.metadata(self.index.path), self.index.info)
 
+    def test_custom_window_keeps_whole_boundary_page_and_fixed_cutoff_after_restart(self):
+        self.archive()
+        calls = []
+        def fetch(path, *args):
+            if path.startswith("galleries?"):
+                number = int(parse_qs(urlsplit(path).query)["page"][0])
+                calls.append(number)
+                if len(calls)==2:
+                    raise HTTPError(path, 403, "paused", {}, None)
+                return page(row(100-number, number, tag_ids=[]), pages=5)
+            nid = int(path.split("/")[-1])
+            # Page 2 is exactly on the boundary. Page 3 crosses it by one second.
+            return {"id": nid, "upload_date": started-14*DAY+nid-98}
+        started = int(time.time())
+        with patch("nh_collector.time.time", return_value=started):
+            state = self.collect("recent", fetch, "failed", days=14)
+        self.assertEqual(state["job"]["next_page"], 2)
+        other = NHCollector(nh.NHIndex(self.data, None))
+        self.addCleanup(other.close)
+        with patch.object(nh_api, "fetch", side_effect=fetch), patch.object(other.cancel, "wait", return_value=False), \
+                patch("nh_collector.time.time", return_value=started+DAY):
+            other.start()
+            other.thread.join(5)
+        result = other.status()
+        self.assertEqual((result["job"]["days"],result["job"]["completed"]), (14,3))
+        self.assertIn("近 14 天完成",result["job"]["message"])
+        self.assertEqual(calls,[1,2,2,3])
+        self.assertEqual(self.query("SELECT favorites FROM nh_details WHERE id=97"),[(3,)])
+        self.assertNotIn("week", result["last"])
+
+    def test_schedule_uses_custom_windows_and_only_skips_a_covered_day(self):
+        self.archive()
+        state = self.collector.set_windows(21, 5)
+        self.assertFalse(state["scheduled"])
+        self.assertIsNone(self.collector.job)
+        self.assertEqual(NHCollector(nh.NHIndex(self.data,None)).status()["windows"],{"week":21,"month":5})
+        self.collector.schedule(True)
+        with patch.object(nh_api, "fetch", side_effect=source):
+            for kind, days in [("incremental", None), ("month", 5), ("week", 21)]:
+                self.collector.tick()
+                self.collector.thread.join(5)
+                job = self.collector.status()["job"]
+                self.assertEqual((job["kind"],job.get("days"),job["phase"]), (kind,days,"completed"))
+        self.collector.schedule(False)
+        for kind, days in [("week", 7), ("month", 30), ("recent", 3650)]:
+            result=self.collect(kind, **({"days":days} if kind=="recent" else {}))
+            self.assertEqual(result["job"]["days"], days)
+
     def test_unavailable_boundary_and_later_recovery_change_matching(self):
         self.archive()
         def miss(path, *args):
@@ -424,6 +472,19 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(instance.status()["job"]["next_page"], 5)
         self.assertRaises(ValueError, instance.schedule, True)
 
+    def test_legacy_window_keeps_preset_when_schedule_is_edited(self):
+        self.collect("history")
+        self.collector.set_windows(2, 60)
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            state = self.collector.status()["job"]
+            state.update(kind="week", automatic=True, phase="running", next_page=3)
+            db.execute("UPDATE nh_state SET value=? WHERE key='job'", (json.dumps(state),))
+        instance=NHCollector(nh.NHIndex(self.data,None))
+        self.addCleanup(instance.close)
+        self.assertEqual(instance.status()["job"]["days"], 7)
+        self.assertEqual(instance.status()["windows"]["week"], 2)
+        self.assertFalse(instance.status()["scheduled"])
+
     def test_late_response_after_shutdown_cannot_replace_a_new_checkpoint(self):
         self.archive()
         pending, release = threading.Event(), threading.Event()
@@ -491,6 +552,25 @@ class IntegrationTests(unittest.TestCase):
                                "Content-Type": "application/json", "Origin": self.url})
         with urlopen(req, timeout=8) as r:
             return json.load(r)
+
+    def test_api_custom_days_are_separate_from_schedule(self):
+        for invalid in [True, None, "12", 0, -1, 2.1, 3651]:
+            for payload in ({"action":"windows","daily":invalid,"weekly":30},
+                            {"action":"start","kind":"recent","days":invalid}):
+                with self.assertRaises(HTTPError) as error:
+                    self.api(data=payload)
+                self.assertEqual(error.exception.code,400)
+                error.exception.close()
+        s=self.api(data={"action":"windows","daily":1,"weekly":3650})
+        self.assertEqual(s["windows"], {"week":1,"month":3650})
+        self.assertFalse(s["scheduled"])
+        self.api(data={"action":"start","kind":"history"})
+        self.server.nh_collector.thread.join(5)
+        self.api(data={"action":"start","kind":"recent","days":9})
+        self.server.nh_collector.thread.join(5)
+        s=self.api()
+        self.assertEqual((s["job"]["days"],s["job"]["phase"]), (9,"completed"))
+        self.assertEqual(s["windows"], {"week":1,"month":3650})
 
     def test_api_rejects_untrusted_actions_and_preserves_ex_state(self):
         for payload, code in [({"action": "start", "kind": "history"}, 403),

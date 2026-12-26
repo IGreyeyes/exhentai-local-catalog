@@ -44,15 +44,28 @@ def save_json(path, value):
         json.dump(value,output,ensure_ascii=False,indent=2)
         output.flush()
         os.fsync(output.fileno())
-    # A transient Windows sharing violation can prevent the atomic rename after fsync.
+    _rename_file(temporary, path, replace=True)
+
+
+def _rename_file(source, target, *, replace=False, progress=None):
+    # On Windows even a brief status read can block the catalog swap.
     delays = (0.05, 0.1, 0.2, 0.4, 0.8)
     for attempt in range(len(delays) + 1):
         try:
-            os.replace(temporary, path)
+            if replace:
+                os.replace(source, target)
+            else:
+                source.rename(target)
             return
         except OSError as error:
-            if getattr(error, "winerror", None) not in {5, 32, 33} or attempt == len(delays):
+            if getattr(error, "winerror", None) not in {5, 32, 33}:
                 raise
+            if attempt == len(delays):
+                if progress:
+                    raise ValueError("Windows 无法切换作品目录，请关闭占用目录文件的程序并检查修改权限后重试。") from error
+                raise
+            if progress:
+                progress(f"Windows 暂时无法切换作品目录，正在重试（{attempt+1}/{len(delays)}）…")
             time.sleep(delays[attempt])
 
 
@@ -636,17 +649,20 @@ class LibraryMaintenance:
         save_json(journal_path,journal)
         try:
             progress("切换作品目录；收藏数与词库继续保留")
-            self.catalog_path.rename(previous/"catalog.sqlite3")
-            if info_path.exists():info_path.rename(previous/"catalog_info.json")
+            _rename_file(self.catalog_path, previous/"catalog.sqlite3", progress=progress)
+            if info_path.exists():
+                _rename_file(info_path, previous/"catalog_info.json", progress=progress)
             journal["state"]="old_moved";save_json(journal_path,journal)
-            candidate.rename(self.catalog_path)
-            (stage/"catalog_info.json").rename(info_path)
+            _rename_file(candidate, self.catalog_path, progress=progress)
+            _rename_file(stage/"catalog_info.json", info_path, progress=progress)
             journal["state"]="installed";save_json(journal_path,journal)
             reload_catalog()
             journal["state"]="committed";save_json(journal_path,journal)
         except Exception:
             recover_import(self.catalog_path)
             reload_catalog()
+            if candidate.is_file() and previous.is_dir() and not any(previous.iterdir()):
+                previous.rmdir()  # The original candidate is still ready for another attempt.
             raise
         # Keep temporary originals until the new catalog is loaded and the switch is committed.
         warning=""

@@ -23,6 +23,11 @@ const crossFilter = params => changesScope(params) ||
   ["nh_favorites","nh_favorites_asc","nh_posted","ex_posted","favorites_asc"].includes(params.get("sort"));
 let indexInfo = {};
 document.addEventListener("catalog:binding",dashboard);
+function overviewUnavailable() {
+  $("index-state").textContent = "暂时无法读取匹配状态 · 查看详情";
+  for (const key of ["ex","nh"]) $(key+"-coverage").textContent = "统计暂不可用，仍可进入采集管理。";
+  $("pair-summary").textContent = "无法确认，请刷新后重试。";
+}
 function siteNote() {
   const hint = $("site-note");
   const active = site() !== "ex";
@@ -67,10 +72,7 @@ async function dashboard() {
     $("pair-last").textContent = s.nh ? "N 站匹配率 "+(100*s.matched/s.nh).toFixed(1)+"%" : "管理跨站对应关系";
     siteNote();
     if (s.busy || s.nh_total && s.phase==="idle") setTimeout(dashboard,2500);
-  } catch {
-    $("index-state").textContent = "暂时无法读取匹配状态 · 查看详情";
-    $("pair-summary").textContent = "无法确认，请刷新后重试。";
-  }
+  } catch { overviewUnavailable(); }
 }
 $("site-filter").addEventListener("change",()=>{
   siteNote(); hideSuggestions(); suggestions=[]; renderTags();
@@ -360,12 +362,15 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   const params = new URLSearchParams(submittedFilters);
   params.set("page", String(page));
   message(); hideSuggestions(); setBusy(true);
+  $("filter-feedback").hidden=true;
   $("start-dashboard").hidden=true;
   $("pagination").hidden = true;
   $("results-heading").textContent="搜索结果";
   $("results-summary").textContent = "正在检索全部匹配记录…";
   $("results").replaceChildren(element("div", "loading", "正在查询本地资料库，请稍候…"));
   try {
+    await catalogReady;
+    if (request.signal.aborted) return;
     await bulk.pack(params, catalogActionToken, request.signal);
     if (request.signal.aborted) return;
     const response = await fetch(`/api/search?${params}`, {signal:request.signal});
@@ -392,7 +397,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     responseData = data;
     renderResults();
     params.set("page", String(data.page));
-    if (updateHistory) history.pushState(null, "", `/?${params}`);
+    if (updateHistory) pushSearch(params);
     saveSearchSession();
     if (updateHistory && (fresh || data.page===1)) rememberSearch(submittedFilters);
   } catch (error) {
@@ -465,7 +470,7 @@ $("previous").onclick = () => goPage(responseData.page-1);
 $("next").onclick = () => goPage(responseData.page+1);
 $("jump-page").onclick = () => goPage($("page-input").value);
 $("page-input").onkeydown = event => { if(event.key === "Enter") { event.preventDefault(); goPage(event.target.value); } };
-formCategory.onchange=values=>{if(!advanced.open)searchCategory.set(values);previewCount();window.collectorUI?.invalidatePreview();};
+formCategory.onchange=values=>{if(!filterDialog.open)searchCategory.set(values);previewCount();window.collectorUI?.invalidatePreview();};
 searchCategory.onchange=values=>{
   formCategory.set(values);
   window.collectorUI?.invalidatePreview();
@@ -494,6 +499,7 @@ function resetForm() {
   $("results-heading").textContent="资料库概况";
   $("start-dashboard").hidden=false; readDual(new URLSearchParams());
   $("results-summary").textContent="";
+  $("filter-feedback").hidden=true;
   $("pagination").hidden=true;setBusy(false);
   $("favorite-coverage").hidden=true;
 }
@@ -564,7 +570,7 @@ async function libraryAction(payload,success="选择一项即可按原条件和�
     if(payload.action==="apply"){
       filterLibrary.close();
       rememberPosition();
-      history.pushState(null,"","/?"+result.query);
+      pushSearch(result.query);
       libraryNote("正在按所选条件检索…",false,$("library-feedback"));
       await restoreURL();
       libraryNote(responseData?"已应用所选条件和排序。":"本次检索未完成，请检查上方提示。",!responseData,$("library-feedback"));
@@ -595,6 +601,14 @@ $("clear-recent").onclick=()=>{
 function rememberPosition(){
   history.replaceState({...history.state,catalogY:scrollY},"",location.href);
 }
+let currentQuery=location.search;
+function pushSearch(query){
+  const url=query ? "/?"+query : "/";
+  // A search may finish after the user has switched to collection.
+  if(location.hash==="#collector-panel")history.replaceState(history.state,"",url+location.hash);
+  else history.pushState(null,"",url);
+  currentQuery=location.search;
+}
 if("scrollRestoration" in history)history.scrollRestoration="manual";
 addEventListener("pagehide",rememberPosition);
 const searchSessionKey = "catalog-search-session-v1";
@@ -609,7 +623,7 @@ function saveSearchSession() {
     tags, excludeTags, excludeSet, categories:formCategory.selected(),
     title:$("title-input").value, tagInput:$("tag-input").value, excludeInput:$("exclude-tag-input").value,
     minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
-    blacklist:$("use-tag-blacklist").checked, advanced:false, dual:filters().toString(),
+    blacklist:$("use-tag-blacklist").checked, dual:filters().toString(),
   };
   try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY})); }
   catch (error) { /* Searching remains available when session storage is disabled. */ }
@@ -623,9 +637,7 @@ function restoreSearchDraft(draft) {
     if (typeof draft[key] === "string") $(id).value=draft[key];
   }
   $("include-inactive").checked=Boolean(draft.inactive);$("use-tag-blacklist").checked=draft.blacklist!==false;
-  $("search-advanced").open=false;
   renderTags();loadLabels([...tags,...excludeTags]);
-  if(responseData)renderResults();
   document.dispatchEvent(new Event("catalog:filters-changed"));
 }
 function searchQueryKey(query) {
@@ -634,14 +646,15 @@ function searchQueryKey(query) {
 addEventListener("pagehide", saveSearchSession);
 document.addEventListener("visibilitychange",()=>{if(document.hidden)saveSearchSession();});
 $("tag-mode").onchange=()=>{window.collectorUI?.invalidatePreview();window.collectorUI?.updateControls();};
-$("reset-filters").onclick = () => {rememberPosition();resetForm();libraryNote("",false,$("library-feedback"));history.pushState(null,"","/");saveSearchSession();};
+$("reset-filters").onclick = () => {rememberPosition();resetForm();libraryNote("",false,$("library-feedback"));pushSearch("");saveSearchSession();};
 async function restoreURL(restoreSaved = false) {
   const targetY=history.state?.catalogY;
   const saved = restoreSaved ? readSearchSession() : null;
   if (!location.search && saved?.query) history.replaceState(null,"",`/?${saved.query}${location.hash}`);
-  const useSaved = saved && searchQueryKey(location.search) === searchQueryKey(saved.query);
+  currentQuery=location.search;
+  const useSaved = saved && searchQueryKey(currentQuery) === searchQueryKey(saved.query);
   resetForm();
-  const params=new URLSearchParams(location.search);
+  const params=new URLSearchParams(currentQuery);
   readDual(params);
   tags=params.getAll("tag").slice(0,12);excludeTags=params.getAll("exclude_tag");excludeSet=params.get("exclude_set") || "";renderTags();
   loadLabels([...tags,...excludeTags]);
@@ -656,12 +669,23 @@ async function restoreURL(restoreSaved = false) {
   $("use-tag-blacklist").checked=params.get("use_blacklist")!=="0";
   renderTags();
   document.dispatchEvent(new Event("catalog:filters-changed"));
-  if(tags.length||$("title-input").value||params.has("min_rating")||crossFilter(params)) await search(Number(params.get("page"))||1,true,false);
+  // Capture the submitted query first, then restore unsent edits before any I/O
+  // completes. Late results must never write an old draft over a live dialog.
+  const hasQuery=tags.length||$("title-input").value||params.has("min_rating")||crossFilter(params);
+  const pending=hasQuery && search(Number(params.get("page"))||1,true,false);
+  const request=searchRequest;
   if(useSaved)restoreSearchDraft(saved.draft);
+  if(pending)await pending;
+  if(request!==searchRequest)return;
   const y=targetY??(useSaved?saved.scroll:null);
   if(y!=null&&!location.hash)requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(y)||0,behavior:"instant"})));
 }
-window.addEventListener("popstate",()=>{if(!location.hash){filterLibrary.close();restoreURL()}});
+window.addEventListener("popstate",()=>{
+  if(filterDialog.open)closeFilters(true);
+  filterLibrary.close();
+  // A collector-only history change should preserve the live search draft.
+  if(location.search!==currentQuery)restoreURL();
+});
 $("sort").onchange=()=>{
   if(submittedFilters){
     submittedFilters.set("sort",$("sort").value);
@@ -669,13 +693,13 @@ $("sort").onchange=()=>{
   }
 };
 let previousDraft,previewRequest,previewTimer;
-const advanced=$("search-advanced");
+const filterDialog=$("filter-dialog");
 function cancelPreview(){
   clearTimeout(previewTimer);
   previewRequest?.abort();
 }
 function previewCount(){
-  if(!advanced.open)return;
+  if(!filterDialog.open)return;
   cancelPreview();
   const params=filters();
   if($("exclude-tag-input").value.trim())params.append("exclude_tag",$("exclude-tag-input").value.trim());
@@ -690,6 +714,8 @@ function previewCount(){
   previewTimer=setTimeout(async()=>{
     const request=previewRequest=new AbortController();
     try{
+      await catalogReady;
+      if(request.signal.aborted)return;
       await bulk.pack(params,catalogActionToken,request.signal);
       const r=await fetch("/api/search/count?"+params,{signal:request.signal});
       const data=await r.json();
@@ -704,26 +730,28 @@ function closeFilters(cancel){
     formCategory.set(previousDraft.types);
     previousDraft.fields.forEach(([input,value])=>{if(input.type==="checkbox")input.checked=value;else input.value=value});
     renderTags();
+    $("filter-feedback").hidden=false;
   }
-  cancelPreview();advanced.open=false;previousDraft=null;
-  document.getElementById("filter-dialog").close();
+  cancelPreview();previousDraft=null;
+  filterDialog.close();
 }
-const filterDialog=element("dialog","side-drawer filter-drawer");
-filterDialog.id="filter-dialog";
-filterDialog.setAttribute("aria-label","高级筛选");
-advanced.before(filterDialog);filterDialog.append(advanced);
 $("open-filter").onclick=()=>{
   if(!$("minimum").reportValidity())return;
+  $("filter-feedback").hidden=true;
   previousDraft={exclude:[...excludeTags],excludeSet,types:formCategory.selected(),
-    fields:[...advanced.querySelectorAll("input[id],select")].map(i=>[i,i.type==="checkbox"?i.checked:i.value])};
-  advanced.open=true;filterDialog.showModal();previewCount();
+    fields:[...filterDialog.querySelectorAll("input[id],select")].map(i=>[i,i.type==="checkbox"?i.checked:i.value])};
+  filterDialog.showModal();previewCount();
 };
 filterDialog.oncancel=e=>{e.preventDefault();closeFilters(true)};
-$("cancel-filter").onclick=()=>closeFilters(true);
-$("apply-filter").onclick=()=>{closeFilters(false);search()};
-advanced.addEventListener("input",previewCount);
+// A native search field otherwise consumes Escape and only clears its text.
+$("title-input").onkeydown=e=>{
+  if(e.key==="Escape"&&!e.isComposing){e.preventDefault();closeFilters(true)}
+};
+filterDialog.onclick=e=>{if(e.target===filterDialog&&e.clientX<filterDialog.getBoundingClientRect().left)closeFilters(true)};
+$("close-filter").onclick=$("cancel-filter").onclick=()=>closeFilters(true);
+$("apply-filter").onclick=()=>$("search-form").requestSubmit();
+filterDialog.addEventListener("input",previewCount);
 new MutationObserver(previewCount).observe($("selected-exclude-tags"),{childList:true});
-advanced.querySelector("summary").onclick=e=>e.preventDefault();
 $("search-form").addEventListener("submit",()=>{if(filterDialog.open)closeFilters(false)},true);
 async function start() {
   try {
@@ -732,6 +760,11 @@ async function start() {
     const data=await response.json(),preferences=await preferencesResponse.json();
     window.galleryCards.renderRatingGuide(data.favorite_rating_system);
     catalogActionToken=data.action_token||"";
+    // Directory sizes are already known; only coverage needs the slower scan.
+    indexInfo={...data.cross,nh_total:data.nh_catalog?.total||0};
+    $("ex-size").textContent=number(data.gallery_count)+" 部";
+    if(indexInfo.nh_total)$("nh-size").textContent=number(indexInfo.nh_total)+" 部";
+    siteNote();
     dashboard();
     window.nhLinks.setup(data.nh_catalog,preferences.title_links,catalogActionToken,renderResults,
       ()=>{if(responseData)search(responseData.page,false,false);});
@@ -747,7 +780,10 @@ async function start() {
       ? `中文词库已加载 · 本地 ${number(translation.matched_tag_count)} 个标签有译文；未翻译项显示原文。`
       : "中文词库未加载，当前使用英文标签。";
     $("connection").replaceChildren(element("i"),document.createTextNode("本地资料库已就绪"));
-    await restoreURL(true);
-  } catch(error) {$("connection").textContent="本地服务未连接";message("无法读取数据库信息，请重新启动搜索服务。");}
+  } catch(error) {
+    $("connection").textContent="本地服务未连接";
+    overviewUnavailable();message("无法读取数据库信息，请重新启动搜索服务。");
+  }
 }
-start();
+const catalogReady=start();
+restoreURL(true);

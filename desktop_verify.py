@@ -391,7 +391,35 @@ def verify_desktop(report_path, fixture_root=None):
                         if actual_view != expected_search_view:
                             raise AssertionError({"expected_search":expected_search_view,"actual":actual_view})
                         report["initial_search_rendered_view"] = actual_view
+                        navigation = window.evaluate_js("""(()=>{
+                            const visible=selector=>!!document.querySelector(selector)?.getClientRects().length;
+                            document.querySelector('#ex-size').click();
+                            const entered=location.hash==='#collector-panel' && visible('#collector-panel .collector-body')
+                                && visible('.nav-collector[aria-current="page"]') && !visible('#open-filter');
+                            document.querySelector('.sidebar .nav-item[href="/"]').click();
+                            return {entered,returned:!location.hash && visible('#open-filter') && visible('#ex-size')};
+                        })()""")
+                        if navigation != {"entered":True, "returned":True}:
+                            raise AssertionError(navigation)
                         check_minimum_rating(page)
+                        # Reopen the previous query and edit the dialog in the same
+                        # turn, before the restored search can deliver its results.
+                        filters = promise("""(async()=>{
+                            const el=id=>document.getElementById(id);
+                            const pending=restoreURL(true);
+                            el('open-filter').click();
+                            el('title-input').value='New draft';
+                            await pending;
+                            const editing=el('filter-dialog').open && el('title-input').value==='New draft'
+                                && ['title-input','cancel-filter','apply-filter'].every(id=>el(id).checkVisibility());
+                            el('close-filter').click();
+                            const cancelled=!el('filter-dialog').open && !el('title-input').value;
+                            el('reset-filters').click();
+                            return {editing,cancelled};
+                        })()""")
+                        if filters != {"editing":True, "cancelled":True}:
+                            raise AssertionError(filters)
+                        report["checks"].append("E/EX overview navigation, live filters during search restoration and draft cancellation in WebView2")
                         window.evaluate_js("document.querySelector('#sort').value='newest';document.querySelector('#tag-input').value='language:english';document.querySelector('#search-form').requestSubmit()")
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#results .saved-card')&&document.querySelector('#results').getAttribute('aria-busy')==='false'){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Search results did not load'));}},50);})")
                         for mode in ("minimal", "thumbnails", "extended", "compact"):

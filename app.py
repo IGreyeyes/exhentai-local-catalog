@@ -821,7 +821,13 @@ class Catalog:
         }
 
     def collection_plan(self, query):
-        library = query.get("scope", ["search"])[0] == "library"
+        scope = query.get("scope", ["search"])[0]
+        library = scope in ("library", "recent")
+        if scope == "recent":
+            days = int(query.get("recent_days", ["0"])[0])
+            until = int(query.get("until", ["0"])[0])
+            if not 1 <= days <= 3650 or not 1 <= until <= 253402300799:
+                raise ValueError("请重新选择刷新范围并预估。")
         if not library and dual_search.changes_scope(query):
             raise ValueError("采集任务只接受 E/EX 目录条件，请清除跨站与收藏数筛选后再预估。")
         if library:
@@ -845,7 +851,11 @@ class Catalog:
         if selection.minimum_rating:
             canonical["min_rating"] = [str(selection.minimum_rating)]
         if library:
-            canonical["scope"] = ["library"]
+            canonical["scope"] = [scope]
+        if scope == "recent":
+            canonical.update(recent_days=[str(days)], until=[str(until)])
+            where = "g.posted BETWEEN ? AND ? AND (" + where + ")"
+            params = (until - days * 86400, until, *params)
         return canonical, where, params
 
     def search(self, query):
@@ -922,6 +932,9 @@ class Server(ThreadingHTTPServer):
                                     normalize=normalize_nh_cover)
         self.release_history = ReleaseHistory(network=self.network)
         self.catalog_gate = threading.RLock()
+        # Coverage scans use their own read-only connection. Serialize them with
+        # file replacement, without queuing interactive searches behind a scan.
+        self.overview_gate = threading.Lock()
         self.record_reader = RecordReader()
         super().__init__(address, Handler)
         self.collector = Collector(catalog, network=self.network)
@@ -990,7 +1003,7 @@ class Server(ThreadingHTTPServer):
 
     @contextmanager
     def exclusive_maintenance(self):
-        with self.catalog_gate:
+        with self.catalog_gate, self.overview_gate:
             restoring_nh = self.maintenance.state.get("kind") == "restore" and any(
                 item["name"] == "nh-catalog.sqlite3"
                 for item in (self.maintenance.engine.prepared_restore() or {}).get("files", []))
@@ -1068,7 +1081,7 @@ class Server(ThreadingHTTPServer):
             self.maintenance.close()
         if hasattr(self,"collector"):
             self.collector.close()
-        with self.catalog_gate:
+        with self.catalog_gate, self.overview_gate:
             self.record_reader.close()
         super().server_close()
 
@@ -1169,8 +1182,9 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path == "/api/nh/collector":
                 self.reply(self.server.nh_collector.status())
             elif request.path == "/api/cross/status":
-                with self.server.catalog_gate:
-                    self.reply(insights.quality(self.server.cross))
+                with self.server.overview_gate:
+                    overview = insights.quality(self.server.cross)
+                self.reply(overview)
             elif request.path in ("/api/cross/matches", "/api/trend", "/api/ranking"):
                 with self.server.catalog_gate:
                     method = {"/api/cross/matches": insights.matches, "/api/trend": insights.trend,
@@ -1386,6 +1400,10 @@ class Handler(BaseHTTPRequestHandler):
                         result = collector.configure(payload)
                     elif action == "schedule" and set(payload) == {"enabled"}:
                         result = collector.schedule(payload["enabled"])
+                    elif action == "windows" and set(payload) == {"daily", "weekly"}:
+                        result = collector.set_windows(payload["daily"], payload["weekly"])
+                    elif action == "start" and set(payload) == {"kind", "days"} and payload["kind"] == "recent":
+                        result = collector.start("recent", days=payload["days"])
                     elif action == "start" and set(payload) == {"kind"} and isinstance(payload["kind"], str):
                         result = collector.start(payload["kind"])
                     elif action in ("pause", "resume", "end") and not payload:
@@ -1634,7 +1652,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (binascii.Error,ValueError):
                     raise ValueError("登录文件编码不正确。") from None
                 credentials=import_credentials(raw)
-                allowed={"interval","refresh_days","skip_existing","collection_mode","batch_size","rating_priority","retry_previous_failures","auto_pause_enabled","auto_pause_work_minutes","auto_pause_rest_minutes","auto_resume_rate_limit"}
+                allowed={"interval","refresh_days","recent_days","skip_existing","collection_mode","batch_size","rating_priority","retry_previous_failures","auto_pause_enabled","auto_pause_work_minutes","auto_pause_rest_minutes","auto_resume_rate_limit"}
                 if any(key not in allowed for key in options):
                     raise ValueError("采集设置包含不支持的字段。")
                 with self.server.catalog_gate:

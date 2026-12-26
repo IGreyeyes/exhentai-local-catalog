@@ -83,22 +83,6 @@
     });
   }
 
-  function revealFragment() {
-    if (location.hash === "#collector-panel") reveal("collector-panel", {scroll: true});
-  }
-  addEventListener("hashchange", revealFragment);
-  document.querySelectorAll('a[href="#collector-panel"], a[href="/#collector-panel"]').forEach(link => {
-    if (!byId("collector-panel")) return;
-    link.addEventListener("click", event => {
-      if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      if (location.hash !== "#collector-panel") history.pushState(null, "", `${location.pathname}${location.search}#collector-panel`);
-      revealFragment();
-      byId("collector-panel").querySelector("summary").focus({preventScroll: true});
-    });
-  });
-  revealFragment();
-
   function updateFilterSummaries() {
     const searchSummary = byId("search-filter-summary");
     if (searchSummary) {

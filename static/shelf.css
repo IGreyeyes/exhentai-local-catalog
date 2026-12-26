@@ -108,10 +108,10 @@ dialog.side-drawer {position:fixed;inset:0 0 0 auto;border:0;padding:0;margin:0 
 .drawer-actions span,.drawer-header h2 {margin-right:auto}
 .drawer-header h2 {font-size:18px}
 .drawer-actions span {font-size:13px;color:var(--muted);overflow-wrap:anywhere}
-.drawer-body,.filter-drawer #search-advanced {padding:22px;border:0;margin:0;background:none}
-.filter-drawer #search-advanced {padding-bottom:0}
-.filter-drawer #search-advanced>summary {padding:0 0 18px;cursor:default;font-size:16px}
-.filter-drawer .advanced-content {display:flex;flex-direction:column;gap:14px;padding:0;border:none}
+.drawer-body {padding:22px;border:0;margin:0;background:none}
+.filter-drawer .drawer-header h2 {flex:none}
+.filter-drawer .filter-summary {margin:0 4px;line-height:1.5;overflow-wrap:anywhere}
+.filter-drawer .advanced-content {display:flex;flex-direction:column;gap:14px;padding:18px 20px 0;border:none}
 .filter-drawer .advanced-content>label {color:var(--text);font-size:14px}
 .filter-drawer .title-field input,.filter-drawer select {width:100%}
 .drawer-body h3 {margin:12px 0}
@@ -163,8 +163,6 @@ body .side-drawer .detail-intro .saved-title {color:var(--ink)}
 body .side-drawer .detail-intro .saved-cover {align-self:start}
 body .side-drawer .saved-tag-section {overflow-wrap:anywhere}
 body .side-drawer .drawer-body .saved-count {flex-direction:row}
-body .filter-drawer #search-advanced>summary span:first-child {font-size:18px;font-weight:600}
-body .filter-drawer #search-advanced>summary::before {display:none}
 @media(max-width:420px){body .search-box #tag-input::placeholder{font-size:12px}}
 
 .catalog-stats i {display:none}

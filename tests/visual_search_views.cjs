@@ -43,13 +43,14 @@ async function main(){
   await page.route('**/api/cover/*',route=>route.fulfill({status:200,contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="176" height="235"><rect width="176" height="235" fill="#edf1e8"/></svg>'}));
   const query='/?tag=language%3Aenglish&sort=favorites';
   await page.goto(base+query);await ready(page);
-  await page.locator('#search-advanced > summary').click();
+  await page.locator('#open-filter').click();
   await page.locator('#rating-system-guide summary').click();
   assert(await page.locator('#rating-system-guide tbody tr').count()===5,'Rating thresholds are missing');
   assert((await page.locator('.rating-guide-content').textContent()).includes('至少 20 人评分'),'Minimum rating sample is missing');
   assert((await page.locator('.rating-guide-content').textContent()).includes('2.7（一般）'),'Rating calculation example is missing');
   await page.locator('#rating-system-guide').screenshot({path:path.join(output,'search-rating-guide.png')});
   await page.locator('#rating-system-guide summary').click();
+  await page.locator('#cancel-filter').click();
   for(const sort of ['newest','oldest','rating','pages','favorites']){
     await page.goto(base+'/?tag=language%3Aenglish&sort='+sort);await ready(page);
     assert(await page.locator('.saved-ratio').count()===40&&await page.locator('.saved-ratio').first().isVisible(),'Rating missing with search sort '+sort);

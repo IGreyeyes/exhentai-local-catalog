@@ -8,6 +8,7 @@ import json
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 
 from app import Catalog, Server
@@ -58,6 +59,68 @@ class RatingLibraryCollectionTests(unittest.TestCase):
     def finish(self):
         self.collector.thread.join(timeout=5)
         self.assertFalse(self.collector.thread.is_alive())
+
+    def test_recent_window_uses_posted_not_cache_and_freezes_at_preview(self):
+        now = int(time.time())
+        since = now - 12*86400
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany("UPDATE gallery SET posted=? WHERE gid=?", [
+                (since,1), (since-1,2), (now-20,3), (now+1,4), (None,5), (now-20,6),
+                (now,7), (now,8), (now,9), (now,10), (now,11)])
+        self.configure(collection_mode="recent", recent_days=12, refresh_days=3650, skip_existing=True)
+        with patch("favorites.time.time", return_value=now):
+            probe = self.collector.verify({})
+            self.assertTrue(probe["verification_only"])
+            self.assertIn(probe["gid"], [11,6,3,1])
+            self.calls.clear()
+            preview = self.collector.preview({"site":["nh"],"tag":["nonexistent"],"use_blacklist":["0"]})
+        self.assertEqual(self.calls, [])
+        self.assertEqual((preview["pending"],preview["skipped"],preview["refresh_count"]), (4,0,2))
+        self.assertEqual(preview["query"]["recent_days"],["12"])
+        self.assertEqual(preview["query"]["until"],[str(now)])
+        self.assertEqual(preview["query"]["exclude_tag"],["other:blocked"])
+        with patch("favorites.time.time", return_value=now+90):
+            self.collector.start({},preview["preview_id"])
+            self.finish()
+        self.assertEqual(self.calls, [11,6,3,1])
+        self.assertEqual(self.collector.status()["job"]["state"],"completed")
+        with self.catalog.favorites.connection() as db:
+            self.assertEqual(db.execute("SELECT favorite_count FROM favorites WHERE gid=3").fetchone()[0],30)
+            self.assertEqual(db.execute("SELECT state FROM record_status WHERE gid=3").fetchone()[0],"planned")
+
+    def test_recent_restart_uses_saved_queue_even_with_different_cache_and_mode(self):
+        now = int(time.time())
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE gallery SET posted=? WHERE gid IN (1,3)", (now-3600,))
+        self.configure(collection_mode="recent", recent_days=1)
+        self.collector.verified=True
+        preview=self.collector.preview({})
+        with patch.object(self.collector,"_launch"):
+            self.collector.start({},preview["preview_id"])
+            self.collector.pause()
+        self.collector.close()
+        self.collector=Collector(self.catalog,self.fetch)
+        self.assertEqual(self.collector.status()["recent_days"],1)
+        self.configure(collection_mode="full",skip_existing=True)
+        with patch("favorites.time.time",return_value=now+5*86400):
+            self.assertTrue(self.collector.verify(None)["verification_only"])
+            self.calls.clear()
+            plan=self.collector.preview({}, "resume")
+            self.assertEqual(plan["pending"],2)
+            self.assertEqual(plan["query"],preview["query"])
+            self.collector.resume(preview_id=plan["preview_id"])
+            self.finish()
+        self.assertEqual(self.calls,[3,1])
+
+    def test_recent_day_validation_and_empty_catalog_range(self):
+        for invalid in (0, -1, 3651, True, 1.5, None, "14"):
+            with self.assertRaisesRegex(ValueError, "刷新范围"):
+                self.configure(collection_mode="recent",recent_days=invalid)
+        self.configure(collection_mode="recent",recent_days=3650)
+        with self.assertRaisesRegex(ValueError, "本地目录近 3650 天"):
+            self.collector.preview({})
+        self.assertTrue(self.collector.verify({})["no_request"])
+        self.assertEqual(self.calls, [])
 
     def test_preview_ignores_search_and_uses_saved_blacklist_without_requests(self):
         query = {'tag':['nonexistent:tag'],'title':['no matching title'],'category':['Manga'],

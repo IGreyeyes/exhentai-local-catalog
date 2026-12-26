@@ -17,7 +17,8 @@ from nh_catalog import metadata, normalize, prepare_tables, title_indexes
 
 DAY = 86400
 MODES = {"incremental": "增量更新", "history": "历史补全", "week": "刷新近 7 天",
-         "month": "刷新近 30 天", "dates": "补齐上传时间"}
+         "month": "刷新近 30 天", "recent": "自定义刷新", "dates": "补齐上传时间"}
+DEFAULT_WINDOWS = {"week": 7, "month": 30}
 PERIODS = {"incremental": 6*3600, "month": 7*DAY, "week": DAY, "history": 6*3600}
 DEFAULT_INTERVAL = 5
 DEFAULT_BATCH = 50
@@ -78,6 +79,9 @@ class NHCollector:
                     or (job is not None and (not isinstance(job, dict) or job["kind"] not in MODES))):
                 raise ValueError()
             self.control, self.job = control, job
+            if job and job["kind"] in DEFAULT_WINDOWS:
+                # Old checkpoints always used the original 7/30-day presets.
+                job.setdefault("days", DEFAULT_WINDOWS[job["kind"]])
             if self.job and self.job["phase"] == "running":
                 self.job.update(phase="paused", message="上次采集中断，已保留断点。请核对访问设置后继续。")
         except (OSError, KeyError, ValueError, TypeError, sqlite3.Error):
@@ -142,6 +146,7 @@ class NHCollector:
                     "job": job, "recent": recent, "error": self.error,
                     "interval": self.control.get("interval", DEFAULT_INTERVAL),
                     "batch": self.control.get("batch", DEFAULT_BATCH),
+                    "windows": self.control.get("windows", DEFAULT_WINDOWS),
                     "history_page": self.control.get("history_page", 1),
                     "has_key": bool(self.api_key), "scheduled": self.scheduled,
                     "last": self.control.get("last", {}), "due": self._due(),
@@ -248,6 +253,16 @@ class NHCollector:
                 self.verification = {}
             return self.status()
 
+    def set_windows(self, daily, weekly):
+        with self.lock:
+            self._ready()
+            if not all(nh_api.integer(days, 1, 3650) for days in (daily, weekly)):
+                raise ValueError("每天和每周的刷新范围均须为 1～3650 的整数天数。")
+            if not self.index.info.get("has_details"):
+                self._prepare()
+            self._persist(control={**self.control, "windows": {"week": daily, "month": weekly}})
+            return self.status()
+
     def schedule(self, enabled):
         with self.lock:
             if type(enabled) is not bool:
@@ -283,7 +298,7 @@ class NHCollector:
                         self.error = "定时采集未能启动，请检查目录和写入权限后重试。"
                     break
 
-    def start(self, kind=None, *, automatic=False):
+    def start(self, kind=None, *, automatic=False, days=None):
         with self.lock:
             self._ready()
             resumable = self.job and self.job["phase"] in ("paused", "failed")
@@ -296,6 +311,8 @@ class NHCollector:
             else:
                 if not isinstance(kind, str) or kind not in MODES:
                     raise ValueError("请选择有效的 N 站采集任务。")
+                if kind == "recent" and not nh_api.integer(days, 1, 3650):
+                    raise ValueError("刷新范围须为 1～3650 的整数天数。")
                 if resumable:
                     raise ValueError("请先继续或结束上次任务，已保存的断点不会被覆盖。")
                 if not self.index.info.get("total") and kind != "history":
@@ -303,6 +320,11 @@ class NHCollector:
                 batch = self.control.get("batch", DEFAULT_BATCH) if automatic and kind == "history" else 0
                 page = self.control.get("history_page", 1) if batch else 1
                 job = new_job(kind, page, batch, automatic)
+                if kind in DEFAULT_WINDOWS:
+                    windows = self.control.get("windows", DEFAULT_WINDOWS) if automatic else DEFAULT_WINDOWS
+                    job["days"] = windows[kind]
+                elif kind == "recent":
+                    job["days"] = days
             if not self.index.info.get("has_details"):
                 self._prepare()
             self._persist(job=job)
@@ -494,7 +516,7 @@ class NHCollector:
         # for date-limited scans, leaving the optional per-item pass to the user.
         boundary = None
         boundary_unavailable = False
-        if kind in ("week", "month"):
+        if "days" in job:
             boundary = prior[ids[-1]]["uploaded"] if ids[-1] in prior else None
             if boundary is None:
                 detail = self._detail(ids[-1])
@@ -542,7 +564,7 @@ class NHCollector:
         added = len(ids) - len(prior)
         overlap = job["overlap"] + 1 if not added else 0
         finished = (page >= pages or (kind == "incremental" and overlap >= 2)
-                    or (boundary is not None and boundary < job["started_at"] - (7 if kind == "week" else 30)*DAY))
+                    or (boundary is not None and boundary < job["started_at"] - job["days"]*DAY))
         progress = dict(job, completed=job["completed"]+1, pages=pages, next_page=page+1,
                         scanned=job["scanned"]+len(rows), added=job["added"]+added, overlap=overlap,
                         duplicates=job.get("duplicates",0)+len(ids)-len(rows),
@@ -605,13 +627,20 @@ class NHCollector:
         done = finished or (progress["batch"] and progress["completed"] >= progress["batch"])
         control = self.control
         if done:
-            last = {**control.get("last", {}), kind: now}
-            if kind == "month":
-                last["week"] = now
+            last = dict(control.get("last", {}))
+            if kind in DEFAULT_WINDOWS:
+                windows = control.get("windows", DEFAULT_WINDOWS)
+                if progress["days"] >= windows[kind]:
+                    last[kind] = now
+                if kind == "month" and progress["days"] >= windows["week"]:
+                    last["week"] = now
+            elif kind != "recent":
+                last[kind] = now
             control = {**control, "last": last}
             if kind == "history":
                 control["history_page"] = 1 if finished else progress["next_page"]
-            message = MODES[kind] + ("完成。" if finished else f"本批完成，下批从第 {progress['next_page']} 页继续。")
+            label = f"刷新近 {progress['days']} 天" if "days" in progress else MODES[kind]
+            message = label + ("完成。" if finished else f"本批完成，下批从第 {progress['next_page']} 页继续。")
             if progress["unavailable"]:
                 message += f"其中 {progress['unavailable']} 部暂不可用，已保留原记录。"
             if kind != "dates" and progress["observed"] < progress["scanned"]:

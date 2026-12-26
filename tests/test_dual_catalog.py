@@ -1,5 +1,6 @@
 """Synthetic editions only. No personal databases, covers or source credentials."""
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -160,6 +161,17 @@ class DualTests(unittest.TestCase):
         self.assertIn("tag:landscape",dual_search.suggest(self.cross,"风景",(),"nh")["items"])
         translations.names["female:landscape"]="另一个意思"
         self.assertFalse(dual_search.labels(self.catalog,["tag:landscape"])["tag:landscape"]["translated"])
+
+    def test_n_tags_keep_separate_ids_and_do_not_guess_e_gender(self):
+        for prefix in ("female", "male", "mixed", "other", "misc"):
+            tag = prefix + ":landscape"
+            self.assertIn("tag:landscape", dual_search._native_terms([tag]))
+            expected = "tag:landscape" if prefix in ("other","misc") else tag
+            self.assertEqual(dual_search.native_name(tag),expected)
+        self.assertNotIn("tag:landscape", self.catalog.tag_ids)
+        self.assertIn("tag:landscape", self.cross.tags)
+        self.assertEqual(self.search("nh",tag="tag:landscape")["total"], 1)
+        self.assertEqual(self.search("nh",exclude_tag="tag:landscape")["total"], 2)
 
     def test_common_shortcuts_and_native_tags_share_neutral_terms(self):
         with closing(sqlite3.connect(self.index.path)) as db,db:
@@ -409,6 +421,39 @@ class DualTests(unittest.TestCase):
         with closing(sqlite3.connect(self.index.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM favorite_history WHERE id=71").fetchone()[0],2)
             self.assertTrue(db.execute("SELECT path FROM nh_covers WHERE id=71").fetchone()[0].endswith("/74/thumb.webp"))
+
+    def test_dashboard_count_does_not_block_filters_but_excludes_catalog_swap(self):
+        with patch.dict(os.environ,EXCATALOG_NO_BACKGROUND_SYNC="1"):
+            server=app.Server(("127.0.0.1",0),self.catalog)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.shutdown)
+        base="http://127.0.0.1:"+str(server.server_port)
+        started, finish = threading.Event(), threading.Event()
+        quality=insights.quality
+
+        def slow_quality(cross):
+            started.set()
+            finish.wait(15)
+            return quality(cross)
+
+        def get(path):
+            with urlopen(base+path,timeout=10) as response:
+                return json.load(response)
+
+        with patch.object(insights,"quality",slow_quality), ThreadPoolExecutor(1) as pool:
+            pending=pool.submit(get,"/api/cross/status")
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(get("/api/search/count?site=ex")["total"],3)
+                self.assertEqual(get("/api/search?site=ex")["total"],3)
+                self.assertFalse(pending.done())
+            finally:
+                finish.set()
+            self.assertEqual(pending.result(5)["ex_known"],3)
+            # Replacing the files on Windows must still wait for all readers.
+            with server.exclusive_maintenance():
+                self.assertTrue(server.overview_gate.locked())
 
     def test_loopback_routes_protect_writes_and_serve_all_resources(self):
         with patch.dict(os.environ,EXCATALOG_NO_BACKGROUND_SYNC="1"):

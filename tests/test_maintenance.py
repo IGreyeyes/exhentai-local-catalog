@@ -345,6 +345,39 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((self.data/'catalog-swap.json').exists())
         self.assertTrue(self.prepare()['same_archive'])
 
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows file sharing semantics")
+    def test_catalog_swap_retries_real_windows_status_reader(self):
+        self.archive()
+        ready=self.prepare()
+        with (self.data/"catalog_info.json").open("rb") as reader:
+            def progress(message):
+                if "正在重试" in message:
+                    reader.close()
+            self.engine.apply(ready["id"], create_backup=False, progress=progress)
+            self.assertTrue(reader.closed)
+        self.assertEqual(self.count(),3)
+        self.assertEqual(read_json(self.data/"catalog_info.json")["gallery_count"],3)
+
+    def test_catalog_swap_persistent_sharing_violation_rolls_back_and_can_retry(self):
+        self.archive()
+        ready=self.prepare()
+        rename = Path.rename
+        def locked(source, target):
+            if source == self.data/"catalog_info.json":
+                error=PermissionError("test reader")
+                error.winerror=32
+                raise error
+            return rename(source,target)
+        with patch.object(Path,"rename",locked), patch("maintenance.time.sleep") as sleep:
+            with self.assertRaisesRegex(ValueError,"无法切换作品目录"):
+                self.engine.apply(ready["id"],create_backup=False)
+            self.assertEqual(sleep.call_count,5)
+        self.assertEqual(self.count(),2)
+        self.assertEqual(read_json(self.data/"catalog_info.json")["gallery_count"],2)
+        self.assertFalse((self.data/"catalog-swap.json").exists())
+        self.engine.apply(ready["id"],create_backup=False)
+        self.assertEqual(self.count(),3)
+
     def test_bad_archive_or_checksum_never_changes_active_catalog(self):
         (self.root/'e-hentai.db.zstd').write_bytes(b'invalid-zstd')
         with self.assertRaises(Exception):self.prepare()

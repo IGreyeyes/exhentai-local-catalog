@@ -10,6 +10,8 @@
                   completed:"已完成", cancelled:"已结束"};
   const endpoint = "/api/nh/collector";
   let state, token, timer, revision = 0, pending = false, dirty = false, recentKey;
+  let windowsDirty = false;
+  const windowName = days => "刷新近 " + days + " 天";
   function note(id, message="", tone="") {
     const el = $(id);
     if (el.textContent !== message) el.textContent = message;
@@ -25,16 +27,24 @@
     if (!state) return;
     const kind = $("kind").value;
     const total = state.catalog.total || 0;
+    const custom = kind === "recent";
+    const days = $("recent-days");
+    $("recent-range").hidden = !custom;
+    days.disabled = !custom || $("kind").disabled;
+    const valid = !custom || days.validity.valid;
     const hints = {
       incremental:"从最新一页往前检查，连续两页没有新作品后停止。同步保存本次读到的收藏数。",
       history:"从第一页到末页逐页补齐作品和收藏数，每页最多 100 部。全量任务可能耗时较长，可随时暂停。",
       week:"从最新一页开始刷新收藏数，遇到 7 天前的作品时处理完当前页后停止。",
       month:"从最新一页开始刷新收藏数，遇到 30 天前的作品时处理完当前页后停止。",
+      recent:valid ? "从最新一页开始，" + windowName(days.valueAsNumber) + "的作品和收藏数。处理完跨过时间范围的整页后停止。"
+        : "请填写 1～3650 之间的整数天数。",
       dates:"还需核对 " + fmt(state.catalog.missing_dates || 0) + " 部作品。每部单独请求一次详情，已知日期会跳过。"
     };
     $("kind-hint").textContent = !total && kind !== "history"
       ? "首次使用请先导入历史目录，也可选择「历史补全」从头建库。" : hints[kind];
-    $("start").disabled = pending || state.busy || state.catalog.busy || !!state.error ||
+    $("kind-hint").dataset.tone = valid ? "" : "error";
+    $("start").disabled = !valid || pending || state.busy || state.catalog.busy || !!state.error ||
       (!total && kind !== "history") || (kind === "dates" && !state.catalog.missing_dates);
   }
   function archive(c) {
@@ -74,7 +84,8 @@
     $("nh-run-rate").textContent = [window.shelf.rate(job,job.requests),...extra].join(" · ");
     const dates = job.kind === "dates";
     const page = dates ? job.completed : job.next_page - 1;
-    $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + labels[job.kind] + (job.automatic ? " · 定时" : "");
+    const title = job.days ? windowName(job.days) : labels[job.kind];
+    $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + title + (job.automatic ? " · 定时" : "");
     $("page-count").textContent = (job.pages ? fmt(page) + " / " + fmt(job.pages) : fmt(page)) +
       (dates ? " 部" : job.kind === "history" ? " 页" : " 页（全站）");
     const progress = $("progress");
@@ -107,12 +118,19 @@
     renderJob(s);
     $("schedule").setAttribute("aria-pressed", String(s.scheduled));
     $("schedule").textContent = s.scheduled ? "关闭定时采集" : "开启定时采集";
-    $("schedule").disabled = pending || (!s.scheduled && (!s.catalog.total || s.catalog.busy || s.busy ||
+    $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || !s.catalog.total || s.catalog.busy || s.busy ||
       ["paused","failed"].includes(s.job?.phase) || !!s.error));
+    if (!windowsDirty) {
+      $("daily-days").value = s.windows.week;
+      $("weekly-days").value = s.windows.month;
+    }
+    const locked = pending || s.busy || s.catalog.busy || s.verifying || s.catalog.syncing || !!s.error;
+    $("daily-days").disabled = $("weekly-days").disabled = locked;
+    $("save-windows").disabled = locked || !windowsDirty;
     $("batch-label").textContent = "每 6 小时 · " + fmt(s.batch) + " 页";
     const [kind,due] = Object.entries(s.due).sort((a,b)=>a[1]-b[1])[0];
     $("next-run").textContent = s.scheduled ? (s.busy ? "当前任务结束后将检查其他到期任务。" :
-      "下次" + labels[kind] + (due*1000 <= Date.now() ? "即将开始。" : "将于 " + stamp(due) + " 开始。")) +
+      "下次" + (s.windows[kind] ? windowName(s.windows[kind]) : labels[kind]) + (due*1000 <= Date.now() ? "即将开始。" : "将于 " + stamp(due) + " 开始。")) +
       "历史补全从第 " + fmt(s.history_page) + " 页继续。" :
       "默认关闭。开启后按顺序执行到期任务，暂停或重启服务后需重新开启。";
     if (!dirty) {
@@ -216,6 +234,9 @@
           $("key").value = "";
           note(area, data.clear_key ? "已清除密钥并保存设置。" : "访问设置已保存。" +
             (result.has_key ? "密钥仅在本次服务中有效。" : "将尝试匿名访问。"),"ok");
+        } else if (data.action === "windows") {
+          windowsDirty = false;
+          note(area,"已保存。每天" + windowName(result.windows.week) + "，每周" + windowName(result.windows.month) + "。","ok");
         } else if (data.action === "schedule") {
           note(area,result.scheduled ? "定时采集已开启。" : "已关闭定时采集。"+(result.busy?"当前任务仍将继续。":""),"ok");
           previousSchedule = result.scheduled;
@@ -231,7 +252,21 @@
   $("archive").onclick = () => send("archive-note","正在启动历史目录导入…",{},"/api/nh/update");
   $("cancel-archive").onclick = () => send("archive-note","正在请求取消…",{},"/api/nh/cancel");
   $("kind").onchange = showHint;
-  $("start").onclick = () => send("task-note","正在启动采集…",{action:"start",kind:$("kind").value});
+  $("recent-days").oninput = showHint;
+  $("start").onclick = () => {
+    const data = {action:"start",kind:$("kind").value};
+    if (data.kind === "recent") data.days = $("recent-days").valueAsNumber;
+    send("task-note","正在启动采集…",data);
+  };
+  $("windows").oninput = () => {
+    windowsDirty = true;
+    note("windows-note",$("windows").checkValidity() ? "刷新范围已修改，请保存。" : "请填写 1～3650 之间的整数天数。","unknown");
+    render(state);
+  };
+  $("windows").onsubmit = e => {
+    e.preventDefault();
+    send("windows-note","正在保存刷新范围…",{action:"windows",daily:$("daily-days").valueAsNumber,weekly:$("weekly-days").valueAsNumber});
+  };
   $("pause").onclick = () => send("task-note","正在请求暂停…",{action:"pause"});
   $("resume").onclick = () => send("task-note","正在从断点继续…",{action:"resume"});
   $("end").onclick = () => {

@@ -102,7 +102,9 @@
   function requestInterval(){return Number(ui("collector-interval").value==="custom"?ui("collector-custom-interval").value:ui("collector-interval").value);}
   function pauseMinutes(id,key,fallback){const value=Number(ui(id).value);return !ui("collector-auto-pause").checked&&(!Number.isFinite(value)||value<0.1||value>1440)?state?.[key]??fallback:value;}
   function libraryMode(){return ui("collector-mode").value==="rating_full";}
-  function collectionQuery(){return libraryMode()?"":submittedFilters?.toString()||"";}
+  function recentMode(){return ui("collector-mode").value==="recent";}
+  function recentDays(){return ui("collector-recent").value==="custom"?ui("collector-recent-days").valueAsNumber:Number(ui("collector-recent").value);}
+  function collectionQuery(){return libraryMode()||recentMode()?"":submittedFilters?.toString()||"";}
   function savedTask(){return Boolean(state?.job&&["paused","awaiting_next","completed_with_errors"].includes(state.job.state));}
   function queryScope(query){
     return JSON.stringify({tags:[...(query.tag||[])].sort(),excluded:query.exclude_set?.[0]||[...(query.exclude_tag||[])].sort(),
@@ -110,7 +112,8 @@
   }
   function matchesSavedTask(){
     if(libraryMode())return state?.job?.collection_mode==="rating_full";
-    if(state?.job?.query?.scope?.[0]==="library")return false;
+    if(recentMode())return state?.job?.collection_mode==="recent"&&Number(state.job.query.recent_days[0])===recentDays();
+    if(["library","recent"].includes(state?.job?.query?.scope?.[0]))return false;
     if(!submittedFilters||!responseData||!state?.job)return false;
     return queryScope(state.job.query||{})===queryScope({tag:responseData.tags,exclude_set:[responseData.exclude_scope],exclude_tag:[...new Set([...(responseData.exclude_tags||[]),...(responseData.blacklist_tags||[])])],
       min_rating:[submittedFilters.get("min_rating")||""],tag_mode:[responseData.tag_mode||"and"],title:[submittedFilters.get("title")||""],category:responseData.categories,include_inactive:[responseData.include_inactive?"1":"0"]});
@@ -125,6 +128,11 @@
   function scopeTerms(query){
     const terms=[];
     if(query.scope?.[0]==="library")terms.push("整个作品目录");
+    if(query.scope?.[0]==="recent"){
+      const until=Number(query.until[0]),days=Number(query.recent_days[0]);
+      const stamp=seconds=>new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false});
+      terms.push(`近 ${days} 天发布 · ${stamp(until-days*86400)} 至 ${stamp(until)}`);
+    }
     if(query.tag?.length)terms.push(query.tag.map(tagName).join(query.tag_mode?.[0]==="or"?" 或 ":" 且 "));
     if(query.exclude_set?.[0])terms.push(window.tagExclusions.label(query.exclude_set[0]));
     (query.exclude_tag||[]).forEach(tag=>terms.push("排除："+tagName(tag)));
@@ -160,6 +168,7 @@
   }
   function scopeKey(){
     if(libraryMode())return "rating_full";
+    if(recentMode())return "recent:"+recentDays();
     if(!submittedFilters)return "";
     return JSON.stringify({tags:submittedFilters.getAll("tag").sort(),rating:submittedFilters.get("min_rating")||"",mode:submittedFilters.get("tag_mode")||"and",excluded:submittedFilters.get("exclude_set")||submittedFilters.getAll("exclude_tag").sort(),blacklist:submittedFilters.get("use_blacklist")||"1",title:submittedFilters.get("title")||"",categories:submittedFilters.getAll("category").sort(),inactive:submittedFilters.get("include_inactive")||"0"});
   }
@@ -187,6 +196,7 @@
     ui("estimate-duration").textContent=duration(data.estimated_seconds);
     ui("estimate-detail").textContent=`其中首次采集 ${number(data.never_seen)} 条、过期刷新 ${number(data.refresh_count)} 条。`+(data.skip_existing?"本次跳过所有已成功采集的作品，缓存天数不生效。":`本次复用 ${data.refresh_days} 天内的缓存。`)+(batched&&newTask?`另有 ${number(data.deferred)} 条需要处理，但未纳入本批，留待后续。`:"");
     ui("estimate-detail").textContent+=data.collection_mode==="rating_full"?"全库队列按数据库平均评分从高到低排列，同分时作品 ID 较大的优先；无评分作品排在后面，持续处理到队列完成。":data.rating_priority?"队列按平均评分从高到低排列；持续失败项延后。":data.collection_mode==="full"?"队列使用作品 ID 顺序。":"队列使用年份均衡顺序。";
+    if(data.collection_mode==="recent")ui("estimate-detail").textContent=`首次采集 ${number(data.never_seen)} 条，更新已有记录 ${number(data.refresh_count)} 条。按发布时间从新到旧刷新，已有缓存也会重新请求。`;
     if(data.auto_pause_enabled)ui("estimate-detail").textContent+=`定时休息：每采集 ${data.auto_pause_work_minutes} 分钟，休息 ${data.auto_pause_rest_minutes} 分钟。预计耗时已计入${data.estimated_rest_seconds?duration(data.estimated_rest_seconds):" 0 分钟"}休息，实际以请求耗时为准；当前轮次或队列结束后停止。`;
     if(data.collection_mode==="rating_full")ui("estimate-detail").textContent+=data.operation==="retry"||data.retry_previous_failures?"本次会重新请求符合范围及缓存规则的失败项；每条失败项在本轮处理一次，临时网络错误最多尝试 3 次。":`本次沿用 ${number(data.reused_failures||0)} 条同一源站、同一作品链接的失败记录，不访问这些作品；失败时间与尝试次数保留。`;
     if(rounds)ui("estimate-detail").textContent+=newTask?`将保存 ${number(data.queue_total)} 条待抓取作品，分为 ${number(data.round_count)} 轮，每轮最多 ${number(data.batch_size)} 条。本次只执行第 1 轮，后续由你手动继续。`:`本次处理第 ${number(data.round_number)} / ${number(data.round_count)} 轮；另有 ${number(data.deferred)} 条留在后续轮次。`;
@@ -197,6 +207,7 @@
     ui("estimate-basis").textContent=data.pending?`请求间隔 ${data.interval} 秒，间隔耗时约 ${duration(data.interval_seconds).replace(/^约 /,"")}。${basis}估计未包含重试、限流和暂停，实际可能更久。`:"全部符合跳过条件，确认后不会向源站发起抓取请求。";
     ui("collector-confirm").textContent=data.pending===0?"确认跳过，无需抓取":data.operation==="next_round"?`确认抓取第 ${data.round_number} 轮`:data.operation==="next_batch"?"确认采集下一批":data.operation==="start"?(rounds?"保存计划并开始第 1 轮":batched?"确认采集本批":"确认开始全量采集"):data.operation==="resume"?"确认继续采集":"确认重试";
     if(data.operation==="start"&&data.collection_mode==="rating_full"&&data.pending)ui("collector-confirm").textContent="确认按评分全库采集";
+    if(data.operation==="start"&&data.collection_mode==="recent")ui("collector-confirm").textContent="确认刷新近 "+data.query.recent_days[0]+" 天";
     ui("collector-estimate").scrollIntoView({block:"nearest",behavior:"smooth"});
   }
   function updateControls(){
@@ -204,7 +215,7 @@
     const searching=ui("results").getAttribute("aria-busy")==="true";
     const crossQuery=submittedFilters&&changesScope(submittedFilters);
     const hasSearch=Boolean(responseData?.total&&submittedFilters&&!searching&&!crossQuery);
-    const fullLibrary=libraryMode(),hasScope=fullLibrary||hasSearch;
+    const fullLibrary=libraryMode(),recent=recentMode(),hasScope=fullLibrary||recent||hasSearch;
     const busy=actionBusy||verificationUnconfirmed||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
     const cooling=Boolean(state?.cooldown_until>Date.now()/1000),autoRecovering=automaticRecoveryActive();
     for(const control of ui("collector-settings").elements)control.disabled=busy;
@@ -217,13 +228,22 @@
     ui("credential-import").disabled=busy;
     ui("credential-export").disabled=busy||settingsDirty||!state?.has_credentials;
     const skip=ui("collector-skip-existing").checked,custom=ui("collector-refresh").value==="custom";
-    ui("collector-refresh").disabled=busy||skip;
-    ui("custom-refresh").hidden=!custom;
-    ui("collector-custom-days").disabled=busy||skip||!custom;
-    ui("collector-custom-days").required=custom&&!skip;
+    const customRecent=recent&&ui("collector-recent").value==="custom";
+    ui("recent-days-control").hidden=!recent;
+    ui("collector-recent").disabled=busy||!recent;
+    ui("custom-recent-control").hidden=!customRecent;
+    ui("collector-recent-days").disabled=busy||!customRecent;
+    ui("collector-recent-days").required=customRecent;
+    for(const id of ["collector-refresh","collector-skip-existing","collector-batch-size","collector-rating-priority"])ui(id).closest("label").hidden=recent;
+    ui("collector-rating-hint").hidden=recent;
+    ui("collector-skip-existing").disabled=busy||recent;
+    ui("collector-refresh").disabled=busy||skip||recent;
+    ui("custom-refresh").hidden=!custom||recent;
+    ui("collector-custom-days").disabled=busy||skip||!custom||recent;
+    ui("collector-custom-days").required=custom&&!skip&&!recent;
     const mode=ui("collector-mode").value,batchMode=["rounds","batch"].includes(mode),roundMode=mode==="rounds",customBatch=ui("collector-batch-size").value==="custom";
     if(fullLibrary)ui("collector-rating-priority").checked=true;
-    ui("collector-rating-priority").disabled=busy||fullLibrary;
+    ui("collector-rating-priority").disabled=busy||fullLibrary||recent;
     const ratingTask=fullLibrary||job?.collection_mode==="rating_full";
     ui("collector-failure-policy").hidden=!ratingTask;
     ui("collector-retry-previous-failures").disabled=busy||!ratingTask;
@@ -242,6 +262,10 @@
     }
     ui("collector-policy-hint").textContent=skip?"只补缺失的收藏数；已成功采集的作品即使过期也跳过，缓存天数此时不生效。失败或未知项仍可抓取。":"超过缓存天数后，再次创建任务时才会刷新；不会自动重新抓取。";
     if(ratingTask&&skip)ui("collector-policy-hint").textContent="只补缺失的收藏数；已有收藏数即使过期也跳过。历史失败项是否再次请求，由上方开关决定。";
+    ui("collector-batch-hint").hidden=ui("collector-policy-hint").hidden=recent;
+    const invalidDays=customRecent&&!ui("collector-recent-days").validity.valid;
+    ui("collector-recent-hint").textContent=invalidDays?"请填写 1～3650 之间的整数天数。":
+      "从新到旧刷新收藏数和可获取的评分人数，已有缓存也会重新请求。沿用标签黑名单，排除已移除、已隐藏和旧版本作品。新作未收录时请先更新本地目录。";
     ui("collector-verify").disabled=busy||cooling||settingsDirty||!state?.configured||(!hasScope&&!savedTask());
     ui("collector-reverify").hidden=!(state?.verification_unavailable||state?.verification_deferred||(ratingTask&&job?.failed));
     ui("collector-reverify").disabled=ui("collector-verify").disabled;
@@ -263,6 +287,7 @@
     const operation=searchOperation(),continuing=operation!=="start";
     ui("collector-start").textContent=operation==="resume"?"继续采集":operation==="next_round"?"继续下一轮":"开始采集";
     if(fullLibrary&&operation==="start")ui("collector-start").textContent="开始评分全库采集";
+    if(recent&&operation==="start")ui("collector-start").textContent="预估近期刷新";
     ui("collector-start").disabled=busy||settingsDirty||!state?.configured||!hasScope||(!continuing&&["paused","running","preparing","awaiting_next"].includes(job?.state));
     ui("collector-pause").disabled=actionBusy||job?.state!=="running";
     ui("collector-resume").disabled=busy||settingsDirty||!state?.configured||job?.state!=="paused";
@@ -286,6 +311,11 @@
       ui("collection-scope").textContent="新计划范围：整个作品目录，按平均评分从高到低连续采集；无需搜索，不受搜索条件限制。沿用已保存的标签黑名单，排除已移除、已隐藏和旧版本作品，按缓存规则跳过已有数据。开始前会显示准确数量与耗时预估。";
       if(continuing)ui("collection-scope").textContent="已找到保存的评分全库任务。应用并验证源站设置后，可直接继续原队列，无需搜索；评分顺序与进度继续保留。";
       else if(["paused","awaiting_next"].includes(job?.state))ui("collection-scope").textContent+="另有未结束任务，请在进度区继续或结束原任务后再新建。";
+    }else if(recent){
+      const range=invalidDays?"所选天数内":"近 "+recentDays()+" 天";
+      ui("collection-scope").textContent=continuing?"继续原任务将沿用预估时的发布时间范围和已保存队列。":
+        "将刷新本地目录中"+range+"发布的作品。范围以预估时间为准，每天按 24 小时计算。确认后开始采集。"+
+        (["paused","awaiting_next"].includes(job?.state)?"请先继续或结束进度区的原任务。":"");
     }else if(hasSearch){
       const names=(responseData.tags||[]).map(tagName).join(responseData.tag_mode==="or"?" 或 ":" 且 ");
       const title=submittedFilters.get("title");
@@ -294,7 +324,7 @@
       else if(["paused","awaiting_next"].includes(job?.state))ui("collection-scope").textContent+="另有范围不同的未结束任务，请在进度区继续或结束原任务后再新建。";
     }else if(crossQuery && !savedTask()){
       ui("collection-scope").textContent="当前为全库浏览或跨站筛选。新建任务请选择 E/EX，清除收藏数、匹配和资料完整筛选后按标签、标题或最低评分搜索。也可直接选择评分全库采集。";
-    }else ui("collection-scope").textContent=savedTask()?"已找到保存的采集任务。应用并验证源站设置后，可直接继续，无需重新搜索；继续时沿用原队列和轮次。":"先完成一次有匹配结果的搜索，再建立采集计划；也可选择「评分全库采集」，无需搜索即可按评分采集整个目录。";
+    }else ui("collection-scope").textContent=savedTask()?"已找到保存的采集任务。应用并验证源站设置后，可直接继续，无需重新搜索；继续时沿用原队列和轮次。":"按搜索结果建立采集计划，或在采集策略中直接选择「刷新近 X 天」「评分全库采集」。";
   }
   function render(){
     if(!state)return;
@@ -331,9 +361,10 @@
       const ordering=selection.rating_priority?"评分从高到低":"年份均衡";
       ui("collector-job-selection").textContent=batched?`分批采集 · ${ordering} · 本批 ${number(job.total)} 条 · 全范围 ${number(selection.scope_total)} 条 · 建立本批时已有收藏数 ${number(selection.scope_known)} 条，另有 ${number(selection.deferred)} 条待后续。`:`全量采集 · ${selection.rating_priority?"评分从高到低":"作品 ID 顺序"} · 进度包含已复用的缓存。`;
       if(job.collection_mode==="rating_full")ui("collector-job-selection").textContent=`评分全库采集 · 平均评分从高到低 · 建立计划时全范围 ${number(selection.scope_total)} 条 · 连续处理到队列完成，进度包含已复用的缓存。`;
+      if(job.collection_mode==="recent")ui("collector-job-selection").textContent=`刷新近 ${job.query.recent_days[0]} 天 · 按发布时间从新到旧 · 共 ${number(job.total)} 条 · 续采沿用原队列`;
       ui("collector-round-plan").hidden=!rounds;
       ui("collector-active-heading").hidden=false;
-      ui("collector-save-note").hidden=(!rounds&&job.collection_mode!=="rating_full")||["completed","cancelled"].includes(job.state);
+      ui("collector-save-note").hidden=(!rounds&&!["rating_full","recent"].includes(job.collection_mode))||["completed","cancelled"].includes(job.state);
       ui("collector-save-note").textContent=autoRecovering?"原队列、轮次和剩余数量均已保存。":!state.configured?"已恢复上次进度。先在下方应用源站设置或导入登录文件，再验证原任务的源站访问，即可继续；无需重新搜索。":!state.verified?"请在下方验证原任务的源站访问，验证成功后预估并继续。原队列、轮次和剩余数量均已保存。":"关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。";
       if(job.collection_mode==="rating_full")ui("collector-save-note").textContent+=" 暂停后继续保留原队列；结束后新建会重新建立队列。历史失败项按「重新采集之前的失败项」开关处理，默认沿用失败记录。";
       const active=rounds?plan.active:job,done=job.cached+job.succeeded+job.failed;
@@ -469,14 +500,16 @@
         acceptState(data);
         focusProgress=["start","next_round","next_batch","resume","retry"].includes(path);
       }
-      if(path==="settings"&&(libraryMode()||data.job?.collection_mode==="rating_full"))feedback(`设置已应用并保存。评分全库采集已${data.retry_previous_failures?"开启重新采集之前的失败项":"关闭失败项重采，将沿用历史失败记录"}；可先预估，再确认采集。`);
+      if(path==="settings"&&recentMode())feedback(`已应用近 ${data.recent_days} 天的刷新范围。源站验证后可预估并确认采集。`);
+      else if(path==="settings"&&(libraryMode()||data.job?.collection_mode==="rating_full"))feedback(`设置已应用并保存。评分全库采集已${data.retry_previous_failures?"开启重新采集之前的失败项":"关闭失败项重采，将沿用历史失败记录"}；可先预估，再确认采集。`);
       if(path==="settings"){
         savedScheduleFeedback(data);
         savedRateLimitFeedback(data);
       }
       if(path==="start"&&data.job?.collection_mode==="rating_full")feedback(data.job.pending?`评分全库计划已保存，正在按平均评分连续采集，可随时暂停。已沿用 ${number(data.job.reused_failures||0)} 条失败记录，未重新请求。`:data.job.message);
       if(path==="resume"&&data.job?.collection_mode==="rating_full")feedback(`已按预估继续评分全库采集。${data.retry_previous_failures?"历史失败项已纳入本次队列。":`已沿用 ${number(data.job.reused_failures||0)} 条失败记录，未重新请求。`}`);
-      if(path==="verify"&&submittedFilters&&!libraryMode()) await search(responseData?.page||1,false,false);
+      if(path==="start"&&data.job?.collection_mode==="recent")feedback(data.job.pending?`已启动近 ${data.job.query.recent_days[0]} 天的刷新任务，共 ${number(data.job.total)} 条。可在上方查看进度。`:data.job.message);
+      if(path==="verify"&&submittedFilters&&!libraryMode()&&!recentMode()) await search(responseData?.page||1,false,false);
     }catch(error){
       const message=error.message==="Failed to fetch"?"连接中断，操作结果暂无法确认；请恢复连接后核对状态，再决定是否重试。":error.message;
       feedback(message,true);
@@ -489,6 +522,12 @@
   }
   function settingsPayload(includeCredentials=false){
     const values={interval:requestInterval(),refresh_days:refreshDays()||state?.refresh_days||7,skip_existing:ui("collector-skip-existing").checked,collection_mode:ui("collector-mode").value,batch_size:libraryMode()?1000:batchSize(),rating_priority:libraryMode()||ui("collector-rating-priority").checked,retry_previous_failures:ui("collector-retry-previous-failures").checked,auto_pause_enabled:ui("collector-auto-pause").checked,auto_pause_work_minutes:pauseMinutes("collector-work-minutes","auto_pause_work_minutes",60),auto_pause_rest_minutes:pauseMinutes("collector-rest-minutes","auto_pause_rest_minutes",10)};
+    if(recentMode()){
+      values.recent_days=recentDays();
+      values.batch_size=1000;
+      values.rating_priority=false;
+      values.refresh_days=state?.refresh_days||7;
+    }
     values.auto_resume_rate_limit=ui("collector-auto-resume-rate-limit").checked;
     if(includeCredentials)Object.assign(values,{host:ui("collector-host").value,proxy:ui("collector-proxy").value,ipb_member_id:ui("cookie-member").value,ipb_pass_hash:ui("cookie-hash").value,igneous:ui("cookie-igneous").value});
     return values;
@@ -632,6 +671,9 @@
       if(state?.proxy_error)proxyFeedback(state.proxy_error,true);
       else if(savedProxy)proxyFeedback("已恢复上次保存的采集代理；应用本次设置后生效。");
       if(state&&!settingsDirty){
+        const days=state.recent_days||7;
+        ui("collector-recent").value=[1,7,30].includes(days)?String(days):"custom";
+        ui("collector-recent-days").value=[1,7,30].includes(days)?14:days;
         ui("collector-auto-resume-rate-limit").checked=Boolean(state.auto_resume_rate_limit);
         rateLimitFeedback(state.auto_resume_rate_limit?"已恢复上次保存的设置。遇到限流会等待并自动尝试恢复。":"限流后自动继续当前关闭。修改后点击「应用本次设置」保存。");
       }

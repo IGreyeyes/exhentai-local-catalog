@@ -36,6 +36,8 @@ from sync_publisher import configured_publisher
 from network_settings import NetworkSettings
 import nh_catalog
 import dual_search
+import personal_links
+import search_library
 import insights
 from cross_catalog import CrossIndex
 from nh_collector import NHCollector
@@ -155,7 +157,12 @@ class RecordReader:
         self.version = version
         self.summary = self.count = self.pages = None
 
-    def refresh(self, db):
+    def refresh(self, db, cross=None):
+        if cross is not None:
+            version = ("dual",cross.version())
+            if version != self.version:
+                self._reset(version)
+            return
         # data_version can only be compared on the same SQLite connection.
         version = (db.execute("PRAGMA main.data_version").fetchone()[0],
                    db.execute("PRAGMA collected.data_version").fetchone()[0])
@@ -166,7 +173,7 @@ class RecordReader:
         if self.db is not None:
             self.db.close()
             self.db = None
-            self._reset(None)
+        self._reset(None)
 
 
 class Catalog:
@@ -187,6 +194,7 @@ class Catalog:
                 }
         with self.connection() as db:
             self.tag_ids = dict(db.execute("SELECT name, id FROM tag"))
+            self.has_thumb = any(row[1] == "thumb" for row in db.execute("PRAGMA table_info(gallery)"))
         self.available_tags = self.tag_ids.keys()
         self._exclusion_sets = OrderedDict()
         self.translations = Translations(translations_path or self.path.with_name("tag-translations.json"), self.available_tags)
@@ -425,7 +433,8 @@ class Catalog:
             row = db.execute("SELECT id, name FROM tag WHERE name = ?", (name,)).fetchone()
             if row is None:
                 raise ValueError(f"数据库中没有这个标签：{name}。请从标签建议中选择完整名称。")
-            count = db.execute("SELECT COUNT(*) FROM gid_tid WHERE tid = ?", (row[0],)).fetchone()[0]
+            count = (db.execute("SELECT COUNT(*) FROM gid_tid WHERE tid = ?", (row[0],)).fetchone()[0]
+                     if len(tags) > 1 and tag_mode != "or" else 0)
             resolved.append((count, row[0]))
         resolved.sort()
         if resolved and tag_mode == "or":
@@ -686,14 +695,12 @@ class Catalog:
                     native_marks = bool(prefs.execute("SELECT 1 FROM record_status WHERE gid<0 LIMIT 1").fetchone())
             extended = use_cross and (native_marks or sort in ("nh_desc","nh_asc") or source=="nhentai.net"
                                       or any(t not in self.tag_ids for t in (*tags,*selection.excluded_tags)))
-            if extended:
-                reader = None
             context = self.cross.connection(temp=True) if extended else self.connection(reader)
             with context as db:
                 if not extended:
                     db.execute("BEGIN")
                 if reader:
-                    reader.refresh(db)
+                    reader.refresh(db,self.cross if extended else None)
                 marks_table = "collected.record_status"
                 if native_marks:
                     dual_search.prepare_marks(db)
@@ -767,8 +774,10 @@ class Catalog:
                 elif reader and reader.pages and reader.pages[0] == page_key and page in reader.pages[1]:
                     rows = reader.pages[1][page]
                 else:
-                    # Read the adjacent page in the same query. No background HTTP or cover downloads.
-                    window = min(total-offset, limit * 2 if reader else limit)
+                    # Read a bounded window in both directions, without any cover requests.
+                    first = max(1,page-3) if reader else page
+                    offset = (first-1)*limit
+                    window = min(total-offset, (page-first+5 if reader else 1)*limit)
                     if unfiltered and sort in ("favorites_desc","favorites_asc"):
                         params = self._favorite_page_ids(db, sort, window, offset, saved, marks_table)
                         condition = " WHERE f.gid IN (" + ",".join("?" for _ in params) + ")"
@@ -783,9 +792,10 @@ class Catalog:
                         {condition} ORDER BY {RECORD_SORTS[sort]} LIMIT ? OFFSET ?
                     """
                     batch = db.execute(sql, (*params, window, offset)).fetchall()
-                    rows = batch[:limit]
+                    at = (page-first)*limit
+                    rows = batch[at:at+limit]
                     if reader:
-                        reader.pages = (page_key, {page: rows, page+1: batch[limit:]})
+                        reader.pages = (page_key, {first+i//limit:batch[i:i+limit] for i in range(0,len(batch),limit)})
                 items=[]
                 for row in rows:
                     item=dict(row)
@@ -1098,6 +1108,17 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
+    def cover_unavailable(self, query):
+        # The card can show the placeholder and retry controls on image error.
+        # Existing direct image links continue to receive the SVG placeholder.
+        if query.get("fallback") != ["local"]:
+            self.reply_file(STATIC_ROOT / "cover-placeholder.svg", "image/svg+xml", "no-store")
+            return
+        self.send_response(204)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/octet-stream")
+        self.end_headers()
+
     def reply_attachment(self, body, filename, record_count=None, share_info=None):
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
@@ -1172,7 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
                     if match[2]:
                         self.reply({"status":"unavailable","retry_after":0,"blocked":False})
                     else:
-                        self.reply_file(STATIC_ROOT / "cover-placeholder.svg", "image/svg+xml", "no-store")
+                        self.cover_unavailable(query)
             elif match := re.fullmatch(r"/api/cover/(\d{1,18})/status", request.path):
                 try:
                     with self.server.catalog_gate:
@@ -1188,7 +1209,7 @@ class Handler(BaseHTTPRequestHandler):
                     path, content_type = self.server.cover_cache.get(source)
                     self.reply_file(path, content_type)
                 except (ValueError, CoverUnavailable):
-                    self.reply_file(STATIC_ROOT / "cover-placeholder.svg", "image/svg+xml", "no-store")
+                    self.cover_unavailable(query)
             elif request.path.startswith("/api/"):
                 with self.server.catalog_gate:
                     if request.path == "/api/status":
@@ -1312,12 +1333,31 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求必须使用 JSON 格式。")
             length = int(self.headers.get("Content-Length","0"))
             max_body = 128 * 1024 * 1024 if self.path == "/api/tags/exclusions" else 32000
+            if self.path == "/api/cross/decisions":
+                max_body = personal_links.MAX_BYTES + 1024
             if not 0 < length <= max_body:
                 raise ValueError("请求内容大小不正确。")
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path == "/api/cross/index":
+            if self.path == "/api/search/library":
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                        raise ValueError("请等待资料库维护完成。")
+                    result = search_library.manage(self.server.catalog,payload)
+            elif self.path in {"/api/cross/decisions","/api/cross/export"}:
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                        raise ValueError("请等待资料库维护完成。")
+                    if self.path == "/api/cross/export":
+                        if payload:
+                            raise ValueError("导出个人绑定无需额外参数。")
+                        body,count = personal_links.export(self.server.catalog.favorites)
+                        self.reply_attachment(body,"personal.ehlinks.json",count)
+                        return
+                    result = personal_links.apply(self.server.cross,payload)
+                    self.server.record_reader.close()
+            elif self.path == "/api/cross/index":
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
                         raise ValueError("请等待资料库维护完成。")
@@ -1370,7 +1410,10 @@ class Handler(BaseHTTPRequestHandler):
                         if cross.state["ready"] and not cross.state["busy"]:
                             with cross.connection() as db:
                                 summary = dual_search.enrich(db,{"gid":result["gid"]})
-                                result["summary"] = {"nid":summary["nid"],"favorites":summary["nh_favorites"]}
+                                mark = dual_search.effective(db,result["gid"],summary["nid"])
+                                result["summary"] = {"nid":summary["nid"],"favorites":summary["nh_favorites"],
+                                    "native":summary["native"],"match_mode":summary["match_mode"],"nh":summary["nh"],
+                                    "reading_state":mark["state"] if mark else "none"}
                                 if result["id"] and not summary["nid"]:
                                     result["notice"] = "已保存绑定。当前目录未收录此编号，暂时仅用于直达。"
                         else:
@@ -1384,6 +1427,10 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/tags/exclusions":
                 with self.server.catalog_gate:
                     result = self.server.catalog.edit_exclusions(payload)
+            elif self.path == "/api/covers/repair":
+                if payload or self.server.maintenance.stopping:
+                    raise ValueError("请在资料库运行时重新整理封面缓存。")
+                result = {"ex":self.server.cover_cache.repair(),"nh":self.server.nh_covers.repair()}
             elif self.path == "/api/covers/retry":
                 if payload:
                     raise ValueError("重试封面不接受额外选项。")

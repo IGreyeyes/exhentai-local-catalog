@@ -1,5 +1,6 @@
 """Independently controlled, resumable N metadata collection."""
 from contextlib import closing
+import hashlib
 from http.client import HTTPException
 import json
 import re
@@ -20,6 +21,8 @@ MODES = {"incremental": "增量更新", "history": "历史补全", "week": "刷�
 PERIODS = {"incremental": 6*3600, "month": 7*DAY, "week": DAY, "history": 6*3600}
 DEFAULT_INTERVAL = 5
 DEFAULT_BATCH = 50
+PAGE_LIFETIME = 3600
+HIDDEN_PROGRESS = {"last_ids", "fingerprints", "pending", "missing_tags", "samples"}
 
 
 class Paused(Exception):
@@ -109,22 +112,25 @@ class NHCollector:
     def status(self):
         with self.lock:
             self._load()
-            job = {k: v for k, v in self.job.items() if k != "last_ids"} if self.job else None
+            job = {k: v for k, v in self.job.items() if k not in HIDDEN_PROGRESS} if self.job else None
             if job:
-                elapsed = self._elapsed() if self.index.collecting else job.get("active_seconds", 0)
-                scanned = job["scanned"]-job.get("before_meter",0)
-                completed = job["completed"]-job.get("before_pages",0)
-                job["requests"] = job.get("requests", 0)
-                job["per_hour"] = round(scanned * 3600 / elapsed) if elapsed >= 1 and scanned else None
+                job["requests"] = job.get("requests",0)
+                samples = self.job.get("samples",[])
+                seconds = sum(sample[0] for sample in samples)
+                scanned = sum(sample[1] for sample in samples)
+                job["per_hour"] = round(scanned*3600/seconds) if seconds and scanned else None
                 remaining = None
                 if job["kind"] == "dates":
                     remaining = self.index.info.get("missing_dates")
-                elif job["kind"] == "history" and job["pages"]:
+                elif job["kind"] == "history" and job.get("pages"):
                     remaining = max(0, job["pages"] - job["next_page"] + 1)
                     if job["batch"]:
-                        remaining = min(remaining, job["batch"] - job["completed"])
-                job["eta"] = (round(elapsed / completed * remaining)
-                              if self.index.collecting and remaining is not None and elapsed >= 1 and completed else None)
+                        remaining = min(remaining,max(0,job["batch"]-job["completed"]))
+                job["remaining"] = remaining
+                job["eta"] = None
+                if self.index.collecting and samples and remaining is not None:
+                    wait = max(0, max(self.wait_until, self.control.get("cooldown",0)) - time.time())
+                    job["eta"] = round(seconds / len(samples) * remaining + wait)
             recent = []
             if self.index.info.get("known"):
                 with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True)) as db:
@@ -266,6 +272,9 @@ class NHCollector:
             if self.control.get("cooldown", 0) > now:
                 return
             for kind, due in self._due().items():
+                if (kind=="history" and self.control.get("history_page",1)==1
+                        and self.index.info.get("known",0)>=self.index.info.get("total",0)):
+                    continue
                 if now >= due:
                     try:
                         self.start(kind, automatic=True)
@@ -282,9 +291,8 @@ class NHCollector:
                 if not resumable:
                     raise ValueError("没有可继续的 N 站任务。")
                 job = {**self.job, "phase": "running", "message": "正在从断点继续…"}
-                if "active_seconds" not in job:
-                    # v1.6 checkpoints lack timing data. Only time new work.
-                    job.update(before_meter=job["scanned"], before_pages=job["completed"])
+                if job.get("sample_interval") != self.control.get("interval",DEFAULT_INTERVAL):
+                    job.pop("samples",None)
             else:
                 if not isinstance(kind, str) or kind not in MODES:
                     raise ValueError("请选择有效的 N 站采集任务。")
@@ -299,7 +307,8 @@ class NHCollector:
                 self._prepare()
             self._persist(job=job)
             self.elapsed = job.get("active_seconds", 0)
-            self.run_start = time.monotonic()
+            self.run_start = self.step_start = time.monotonic()
+            self.retry_wait = 0
             self.index.collecting = True
             self.cancel.clear()
             self.thread = threading.Thread(target=self._run, daemon=True, name="nh-collector")
@@ -319,7 +328,9 @@ class NHCollector:
             self._ready()
             if not self.job or self.job["phase"] not in ("paused", "failed"):
                 raise ValueError("只有已暂停或失败的任务可以结束。")
-            self._persist(job={**self.job, "phase": "cancelled", "message": "已结束任务，已入库的数据保留。"})
+            job = {**self.job,"phase":"cancelled","message":"已结束任务，已入库的数据保留。"}
+            job.pop("pending",None)
+            self._persist(job=job)
             return self.status()
 
     def close(self):
@@ -358,8 +369,11 @@ class NHCollector:
             if wait > 0:
                 if self.control.get("cooldown", 0) > time.time():
                     self._progress("源站要求等待，到期后自动重试。", self.control["cooldown"])
+                before = time.monotonic()
                 if self.cancel.wait(wait):
                     raise Paused()
+                if self.wait_until:
+                    self.retry_wait += time.monotonic()-before
             self._progress(label)
             self.last_request = time.monotonic()
             with self.lock:
@@ -392,8 +406,10 @@ class NHCollector:
             if attempt == 2:
                 raise SourceError(reason + "，连续 3 次未成功。请检查网络和访问设置后继续。")
             self._progress(f"{reason}，将进行第 {attempt + 1} 次重试。", time.time()+delay)
+            before = time.monotonic()
             if self.cancel.wait(delay):
                 raise Paused()
+            self.retry_wait += time.monotonic()-before
 
     def _tags(self, db, rows):
         ids = sorted({tag for row in rows for tag in row.get("tag_ids", [])})
@@ -403,7 +419,8 @@ class NHCollector:
             marks = ",".join("?" for _ in group)
             for tid, kind, name in db.execute(f"SELECT id,kind,name FROM nh_tags WHERE id IN ({marks})", group):
                 tags[tid] = (kind, name)
-        missing = [tid for tid in ids if tid not in tags]
+        absent = set(self.job.get("missing_tags",()))
+        missing = [tid for tid in ids if tid not in tags and tid not in absent]
         for offset in range(0, len(missing), 100):
             group = missing[offset:offset+100]
             data = self._request("tags/ids?ids=" + ",".join(map(str, group)),
@@ -415,6 +432,8 @@ class NHCollector:
                 db.executemany("INSERT OR REPLACE INTO nh_tags VALUES(?,?,?)",
                                ((tid, kind, name) for tid, (kind, name) in found.items()))
             tags.update(found)
+            absent.update(set(group)-found.keys())
+            self.job["missing_tags"] = sorted(absent)[-1000:]
         return tags
 
     def _detail(self, nid):
@@ -429,19 +448,47 @@ class NHCollector:
                 db.execute("INSERT OR REPLACE INTO nh_covers VALUES(?,?)", (nid, url))
         return detail
 
+    def _listing(self, db, page):
+        # Keep only public, validated fields for one interrupted page. Preserve
+        # its observation time and discard it after a newer import or sync.
+        pending = self.job.pop("pending",None)
+        if pending and pending.get("page")==page and 0<=time.time()-pending["at"]<PAGE_LIFETIME:
+            rows,pages = nh_api.listing(pending,page)
+            ids = json.dumps([r["id"] for r in rows])
+            if not db.execute("""SELECT 1 FROM nh_details WHERE id IN (SELECT value FROM json_each(?))
+                    AND (checked_at>? OR updated_at>?) LIMIT 1""",(ids,pending["at"],pending["at"])).fetchone():
+                self.job["reused"] = self.job.get("reused",0)+1
+                self.job["pending"] = pending
+                return rows,pages,pending["at"]
+        raw = self._request(f"galleries?page={page}&per_page={nh_api.PAGE_SIZE}", f"正在读取第 {page} 页…")
+        rows,pages = nh_api.listing(raw,page)
+        observed_at = int(time.time())
+        if [row["id"] for row in rows] == self.job.get("last_ids"):
+            raise SourceError("源站返回了与上页相同的作品，分页可能已变化。请稍后继续。")
+        fields = ("id","english_title","japanese_title","num_pages","tag_ids","num_favorites")
+        public = [{**{k:r[k] for k in fields if k in r},"thumbnail":nh_thumbnail(r.get("thumbnail"))}
+                  for r in rows]
+        self.job["pending"] = dict(page=page,at=observed_at,result=public,num_pages=pages)
+        return public,pages,observed_at
+
     def _page(self, db):
         job = self.job
         page, kind = job["next_page"], job["kind"]
-        raw = self._request(f"galleries?page={page}&per_page={nh_api.PAGE_SIZE}", f"正在读取第 {page} 页…")
-        rows, pages = nh_api.listing(raw, page)
+        rows,pages,observed_at = self._listing(db,page)
         ids = [row["id"] for row in rows]
-        if ids == job.get("last_ids"):
-            raise SourceError("源站返回了与上页相同的作品，分页可能已变化。请稍后继续。")
-        observed_at = int(time.time())
         prior = {row["id"]: row for row in db.execute(
             """SELECT w.id,w.month,w.lang,w.artist,w.circle,d.uploaded,d.favorites,d.status,d.tags,w.pages
                FROM works w LEFT JOIN nh_details d ON d.id=w.id WHERE w.id IN ("""
             + ",".join("?" for _ in ids) + ")", ids)}
+        # Only skip exact repeats from the preceding page. A changed count,
+        # title, cover or tag list must still be recorded at its observation time.
+        fingerprints = {}
+        if kind=="history":
+            previous = job.get("fingerprints",{})
+            fingerprints = {str(r["id"]):hashlib.blake2b(json.dumps(r,sort_keys=True).encode(),
+                                                          digest_size=16).hexdigest() for r in rows}
+            rows = [r for r in rows if r["id"] not in prior or
+                    previous.get(str(r["id"]))!=fingerprints[str(r["id"])]]
         tags = self._tags(db, rows)
         # The public list has no upload time. Only query an unknown page boundary
         # for date-limited scans, leaving the optional per-item pass to the user.
@@ -497,9 +544,10 @@ class NHCollector:
         finished = (page >= pages or (kind == "incremental" and overlap >= 2)
                     or (boundary is not None and boundary < job["started_at"] - (7 if kind == "week" else 30)*DAY))
         progress = dict(job, completed=job["completed"]+1, pages=pages, next_page=page+1,
-                        scanned=job["scanned"]+len(ids), added=job["added"]+added, overlap=overlap,
+                        scanned=job["scanned"]+len(rows), added=job["added"]+added, overlap=overlap,
+                        duplicates=job.get("duplicates",0)+len(ids)-len(rows),
                         observed=job["observed"]+observed, unavailable=job["unavailable"]+int(boundary_unavailable),
-                        last_ids=ids)
+                        last_ids=ids,fingerprints=fingerprints)
         self._progress(f"正在保存第 {page} 页…")
         with self.lock, db:
             self._check()
@@ -570,9 +618,19 @@ class NHCollector:
                 message += f"有 {progress['scanned']-progress['observed']:,} 条未返回收藏数，已有读数保留。"
             progress.update(phase="completed", finished_at=now, message=message)
             progress.pop("last_ids", None)
+            progress.pop("fingerprints",None)
             save(db, "control", control)
         else:
             progress["message"] = "本页已保存，等待下一次请求。" if kind != "dates" else "上传时间已保存，等待下一次请求。"
+        progress.pop("pending",None)
+        interval = self.control.get("interval",DEFAULT_INTERVAL)
+        step = time.monotonic()
+        # Use recent committed work, excluding time spent paused or backing off.
+        duration = max(interval,step-self.step_start-self.retry_wait)
+        sample = (round(duration,3),progress["scanned"]-self.job["scanned"])
+        progress["samples"] = [*progress.get("samples",[])[-11:],sample]
+        progress["sample_interval"] = interval
+        self.step_start,self.retry_wait = step,0
         progress["active_seconds"] = self._elapsed()
         save(db, "job", progress)
         db.commit()

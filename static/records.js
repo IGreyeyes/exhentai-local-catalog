@@ -262,7 +262,11 @@
     $("select-record-page").indeterminate=selectedOnPage>0&&selectedOnPage<pageIds.length;
     $("apply-bulk-state").disabled=loading||actionBusy||!selected.size;
   }
+  function rememberPosition(){history.replaceState({...history.state,recordY:scrollY},"",location.href)}
+  if("scrollRestoration" in history)history.scrollRestoration="manual";
+  addEventListener("pagehide",rememberPosition);
   async function load(page=1,fresh=true,updateHistory=true,paging=false){
+    if(updateHistory)rememberPosition();
     document.dispatchEvent(new Event("catalog:filters-changed"));
     if(fresh){
       if(!tagFields.every(field=>field.commit()))return;
@@ -327,7 +331,10 @@
     recordCategory.set(params.getAll("category"));
     selected.clear();
     for(const [id,key,fallback] of [["record-sort","sort",collection==="failed"?"recorded_desc":"favorites_desc"],["record-source","source",""],["record-age","age","all"],["record-state","state","all"],["record-opened","opened","all"]]){$(id).value=params.get(key)||fallback;if(!$(id).value&&fallback)$(id).value=fallback;}
-    load(Number(params.get("page"))||1,true,false);
+    const y=history.state?.recordY;
+    load(Number(params.get("page"))||1,true,false).then(()=>{
+      if(current&&y!=null)requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:y,behavior:"instant"})));
+    });
   }
   $("records-form").onsubmit=event=>{event.preventDefault();load();};
   recordCategory.onchange=()=>{

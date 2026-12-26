@@ -313,6 +313,22 @@
     const footer=works.querySelector(".saved-card-footer");
     intro.append(cover,info);
     details.body.replaceChildren(intro,count,make("h3","","阅读状态"),states,status,tags,footer);
+    const stamps=make("div","reading-stamps");
+    count.after(stamps);
+    const paired=make("p","paired-reading","当前合并显示最新标记和两站点开次数。解绑后分别显示原记录，合并期间的操作保留在 E/EX。");
+    states.after(paired);
+    function readings(){
+      stamps.replaceChildren();
+      for(const [site,time,available] of [["E/EX",item.favorite_checked_at??item.checked_at,item.gid>0],["N 站",item.native?.checked_at,item.nid]]){
+        if(!available)continue;
+        const stamp=make("div");
+        stamp.append(make("span","",site+" 收藏数采集时间"),make("strong","",time?new Date(time*1000).toLocaleString("zh-CN",{hour12:false}):"暂无读数"));
+        stamps.append(stamp);
+      }
+      paired.hidden=!(item.gid>0&&item.nid);
+    }
+    readings();
+    intro.addEventListener("catalog:edition-changed",()=>{readings();update();mark(card,item)});
     if(window.catalogTrends && item.metadata_available){
       const pane=make("section","inline-trend");
       tags.before(pane);
@@ -372,6 +388,10 @@
       if(item.nid) counts.append(make("b","nh-count","N "+(item.nh_favorites?.toLocaleString()??"—")));
       metrics.children[1].remove();
       if(item.gid<0)metrics.replaceChildren();
+      for(const el of counts.children){
+        const stamp=el.classList.contains("ex-count")?(item.favorite_checked_at??item.checked_at):item.native?.checked_at;
+        el.title=stamp?"采集于 "+new Date(stamp*1000).toLocaleString("zh-CN",{hour12:false}):"暂无收藏数读数";
+      }
       metrics.prepend(counts);
       if(item.gid<0)metrics.append(make("span","native-id","N #"+item.nid));
       const label=item.gid<0?"N 站":item.nid?(item.match_mode==="manual"?"手动绑定":"双站"):item.match_mode==="pending"?"待确认":"E/EX";

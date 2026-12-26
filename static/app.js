@@ -18,7 +18,7 @@ const chooseSite = value => {
   (input || $("search-form").elements.site[0]).checked = true;
   siteNote();
 };
-const changesScope = params => params.has("site") || dualFields.some(k=>params.has(k));
+const changesScope = params => params.has("complete") || params.has("site") || dualFields.some(k=>params.has(k));
 const crossFilter = params => changesScope(params) ||
   ["nh_favorites","nh_favorites_asc","nh_posted","ex_posted","favorites_asc"].includes(params.get("sort"));
 let indexInfo = {};
@@ -43,6 +43,7 @@ function siteNote() {
 }
 function readDual(params) {
   chooseSite(params.get("site") || "ex");
+  $("complete-only").checked=params.get("complete")==="1";
   for (const k of dualFields) $(k).value = params.get(k) || (k==="matching" ? "any" : "");
 }
 async function dashboard() {
@@ -295,6 +296,7 @@ function filters() {
   formCategory.write(params);
   if($("minimum").value)params.set("min_rating",$("minimum").value);
   if ($("include-inactive").checked) params.set("include_inactive", "1");
+  if ($("complete-only").checked) params.set("complete", "1");
   return params;
 }
 window.tagSuggestions.connectBrowser("search", () => {
@@ -339,6 +341,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     renderTags();
   }
   if (!submittedFilters) return;
+  if(updateHistory)rememberPosition();
   searchRequest?.abort();
   const request = new AbortController();
   searchRequest = request;
@@ -379,6 +382,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     params.set("page", String(data.page));
     if (updateHistory) history.pushState(null, "", `/?${params}`);
     saveSearchSession();
+    if (updateHistory && (fresh || data.page===1)) rememberSearch(submittedFilters);
   } catch (error) {
     if (error.name === "AbortError") return;
     responseData = null;
@@ -404,6 +408,7 @@ function renderResults() {
   window.collectorUI?.updateControls();
   const excludedCount=data.exclude_count;
   $("results-summary").textContent = `共 ${number(data.total)} 条匹配记录 · ${(data.elapsed_ms/1000).toFixed(2)} 秒 · ${data.include_inactive ? "包含历史及不可见记录" : "已排除移除、隐藏及旧版本"}${excludedCount?` · 排除 ${number(excludedCount)} 个标签`:""}`;
+  if(submittedFilters?.has("complete"))$("results-summary").textContent+=" · 仅资料完整";
   if (!data.total) {
     const empty = element("div", "empty-state");
     empty.append(element("h3", "", "没有找到符合条件的作品"), element("p", "", "试着调整标签匹配方式、移除标题关键词，或包含历史记录后重新搜索。"));
@@ -464,6 +469,10 @@ $("search-view").onchange=async()=>{
 function resetForm() {
   searchRequest?.abort(); suggestionRequest?.abort(); clearTimeout(suggestionTimer);
   searchRequest = null; tags=[];excludeTags=[];excludeSet=""; responseData=null; submittedFilters=null;
+  for(const field of $("search-advanced").querySelectorAll("input,select")){
+    if(field.type==="checkbox")field.checked=field.defaultChecked;
+    else field.value=field.defaultValue||"";
+  }
   $("search-form").reset();$("sort").value="newest";formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
   $("results").replaceChildren();
   $("results-heading").textContent="资料库概况";
@@ -472,6 +481,105 @@ function resetForm() {
   $("pagination").hidden=true;setBusy(false);
   $("favorite-coverage").hidden=true;
 }
+const filterLibrary=$("filter-library");
+let writingHistory=Promise.resolve(), libraryBusy=false;
+function libraryNote(text,bad=false,el=$("library-note")){
+  el.textContent=text;el.hidden=!text;el.classList.toggle("error",bad);
+}
+async function libraryRequest(payload) {
+  let res,data;
+  try{
+    res=await fetch("/api/search/library",{method:"POST",headers:{"Content-Type":"application/json",
+      "X-Catalog-Token":catalogActionToken},body:JSON.stringify(payload),signal:AbortSignal.timeout(20000)});
+    data=await res.json();
+  }catch{throw Error("连接中断，暂时无法确认结果。请重新打开列表核对。")}
+  if(!res.ok)throw Error(data.error||"未能更新筛选方案。");
+  return data;
+}
+function rememberSearch(params){
+  const query=params.toString();
+  writingHistory=writingHistory.then(()=>libraryRequest({action:"remember",query}))
+    .catch(e=>libraryNote("最近搜索未能确认保存。"+e.message,true,$("library-feedback")));
+}
+function showLibrary(book){
+  $("remember-recent").checked=book.enabled;
+  $("clear-recent").hidden=!book.recent.length;
+  for(const kind of ["saved","recent"]){
+    const list=$(kind+"-filters");
+    list.replaceChildren();
+    if(!book[kind].length)list.append(element("p","",kind==="saved"?"尚未收藏方案。输入名称即可保存当前筛选和排序。":"暂无最近搜索。"));
+    for(const entry of book[kind]){
+      const row=element("div","filter-entry"),run=element("button","apply-preset");
+      const sort=[...$("sort").options].find(opt=>opt.value===entry.sort)?.textContent||"";
+      run.type="button";
+      if(entry.name)run.append(element("strong","",entry.name));
+      run.append(element("span","",entry.summary),element("small","",sort+" · "+new Date(entry.time*1000).toLocaleString("zh-CN")));
+      run.onclick=()=>libraryAction({action:"apply",id:entry.id});
+      const remove=element("button","delete-preset","移除");
+      remove.type="button";remove.setAttribute("aria-label","移除 "+(entry.name||entry.summary));
+      remove.onclick=()=>{
+        if(kind==="saved"&&!confirm("移除方案「"+entry.name+"」？")){libraryNote("已取消移除。");return}
+        libraryAction({action:"remove",id:entry.id},"已移除。");
+      };
+      row.append(run,remove);list.append(row);
+    }
+  }
+}
+async function libraryAction(payload,success="选择一项即可按原条件和排序重新搜索。"){
+  if(libraryBusy)return;
+  libraryBusy=true;filterLibrary.setAttribute("aria-busy","true");
+  libraryNote(({list:"正在读取…",apply:"正在应用筛选…",remove:"正在移除…",clear:"正在清空…"})[payload.action]||"正在保存…");
+  const historySwitch=$("remember-recent");
+  historySwitch.disabled=true;
+  try{
+    await writingHistory;
+    if(payload.action==="save"){
+      const params=filters(),raw=$("tag-input").value.trim(),exclude=$("exclude-tag-input").value.trim();
+      if(raw){
+        const tag=typedTag(raw);
+        if(tag)params.append("tag",tag);else params.set("title",raw);
+      }
+      if(exclude)params.append("exclude_tag",exclude);
+      await bulk.pack(params,catalogActionToken);
+      payload.query=params.toString();
+    }
+    const result=await libraryRequest(payload);
+    if(payload.action==="apply"){
+      filterLibrary.close();
+      rememberPosition();
+      history.pushState(null,"","/?"+result.query);
+      libraryNote("正在按所选条件检索…",false,$("library-feedback"));
+      await restoreURL();
+      libraryNote(responseData?"已应用所选条件和排序。":"本次检索未完成，请检查上方提示。",!responseData,$("library-feedback"));
+      if(responseData)rememberSearch(submittedFilters);
+    }else{
+      showLibrary(result);
+      if(payload.action==="save")$("preset-name").value="";
+      libraryNote(success);
+    }
+  }catch(error){
+    if(payload.action==="history")historySwitch.checked=!payload.enabled;
+    libraryNote(error.message,true);
+  }finally{
+    historySwitch.disabled=false;libraryBusy=false;filterLibrary.removeAttribute("aria-busy");
+  }
+}
+$("open-library").onclick=()=>{filterLibrary.showModal();libraryAction({action:"list"})};
+$("close-library").onclick=()=>filterLibrary.close();
+$("save-filter-form").onsubmit=e=>{
+  e.preventDefault();libraryAction({action:"save",name:$("preset-name").value.trim()},"已收藏当前筛选和排序。");
+};
+$("remember-recent").onchange=e=>libraryAction({action:"history",enabled:e.target.checked},
+  e.target.checked?"已开启最近搜索。":"已停止记录新搜索，已有条目保留。");
+$("clear-recent").onclick=()=>{
+  if(confirm("清空最近搜索？收藏的方案会保留。"))libraryAction({action:"clear"},"已清空最近搜索。");
+  else libraryNote("已取消清空。");
+};
+function rememberPosition(){
+  history.replaceState({...history.state,catalogY:scrollY},"",location.href);
+}
+if("scrollRestoration" in history)history.scrollRestoration="manual";
+addEventListener("pagehide",rememberPosition);
 const searchSessionKey = "catalog-search-session-v1";
 function readSearchSession() {
   try { return JSON.parse(sessionStorage.getItem(searchSessionKey)) || null; }
@@ -509,8 +617,9 @@ function searchQueryKey(query) {
 addEventListener("pagehide", saveSearchSession);
 document.addEventListener("visibilitychange",()=>{if(document.hidden)saveSearchSession();});
 $("tag-mode").onchange=()=>{window.collectorUI?.invalidatePreview();window.collectorUI?.updateControls();};
-$("reset-filters").onclick = () => {resetForm();history.pushState(null,"","/");saveSearchSession();};
+$("reset-filters").onclick = () => {rememberPosition();resetForm();libraryNote("",false,$("library-feedback"));history.pushState(null,"","/");saveSearchSession();};
 async function restoreURL(restoreSaved = false) {
+  const targetY=history.state?.catalogY;
   const saved = restoreSaved ? readSearchSession() : null;
   if (!location.search && saved?.query) history.replaceState(null,"",`/?${saved.query}${location.hash}`);
   const useSaved = saved && searchQueryKey(location.search) === searchQueryKey(saved.query);
@@ -531,12 +640,11 @@ async function restoreURL(restoreSaved = false) {
   renderTags();
   document.dispatchEvent(new Event("catalog:filters-changed"));
   if(tags.length||$("title-input").value||crossFilter(params)) await search(Number(params.get("page"))||1,true,false);
-  if (useSaved) {
-    restoreSearchDraft(saved.draft);
-    requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(saved.scroll)||0,behavior:"instant"})));
-  }
+  if(useSaved)restoreSearchDraft(saved.draft);
+  const y=targetY??(useSaved?saved.scroll:null);
+  if(y!=null&&!location.hash)requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(y)||0,behavior:"instant"})));
 }
-window.addEventListener("popstate",()=>{if(!location.hash)restoreURL()});
+window.addEventListener("popstate",()=>{if(!location.hash){filterLibrary.close();restoreURL()}});
 $("sort").onchange=()=>{
   if(submittedFilters){
     submittedFilters.set("sort",$("sort").value);

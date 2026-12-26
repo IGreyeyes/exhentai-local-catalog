@@ -73,7 +73,7 @@
     target.replaceChildren(head,...rows);
   }
   let rankRequest;
-  async function loadBoard(){
+  async function loadBoard(refresh=false){
     const recent=page==="trends";
     const board=recent?"recent":document.querySelector(".rank-tabs [aria-pressed=true]").dataset.board;
     const site=recent?$("recent-site").value:$("rank-site").value;
@@ -97,7 +97,7 @@
     target.replaceChildren();
     note(status,"正在计算全库排名…");
     try{
-      const data=await get("/api/ranking?"+new URLSearchParams({board,site,days,limit}),request.signal);
+      const data=await get("/api/ranking?"+new URLSearchParams({board,site,days,limit,...(refresh===true?{refresh:1}:{})}),request.signal);
       if(request.signal.aborted)return;
       if(data.items.length){
         list(target,data);
@@ -123,7 +123,7 @@
       if([...input.options].some(o=>o.value===params.get(key)))input.value=params.get(key);
       input.onchange=loadBoard;
     }
-    $("refresh-ranking").onclick=loadBoard;
+    $("refresh-ranking").onclick=()=>loadBoard(true);
     select([...choices].find(b=>b.dataset.board===params.get("board")&&(!b.dataset.site||b.dataset.site===$("rank-site").value))||choices[0]);
   }
   if(page==="trends"){
@@ -159,6 +159,7 @@
   let pageNo=1,revision=0,timer,wasBusy=false,indexAction=false,loaded=false;
   function renderIndex(state){
     const bar=$("index-bar");
+    $("update-index").textContent=state.resumable?"继续建索引":"更新匹配";
     $("update-index").disabled=$("rebuild-index").disabled=state.busy||!state.nh_total;
     $("stop-index").hidden=!state.busy;$("stop-index").disabled=state.phase==="cancelling";
     bar.hidden=!state.busy;
@@ -204,6 +205,73 @@
   $("update-index").onclick=()=>update("update");
   $("rebuild-index").onclick=()=>update("rebuild");
   $("stop-index").onclick=()=>update("cancel");
+  const selection=new Map(),decisionNote=$("decision-note");
+  let saving=false;
+  function showCount(){
+    $("confirm-selection").textContent="确认所选（"+selection.size+"）";
+    $("confirm-selection").disabled=$("clear-selection").disabled=saving||!selection.size;
+  }
+  function selectPair(box,gid,nid,check){
+    if(check.checked){
+      for(const other of box.querySelectorAll(".pick-version"))other.checked=other===check;
+      selection.set(gid,nid);
+    }else selection.delete(gid);
+    showCount();
+  }
+  function clearSelection(){
+    selection.clear();
+    for(const el of document.querySelectorAll(".pick-version"))el.checked=false;
+    showCount();
+  }
+  $("clear-selection").onclick=()=>{clearSelection();note(decisionNote,"已取消本页选择。")};
+  async function decisions(message,operation){
+    if(saving)return;
+    saving=true;showCount();note(decisionNote,message);
+    $("match-items").inert=true;
+    for(const id of ["export-decisions","import-decisions"])$(id).disabled=true;
+    try{await operation()}catch(e){failure(decisionNote,e)}
+    finally{
+      saving=false;showCount();$("match-items").inert=false;
+      for(const id of ["export-decisions","import-decisions"])$(id).disabled=false;
+    }
+  }
+  async function commit(data,message){
+    const result=await post("/api/cross/decisions",data);
+    note(decisionNote,message(result)+(result.notice?" "+result.notice:""));
+    await loadMatches(pageNo);
+    poll();
+  }
+  $("confirm-selection").onclick=()=>{
+    const pairs=[...selection];
+    if(!pairs.length)return;
+    if(!confirm("确认这 "+pairs.length+" 对为同一版本？绑定后显示较新的阅读状态，并合计点开次数。")){
+      note(decisionNote,"已取消批量确认，所选版本仍保留。");return;
+    }
+    decisions("正在核对并保存所选版本…",()=>commit({action:"confirm",pairs},
+      result=>"已确认 "+result.added+" 对作品。解除绑定后可分别查看原有阅读记录。"));
+  };
+  $("export-decisions").onclick=()=>decisions("正在导出个人绑定…",async()=>{
+    const status=await get("/api/status");
+    const result=await window.catalogSaveAttachment("/api/cross/export","personal.ehlinks.json",status.action_token);
+    note(decisionNote,result.cancelled?"已取消导出。":"已导出 "+fmt(Number(result.record_count))+" 条个人选择。"+window.catalogExportLocation());
+  });
+  const file=$("decision-file");
+  $("import-decisions").onclick=()=>{file.value="";note(decisionNote,"请选择个人绑定 JSON 文件。");file.click()};
+  file.oncancel=()=>note(decisionNote,"已取消导入。");
+  file.onchange=()=>decisions("正在检查个人绑定文件…",async()=>{
+    const source=file.files[0];
+    if(!source){note(decisionNote,"已取消导入。");return}
+    if(source.size>16*1024*1024)throw Error("文件超过 16 MiB，请使用完整备份迁移。");
+    let data;
+    try{data=JSON.parse(await source.text())}catch{throw Error("无法读取文件，请使用导出的个人绑定 JSON。")}
+    if(data?.format!=="ExCatalog.links"||!Array.isArray(data.bindings)||!Array.isArray(data.rejected))
+      throw Error("请选择本程序导出的个人绑定 JSON 文件。");
+    if(!confirm("合并 "+fmt(data.bindings.length)+" 条绑定或仅搜索设置、"+fmt(data.rejected.length)+" 条否决记录？遇到冲突会取消整批导入。")){
+      note(decisionNote,"已取消导入，个人选择未改变。");return;
+    }
+    note(decisionNote,"正在核对冲突并导入…");
+    await commit({action:"import",data},r=>"导入完成，新增 "+r.added+" 条绑定或仅搜索设置、"+r.rejected+" 条否决。重复项已跳过。");
+  });
   function matchRow(item){
     const box=create("article","match-row"),head=create("div","match-head"),info=create("div","edition-info");
     const label=create("span","match-status",item.reason||"未匹配");
@@ -223,6 +291,10 @@
         const result=await post("/api/nh/bind",{gid:item.gid,id});
         label.textContent=result.id===0?"已设为仅搜索":result.id?"手动绑定 #"+result.id:"已恢复自动";
         for(const b of candidates.querySelectorAll("button"))b.setAttribute("aria-pressed",String(Number(b.value)===result.id));
+        if(selection.has(item.gid)){
+          selection.delete(item.gid);showCount();
+        }
+        for(const el of box.querySelectorAll(".pick-label,.reject-version"))el.remove();
         input.value="";
         note(feedback,result.notice||(result.id===0?"已取消直达，作品不再合并。":result.id?"已保存 N 站编号 "+result.id+"。":"已移除个人设置，恢复自动匹配。"));
         poll();
@@ -233,11 +305,37 @@
       const row=create("div","candidate"),data=create("div");
       data.append(link("N #"+other.id+" · "+(other.title||other.jp)+" ↗","https://nhentai.net/g/"+other.id+"/",true),
         create("p","",[fmt(other.pages)+" 页",other.lang,other.artist,other.circle,"收藏 "+fmt(other.favorites)].filter(Boolean).join(" · ")));
-      const pick=create("button","button secondary","确认版本");
-      pick.type="button";pick.value=other.id;
-      pick.setAttribute("aria-pressed",String(item.nid===other.id));
-      pick.onclick=()=>change(other.id);
-      row.append(data,pick);candidates.append(row);
+      const proof=create("p","proof");
+      const confidence=create("span","confidence",other.confidence==="需核对"?"需核对":"可信度"+other.confidence);
+      if(other.confidence==="高")confidence.classList.add("high");
+      proof.append(confidence,other.evidence.join(" · "));data.append(proof);
+      const actions=create("div","candidate-actions");
+      if(!other.rejected){
+        if(!item.nid&&item.override==null){
+          const label=create("label","pick-label"),check=create("input","pick-version");
+          check.type="checkbox";check.setAttribute("aria-label","勾选 E/EX "+item.gid+" 与 N "+other.id);
+          check.onchange=()=>selectPair(box,item.gid,other.id,check);
+          label.append(check,"勾选");actions.append(label);
+        }
+        const pick=create("button","button secondary","确认版本");
+        pick.type="button";pick.value=other.id;
+        pick.setAttribute("aria-pressed",String(item.nid===other.id));
+        pick.onclick=()=>change(other.id);actions.append(pick);
+      }
+      if(other.rejected||item.override==null){
+        const undo=other.rejected,reject=create("button","quiet-button reject-version",undo?"撤销否决":"否决");
+        reject.type="button";
+        reject.onclick=()=>{
+          if(!undo&&item.nid===other.id&&!confirm("否决这对匹配并恢复各自的阅读记录？")){
+            note(feedback,"已取消否决。");return;
+          }
+          decisions(undo?"正在恢复候选…":"正在保存否决记录…",()=>commit({
+            action:undo?"restore":"reject",pairs:[[item.gid,other.id]]
+          },()=>(undo?"已撤销否决":"已否决")+" · E/EX #"+item.gid+" 与 N #"+other.id+"。"));
+        };
+        actions.append(reject);
+      }
+      row.append(data,actions);candidates.append(row);
     }
     const bind=create("button","button secondary","绑定");
     controls.onsubmit=e=>{e.preventDefault();change(Number(input.value))};
@@ -257,7 +355,7 @@
     try{
       const data=await get("/api/cross/matches?"+query);
       if(seq!==revision)return;
-      pageNo=data.page;
+      clearSelection();pageNo=data.page;
       $("match-items").replaceChildren(...data.items.map(matchRow));
       note($("match-note"),data.total?"共 "+fmt(data.total)+" 部作品":"当前筛选没有作品。可选「全部 E/EX 作品」按编号手动绑定。");
       $("match-pages").hidden=data.pages<=1;

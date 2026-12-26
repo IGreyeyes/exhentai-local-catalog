@@ -6,25 +6,40 @@ import re
 import sqlite3
 import threading
 import time
-import zlib
+from functools import lru_cache
+from itertools import groupby
+from operator import itemgetter
 
-from nh_catalog import match, normalize
+from edition_match import evaluate, lookup_key as title_key
+from nh_catalog import normalize
 from translations import NAMESPACE_NAMES
 
+
+INDEX_VERSION = "2"
+BATCH = 10000
 
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS editions(gid INTEGER PRIMARY KEY, en INTEGER, jp INTEGER);
     CREATE TABLE IF NOT EXISTS native(id INTEGER PRIMARY KEY, en INTEGER, jp INTEGER,
-        signature BLOB, category TEXT, available INTEGER);
+        signature BLOB, category TEXT, available INTEGER, terms TEXT);
     CREATE TABLE IF NOT EXISTS terms(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
-    CREATE TABLE IF NOT EXISTS postings(id INTEGER, term INTEGER, PRIMARY KEY(id,term)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS postings(id INTEGER, term INTEGER, PRIMARY KEY(term,id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS pairs(gid INTEGER PRIMARY KEY, nid INTEGER, reason TEXT,
         candidates TEXT, proof TEXT);
     CREATE INDEX IF NOT EXISTS pair_n ON pairs(nid);
     CREATE TABLE IF NOT EXISTS manual(gid INTEGER PRIMARY KEY, nid INTEGER);
     CREATE INDEX IF NOT EXISTS manual_n ON manual(nid);
     CREATE TABLE IF NOT EXISTS links(gid INTEGER PRIMARY KEY, nid INTEGER UNIQUE, mode TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS rejected(gid INTEGER, nid INTEGER, PRIMARY KEY(gid,nid)) WITHOUT ROWID;
+    CREATE VIEW IF NOT EXISTS dismissed AS
+        SELECT DISTINCT r.gid FROM rejected r JOIN pairs p ON p.gid=r.gid WHERE NOT EXISTS (
+            SELECT 1 FROM json_each(p.candidates) j WHERE NOT EXISTS (
+                SELECT 1 FROM rejected x WHERE x.gid=r.gid AND x.nid=j.value));
+    CREATE VIEW IF NOT EXISTS pending AS SELECT p.* FROM pairs p
+        WHERE p.gid NOT IN (SELECT gid FROM links)
+          AND p.gid NOT IN (SELECT gid FROM manual)
+          AND p.gid NOT IN (SELECT gid FROM dismissed);
     CREATE TEMP TABLE dirty(gid INTEGER PRIMARY KEY);
     CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY);
     CREATE TEMP TABLE keys(k INTEGER PRIMARY KEY);
@@ -34,18 +49,11 @@ INDEXES = (
     "CREATE INDEX IF NOT EXISTS e_jp ON editions(jp) WHERE jp IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS n_en ON native(en) WHERE en IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS n_jp ON native(jp) WHERE jp IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS tag_postings ON postings(term,id)",
 )
 
 
-def title_key(title, pages):
-    # Only a candidate lookup. The matcher always checks the original strings.
-    return zlib.crc32(title.encode(), int(pages)) if title and pages else None
-
-
 def signature(values):
-    return hashlib.blake2b(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode(),
-                           digest_size=16).digest()
+    return hashlib.blake2b(repr(values).encode(), digest_size=16).digest()
 
 
 def tags_for(tags, language, artist, circle):
@@ -58,6 +66,11 @@ def tags_for(tags, language, artist, circle):
                    for value in values if isinstance(value, str) and value.strip()})
 
 
+@lru_cache(maxsize=4096)
+def _tag_tuple(raw):
+    return tuple(sorted(json.loads(raw)))
+
+
 def manual_links(store):
     with store.connection() as db:
         return {int(key[8:]): int(value) for key, value in db.execute(
@@ -65,8 +78,20 @@ def manual_links(store):
             if re.fullmatch(r"[1-9]\d{0,17}", key[8:]) and re.fullmatch(r"\d{1,12}", value)}
 
 
-def reconcile(db, manual, *, all_rows=False):
+def rejected_links(store):
+    with store.connection() as db:
+        return {(int(gid), int(nid)) for key, in db.execute(
+            "SELECT key FROM app_settings WHERE key GLOB 'nh_reject:*'")
+            for gid, nid in re.findall(r"^nh_reject:([1-9]\d{0,17}):([1-9]\d{0,11})$", key)}
+
+
+def reconcile(db, manual, rejected, *, all_rows=False):
     """Resolve both directions. Never pick an arbitrary winner in a many-to-one match."""
+    old = set(db.execute("SELECT gid,nid FROM rejected"))
+    if old != rejected:
+        db.executemany("INSERT OR IGNORE INTO affected VALUES(?)", ((n,) for _, n in old ^ rejected))
+        db.execute("DELETE FROM rejected")
+        db.executemany("INSERT INTO rejected VALUES(?,?)", rejected)
     before = dict(db.execute("SELECT gid,nid FROM manual"))
     if before != manual:
         changed = {gid for gid in before.keys() | manual.keys() if before.get(gid) != manual.get(gid)}
@@ -91,17 +116,21 @@ def reconcile(db, manual, *, all_rows=False):
         WHERE p.nid IS NOT NULL {scope}
         AND NOT EXISTS(SELECT 1 FROM manual m WHERE m.gid=p.gid)
         AND NOT EXISTS(SELECT 1 FROM manual m WHERE m.nid=p.nid)
-        GROUP BY p.nid HAVING COUNT(*)=1""")
+        AND NOT EXISTS(SELECT 1 FROM rejected r WHERE r.gid=p.gid AND r.nid=p.nid)
+        GROUP BY p.nid HAVING COUNT(*)=1 AND min(p.reason)='自动匹配'""")
 
 
-def _stats(db):
-    total, auto = db.execute("SELECT count(*),count(*) FILTER(WHERE mode='auto') FROM links").fetchone()
-    pending = db.execute("""SELECT count(*) FROM pairs p WHERE NOT EXISTS
-        (SELECT 1 FROM links l WHERE l.gid=p.gid) AND NOT EXISTS
-        (SELECT 1 FROM manual m WHERE m.gid=p.gid)""").fetchone()[0]
-    return dict(matched=total, automatic=auto, manual=total-auto, pending=pending,
-                ex=db.execute("SELECT count(*) FROM editions").fetchone()[0],
-                nh=db.execute("SELECT count(*) FROM native").fetchone()[0])
+def _stats(db, sizes=None):
+    total = db.execute("SELECT count(*) FROM links").fetchone()[0]
+    manual = db.execute("SELECT count(*) FROM manual m CROSS JOIN links l ON l.gid=m.gid").fetchone()[0]
+    auto = total - manual
+    pending = db.execute("""SELECT (SELECT count(*) FROM pairs) - ?
+        - (SELECT count(*) FROM manual m CROSS JOIN pairs p ON p.gid=m.gid)
+        - (SELECT count(*) FROM dismissed WHERE gid NOT IN (SELECT gid FROM manual))""", (auto,)).fetchone()[0]
+    if sizes is None:
+        sizes = (db.execute("SELECT count(*) FROM editions").fetchone()[0],
+                 db.execute("SELECT count(*) FROM native").fetchone()[0])
+    return dict(matched=total, automatic=auto, manual=manual, pending=pending, ex=sizes[0], nh=sizes[1])
 
 
 class IndexCancelled(Exception):
@@ -112,11 +141,14 @@ class CrossIndex:
     def __init__(self, catalog, index):
         self.catalog, self.index = catalog, index
         self.path = index.path.with_name("cross-index.sqlite3")
+        self.stage = self.path.with_name("cross-index.build.sqlite3")
         self.cancel = threading.Event()
         self.lock = threading.RLock()
         self.thread = None
         self.monitor = None
         self.last_page = None
+        self.search_cache = {}
+        self.rank_cache = {}
         self.revision = 0
         self.closed = False
         self.requested = False
@@ -150,7 +182,8 @@ class CrossIndex:
         try:
             with closing(sqlite3.connect(self.path)) as db:
                 meta = dict(db.execute("SELECT key,value FROM meta"))
-                if meta.get("e") == self._stamp() and meta.get("n") == self._generation():
+                if (meta.get("format") == INDEX_VERSION and meta.get("e") == self._stamp()
+                        and meta.get("n") == self._generation()):
                     self._ready(db, meta)
         except (sqlite3.Error, OSError, ValueError, KeyError):
             self.state["message"] = "需要重新核对跨站索引。"
@@ -184,7 +217,8 @@ class CrossIndex:
             self.cancel.clear()
             self.requested = False
             self.index.indexing = True
-            self.state.update(busy=True, phase="running", message="正在检查目录变化…", done=0, total=0)
+            self.state.update(busy=True, phase="running", message="正在检查目录变化…",
+                              done=0, total=0, resumed=False, resumable=False)
             self.thread = threading.Thread(target=self._run, args=(rebuild,), daemon=True, name="cross-index")
             self.thread.start()
             return self.status()
@@ -209,15 +243,33 @@ class CrossIndex:
             self.monitor.close()
             self.monitor = None
         self.last_page = None
+        self.search_cache.clear()
+        self.rank_cache.clear()
 
-    def version(self):
-        # Keep only a read-only watcher on the personal database. data_version
-        # covers its WAL as well as writes by the collector and subscription.
+    def _monitor(self):
         if self.monitor is None:
             path = self.catalog.favorites.path
-            self.monitor = sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,check_same_thread=False)
+            self.monitor = sqlite3.connect(path.as_uri()+"?mode=rw",uri=True,check_same_thread=False)
+        return self.monitor
+
+    @contextmanager
+    def preferences(self):
+        with self.lock, self._monitor() as db:
+            yield db
+
+    def version(self):
+        # data_version covers the WAL and other writers, including collection,
+        # marks and subscriptions. Search history alone has no effect on results.
+        self._monitor()
         edited = self.monitor.execute("PRAGMA data_version").fetchone()[0]
-        return self.revision, edited, self.index.revision
+        def stamp(path):
+            try:
+                return path.stat().st_mtime_ns
+            except FileNotFoundError:
+                return 0
+        native = self.index.path
+        return (self.revision, edited, self.index.revision, stamp(native),
+                stamp(native.with_name(native.name + "-wal")))
 
     def _progress(self, message, done=0, total=0):
         if self.cancel.is_set():
@@ -239,6 +291,9 @@ class CrossIndex:
 
     def _ready(self, db, meta):
         self.revision += 1
+        self.search_cache.clear()
+        self.rank_cache.clear()
+        self.last_page = None
         self.orders = None
         self.tags = {r[0] for r in db.execute("SELECT name FROM terms")}
         namespaces = {tag.partition(":")[0] for tag in self.tags}
@@ -247,183 +302,263 @@ class CrossIndex:
         self.state.update(**json.loads(meta["stats"]), ready=True, updated=int(meta["updated"]),
                           message="索引已就绪。", phase="done", done=0, total=0)
 
+    @staticmethod
+    def _save(db, **values):
+        db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)",
+                       ((k, str(v)) for k, v in values.items()))
+        db.commit()
+
     def _run(self, rebuild):
+        building = rebuild or not self.state["ready"] or self.stage.is_file()
         try:
-            with closing(sqlite3.connect(self.path, timeout=20)) as db, db:
-                db.execute("PRAGMA journal_mode=WAL")
+            if rebuild:
+                self.stage.unlink(missing_ok=True)
+            stamp, generation = self._stamp(), self._generation()
+            if not building:
+                with closing(sqlite3.connect(self.path)) as current:
+                    live = dict(current.execute("SELECT key,value FROM meta"))
+                building = live.get("e") != stamp or live.get("n") != generation
+            target = self.stage if building else self.path
+            if building and self.stage.exists():
+                try:
+                    with closing(sqlite3.connect(self.stage)) as db:
+                        saved = dict(db.execute("SELECT key,value FROM meta"))
+                    resume = (saved.get("format") == INDEX_VERSION and saved.get("e") == stamp
+                              and saved.get("n") == generation)
+                except sqlite3.Error:
+                    resume = False
+                if resume:
+                    self.state.update(resumed=True, message="正在从已保存的进度继续…")
+                else:
+                    self.stage.unlink()
+            with closing(sqlite3.connect(target.as_uri(), uri=True, timeout=20)) as db, db:
                 db.execute("PRAGMA cache_size=-65536")
+                db.execute("PRAGMA temp_store=MEMORY")
+                db.execute("PRAGMA synchronous=NORMAL")
                 db.executescript(SCHEMA)
                 db.set_progress_handler(lambda: int(self.cancel.is_set()), 10000)
-                count = self._update(db, rebuild)
-                with self.lock:
-                    self._progress("正在保存匹配关系…")
-                    reconcile(db, manual_links(self.catalog.favorites), all_rows=rebuild or not self.state["ready"])
-                    summary = json.dumps(_stats(db))
-                    db.execute("INSERT OR REPLACE INTO meta VALUES('stats',?)", (summary,))
-                    db.execute("INSERT OR REPLACE INTO meta VALUES('updated',?)", (str(int(time.time())),))
-                    db.commit()
-                    self._ready(db, dict(db.execute("SELECT key,value FROM meta")))
-                    self.state.update(rechecked=count, message=f"索引已更新，本次核对 {count:,} 部候选作品。")
+                count, sizes = self._update(db, building, stamp, generation)
+                self._progress("正在保存匹配关系…")
+                store = self.catalog.favorites
+                reconcile(db, manual_links(store), rejected_links(store), all_rows=building)
+                self._progress("正在核对索引统计…")
+                self._save(db, stats=json.dumps(_stats(db, sizes)), updated=int(time.time()))
+                meta = dict(db.execute("SELECT key,value FROM meta"))
+            with self.lock:
+                if building:
+                    self._progress("正在启用已完成的索引…")
+                    if stamp != self._stamp() or generation != self._generation():
+                        self.request()
+                        raise ValueError("目录已更换")
+                    # The old database remains usable until the new one commits.
+                    self.stage.replace(self.path)
+                with closing(sqlite3.connect(self.path)) as db:
+                    self._ready(db, meta)
+                prefix = "已续建索引" if self.state["resumed"] else "索引已更新"
+                self.state.update(rechecked=count, message=f"{prefix}，本次核对 {count:,} 部候选作品。")
         except (IndexCancelled, sqlite3.Error, OSError, ValueError, TypeError, KeyError):
             cancelled = self.cancel.is_set()
+            resumable = building and self.stage.is_file()
+            message = ("已取消，保留上次完整索引。" if cancelled else
+                       "索引更新未完成，请检查目录、磁盘空间和写入权限后重试。")
+            if resumable:
+                message += " 已保留进度，继续时将核对目录并从断点恢复。"
             self.state.update(phase="cancelled" if cancelled else "error",
-                              message="已取消，保留上次完整索引。" if cancelled else
-                              "索引更新未完成，请检查目录、磁盘空间和写入权限后重试。")
+                              message=message, resumable=resumable)
         finally:
             self.state["busy"] = False
             self.index.indexing = False
 
-    def _update(self, db, rebuild):
-        meta = dict(db.execute("SELECT key,value FROM meta"))
-        stamp, generation = self._stamp(), self._generation()
-        full_n = rebuild or meta.get("n") != generation
-        full_e = rebuild or meta.get("e") != stamp
-        db.execute("BEGIN")
-        if rebuild:
-            for table in ("editions", "native", "terms", "postings", "pairs"):
-                db.execute("DELETE FROM " + table)
+    def _update(self, db, building, stamp, generation):
         with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True, timeout=20)) as n, \
              closing(sqlite3.connect(self.catalog.path.as_uri()+"?mode=ro", uri=True)) as e:
-            # E is immutable until maintenance swaps the file. Keep its page
-            # cache across edition probes instead of reopening a snapshot per row.
-            e.execute("BEGIN")
+            meta = dict(db.execute("SELECT key,value FROM meta"))
             cursor = n.execute("SELECT coalesce(max(seq),0) FROM nh_dirty").fetchone()[0]
-            if cursor < int(meta.get("seq",0)):
-                full_n = True
-            self._native(db, n, full_n, int(meta.get("seq", 0)), cursor)
-            if full_e:
-                self._editions(db, e)
-            for sql in INDEXES:
-                self._progress("正在整理标题与标签索引…")
-                db.execute(sql)
-            if full_e:
-                # The read-only E catalog was replaced. Compare its edition details
-                # only for rows with possible counterparts, including tag changes.
-                for column in ("en", "jp"):
-                    db.execute(f"""INSERT OR IGNORE INTO dirty SELECT e.gid FROM native n
-                        CROSS JOIN editions e ON e.{column}=n.{column} WHERE n.{column} IS NOT NULL""")
-                db.execute("INSERT OR IGNORE INTO dirty SELECT gid FROM pairs")
+            if not meta:
+                self._save(db, format=INDEX_VERSION, e=stamp, n=generation, seq=cursor)
+            seq = int(meta.get("seq", cursor))
+            if cursor < seq or (not building and (meta["e"] != stamp or meta["n"] != generation)):
+                self.state["ready"] = False
+                self.request()
+                if building:
+                    self._save(db, format="stale")
+                raise ValueError("需要重新建立索引")
+            db.execute("BEGIN")
+            delta = 0
+            if not building or not meta.get("native_done"):
+                delta = self._native(db, n, building, seq, cursor, meta)
+            if building:
+                if not meta.get("editions_done"):
+                    self._editions(db, e, meta)
+                for sql in INDEXES:
+                    self._progress("正在整理标题索引…")
+                    db.execute(sql)
+                    db.commit()
             else:
-                for column in ("en", "jp"):
+                for column in ("en","jp"):
                     db.execute(f"""INSERT OR IGNORE INTO dirty SELECT gid FROM editions
                         WHERE {column} IN (SELECT k FROM keys)""")
-            count = self._compare(db, e, n)
-        db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)",
-                       (("e", stamp), ("n", generation), ("seq", str(cursor))))
-        return count
+            count = self._compare(db, building, int(meta.get("compared",0)) if building else 0)
+            if not building:
+                db.execute("INSERT OR REPLACE INTO meta VALUES('seq',?)", (str(cursor),))
+            elif n.execute("SELECT coalesce(max(seq),0) FROM nh_dirty").fetchone()[0] > seq:
+                # The collector may have advanced while a full build was paused.
+                self.request()
+        return count, None if building else (self.state["ex"],self.state["nh"] + delta)
 
-    def _native(self, db, n, full, seq, end):
-        if not full and end <= seq:
-            return
+    def _native(self, db, n, building, seq, end, meta):
+        if not building and end <= seq:
+            return 0
+        delta = 0
         terms = dict(db.execute("SELECT name,id FROM terms"))
-        if full:
-            db.execute("CREATE TEMP TABLE seen(id INTEGER PRIMARY KEY)")
-        last, done = 0, 0
+
+        @lru_cache(maxsize=2048)
+        def term_list(raw, lang, artist, circle):
+            ids, category = [], ""
+            for tag in tags_for(raw, lang, artist, circle):
+                if tag not in terms:
+                    terms[tag] = db.execute("INSERT INTO terms(name) VALUES(?)", (tag,)).lastrowid
+                ids.append(str(terms[tag]))
+                if tag.startswith("category:"):
+                    category = tag[9:]
+            return "[" + ",".join(ids) + "]", category
+
+        last = int(meta.get("last_n",0)) if building else seq
+        done = int(meta.get("done_n",0)) if building else 0
+        source = "works w" if building else "nh_dirty z LEFT JOIN works w ON w.id=z.id"
+        order, key = ("w.id", "w.id") if building else ("z.seq", "z.id")
+        condition = "w.id>?" if building else "z.seq>? AND z.seq<=?"
         while True:
-            # Finish each small read before computing tag indexes. A multi-minute
-            # read transaction here would stall the API collector on Windows.
-            source = ("works w" if full else
-                      "nh_dirty z LEFT JOIN works w ON w.id=z.id")
-            condition = "w.id>?" if full else "z.seq>? AND z.seq<=?"
-            order = "w.id" if full else "z.seq"
-            id_col = "w.id" if full else "z.id"
-            rows = n.execute(f"""SELECT {order},{id_col},w.title,w.jp,w.pages,w.lang,w.artist,w.circle,
+            rows = n.execute(f"""SELECT {order},{key},w.title,w.jp,w.pages,w.lang,w.artist,w.circle,
                       d.tags,d.status FROM {source} LEFT JOIN nh_details d ON d.id=w.id
-                      WHERE {condition} ORDER BY {order} LIMIT 1500""",
-                      (last,) if full else (max(seq,last),end)).fetchall()
+                      WHERE {condition} ORDER BY {order} LIMIT ?""",
+                      (last,BATCH) if building else (last,end,BATCH)).fetchall()
             if not rows:
                 break
+            self._progress("正在索引 N 站作品与标签…", done, self.index.info["total"] if building else 0)
+            batch = []
+            for _, nid, en, jp, pages, lang, artist, circle, raw, status in rows:
+                sig = signature((en,jp,pages,lang,artist,circle,raw,status == "unavailable"))
+                keys = (title_key(en,pages),title_key(jp,pages))
+                if not building:
+                    previous = db.execute("SELECT en,jp,signature,terms FROM native WHERE id=?", (nid,)).fetchone()
+                    if previous and previous[2] == sig:
+                        continue
+                    db.execute("INSERT OR IGNORE INTO affected VALUES(?)", (nid,))
+                    if previous:
+                        self._keys(db, previous[:2])
+                        db.execute("DELETE FROM postings WHERE id=? AND term IN (SELECT value FROM json_each(?))",
+                                   (nid, previous[3]))
+                    if en is None and jp is None:
+                        delta -= int(bool(previous))
+                        db.execute("DELETE FROM native WHERE id=?", (nid,))
+                        continue
+                    delta += int(not previous)
+                    self._keys(db, keys)
+                ids, category = term_list(raw,lang,artist,circle)
+                batch.append((nid, *keys, sig, category, int(status != "unavailable"), ids))
+            db.executemany("INSERT OR REPLACE INTO native VALUES(?,?,?,?,?,?,?)", batch)
+            if building:
+                db.execute("""INSERT INTO postings SELECT n.id,j.value
+                    FROM native n,json_each(n.terms) j WHERE n.id>?""", (last,))
+            else:
+                db.executemany("INSERT INTO postings SELECT ?,value FROM json_each(?)",
+                               ((row[0],row[-1]) for row in batch))
             last = rows[-1][0]
             done += len(rows)
-            self._progress("正在索引 N 站作品与标签…", done, self.index.info["total"] if full else 0)
-            if full:
-                db.executemany("INSERT INTO seen VALUES(?)", ((r[1],) for r in rows))
-            postings = []
-            for _, nid, en, jp, pages, lang, artist, circle, raw, status in rows:
-                previous = db.execute("SELECT en,jp,signature FROM native WHERE id=?", (nid,)).fetchone()
-                sig = signature((en,jp,pages,lang,artist,circle,raw,status == "unavailable"))
-                if previous and previous[2] == sig:
-                    continue
-                db.execute("INSERT OR IGNORE INTO affected VALUES(?)", (nid,))
-                if previous:
-                    self._keys(db, previous[:2])
-                    db.execute("DELETE FROM postings WHERE id=?", (nid,))
-                if en is None and jp is None:
-                    db.execute("DELETE FROM native WHERE id=?", (nid,))
-                    continue
-                keys = (title_key(en,pages),title_key(jp,pages))
-                self._keys(db, keys)
-                labels = tags_for(raw,lang,artist,circle)
-                category = next((s[9:] for s in labels if s.startswith("category:")), "")
-                db.execute("INSERT OR REPLACE INTO native VALUES(?,?,?,?,?,?)",
-                           (nid, *keys, sig, category, int(status != "unavailable")))
-                for tag in labels:
-                    if tag not in terms:
-                        terms[tag] = db.execute("INSERT INTO terms(name) VALUES(?)", (tag,)).lastrowid
-                    postings.append((nid, terms[tag]))
-            db.executemany("INSERT INTO postings VALUES(?,?)", postings)
-        if full:
-            for column in ("en","jp"):
-                db.execute(f"""INSERT OR IGNORE INTO keys SELECT {column} FROM native
-                    WHERE {column} IS NOT NULL AND id NOT IN (SELECT id FROM seen)""")
-            db.execute("DELETE FROM postings WHERE id IN (SELECT id FROM native WHERE id NOT IN (SELECT id FROM seen))")
-            db.execute("DELETE FROM native WHERE id NOT IN (SELECT id FROM seen)")
+            if building:
+                self._save(db, last_n=last, done_n=done)
+        if building:
+            self._save(db, native_done=1)
+        return delta
 
     @staticmethod
     def _keys(db, keys):
         db.executemany("INSERT OR IGNORE INTO keys VALUES(?)", ((k,) for k in keys if k is not None))
 
-    def _editions(self, db, e):
-        db.execute("DELETE FROM editions")
+    def _editions(self, db, e, meta):
         cursor = e.execute("""SELECT gid,title,title_jpn,filecount FROM gallery
-            WHERE removed=0 AND replaced=0 AND expunged=0 ORDER BY gid""")
-        done = 0
-        while rows := cursor.fetchmany(3000):
-            done += len(rows)
+            WHERE removed=0 AND replaced=0 AND expunged=0 AND gid>? ORDER BY gid""",
+            (int(meta.get("last_e",0)),))
+        done = int(meta.get("done_e",0))
+        while rows := cursor.fetchmany(BATCH):
             self._progress("正在索引 E/EX 标题与页数…", done, self.catalog.info.get("gallery_count", 0))
             db.executemany("INSERT INTO editions VALUES(?,?,?)", (
                 (gid, title_key(normalize(en),pages),title_key(normalize(jp),pages)) for gid,en,jp,pages in rows))
+            done += len(rows)
+            self._save(db, last_e=rows[-1][0], done_e=done)
+        self._save(db, editions_done=1)
 
-    def _compare(self, db, e, n):
-        total = db.execute("SELECT count(*) FROM dirty").fetchone()[0]
-        checked = 0
-        for step, (gid,) in enumerate(db.execute("SELECT gid FROM dirty")):
-            if step % 200 == 0:
-                self._progress("正在核对语言、作者和版本…", step, total)
-                n.commit()
-                n.execute("BEGIN")
-            old = db.execute("SELECT nid,proof FROM pairs WHERE gid=?", (gid,)).fetchone()
-            row = e.execute("""SELECT title,title_jpn,filecount FROM gallery
-                WHERE gid=? AND removed=0 AND replaced=0 AND expunged=0""", (gid,)).fetchone()
-            result = {}
-            if row:
-                tags = [t for t, in e.execute("""SELECT t.name FROM gid_tid gt JOIN tag t ON t.id=gt.tid
-                    WHERE gt.gid=? AND (t.name LIKE 'artist:%' OR t.name LIKE 'group:%'
-                    OR t.name LIKE 'language:%') ORDER BY t.name""", (gid,))]
-                pool = db.execute("""SELECT id,hex(signature) FROM native WHERE en=?
-                    UNION SELECT id,hex(signature) FROM native WHERE jp=? ORDER BY 1 LIMIT 52""",
-                    (title_key(normalize(row[0]),row[2]),title_key(normalize(row[1]),row[2]))).fetchall()
-                proof = signature((row,tags,pool)).hex()
-                if old and old[1] == proof:
-                    continue
-                if pool:
-                    checked += 1
-                    item = dict(title=row[0],title_jpn=row[1],filecount=row[2],tags=tags)
-                    proposal = n.execute("SELECT nid FROM feed_pairs WHERE gid=? AND proof=?", (gid,proof)).fetchone()
-                    if proposal and len(pool)==1 and pool[0][0]==proposal[0]:
-                        result = dict(id=proposal[0],reason="自动匹配",candidates=[proposal[0]])
-                    else:
-                        result = match(item,n,with_status=True,candidates=True)
-            if old:
-                if old[0]:
-                    db.execute("INSERT OR IGNORE INTO affected VALUES(?)", (old[0],))
-                db.execute("DELETE FROM pairs WHERE gid=?", (gid,))
-            if result.get("candidates"):
-                db.execute("INSERT INTO pairs VALUES(?,?,?,?,?)", (gid, result.get("id"), result["reason"],
-                           json.dumps(result["candidates"]), proof))
-                if result.get("id"):
-                    db.execute("INSERT OR IGNORE INTO affected VALUES(?)", (result["id"],))
-        return checked
+    def _compare(self, db, building, resume):
+        """Fetch complete candidate batches instead of issuing queries per title."""
+        self._progress("正在查找相近版本…")
+        db.execute("ATTACH DATABASE ? AS src_e", (self.catalog.path.as_uri()+"?mode=ro",))
+        db.execute("ATTACH DATABASE ? AS src_n", (self.index.path.as_uri()+"?mode=ro",))
+        db.execute("CREATE TEMP TABLE pool(gid INTEGER,nid INTEGER,PRIMARY KEY(gid,nid)) WITHOUT ROWID")
+        source = "editions e" if building else "dirty d CROSS JOIN editions e ON e.gid=d.gid"
+        for col in ("en", "jp"):
+            # Cap common names before joining, so a generic title cannot produce
+            # a quadratic cross product. Every candidate is checked against the source.
+            if building:
+                db.execute(f"""INSERT OR IGNORE INTO pool
+                    SELECT e.gid,n.id FROM native n CROSS JOIN editions e ON e.{col}=n.{col}
+                    WHERE n.{col} IS NOT NULL AND n.available AND e.gid>?
+                    AND n.{col} NOT IN (SELECT {col} FROM native WHERE {col} IS NOT NULL
+                        GROUP BY {col} HAVING count(*)>50)""", (resume,))
+            else:
+                db.execute(f"""INSERT OR IGNORE INTO pool
+                    SELECT e.gid,n.id FROM {source} CROSS JOIN native n ON n.{col}=e.{col}
+                    WHERE n.available AND e.{col} IS NOT NULL
+                    AND NOT EXISTS(SELECT 1 FROM native WHERE {col}=e.{col} LIMIT 1 OFFSET 50)""")
+        if not building:
+            db.execute("""INSERT OR IGNORE INTO affected
+                SELECT nid FROM pairs WHERE gid IN (SELECT gid FROM dirty) AND nid IS NOT NULL""")
+            db.execute("DELETE FROM pairs WHERE gid IN (SELECT gid FROM dirty)")
+        use_feed = db.execute("SELECT 1 FROM src_n.feed_pairs LIMIT 1").fetchone() is not None
+        total = db.execute("SELECT count(DISTINCT gid) FROM pool").fetchone()[0]
+        done = 0
+        last = resume
+        while done < total:
+            self._progress("正在核对语言、作者和版本…", done, total)
+            rows = db.execute("""WITH chunk AS (SELECT DISTINCT gid FROM pool
+                    WHERE gid>? ORDER BY gid LIMIT ?)
+                SELECT c.gid,g.title,g.title_jpn,g.filecount,
+                    (SELECT json_group_array(t.name) FROM src_e.gid_tid gt JOIN src_e.tag t ON t.id=gt.tid
+                     WHERE gt.gid=c.gid AND (t.name LIKE 'artist:%' OR t.name LIKE 'group:%'
+                        OR t.name LIKE 'language:%')) AS tags,
+                    p.nid,w.title,w.jp,w.pages,w.lang,w.artist,w.circle,n.signature
+                FROM chunk c CROSS JOIN src_e.gallery g ON g.gid=c.gid
+                CROSS JOIN pool p ON p.gid=c.gid CROSS JOIN native n ON n.id=p.nid
+                CROSS JOIN src_n.works w ON w.id=p.nid ORDER BY c.gid,p.nid""", (last, BATCH)).fetchall()
+            if not rows:
+                break
+            batch = []
+            feed = {g:(n,proof) for g,n,proof in db.execute(
+                """SELECT c.gid,f.nid,f.proof FROM (SELECT DISTINCT gid FROM pool
+                    WHERE gid>? AND gid<=?) c CROSS JOIN src_n.feed_pairs f ON f.gid=c.gid""",
+                (last,rows[-1][0]))} if use_feed else {}
+            for gid, group in groupby(rows, key=itemgetter(0)):
+                candidates = list(group)
+                row = candidates[0]
+                title = row[1:4]
+                tags = _tag_tuple(row[4])
+                pool = [(r[5],r[6:12]) for r in candidates]
+                proof = signature((INDEX_VERSION,title,tags,[(r[5],r[12]) for r in candidates])).hex()
+                if len(pool)==1 and feed.get(gid)==(row[5],proof):
+                    nid,reason,ids = row[5],"自动匹配",[row[5]]
+                else:
+                    nid,reason,ids = evaluate(title,tags,pool)
+                if ids:
+                    batch.append((gid, nid, reason, json.dumps(ids), proof))
+                done += 1
+            db.executemany("INSERT INTO pairs VALUES(?,?,?,?,?)", batch)
+            last = rows[-1][0]
+            if building:
+                self._save(db, compared=last)
+            else:
+                db.executemany("INSERT OR IGNORE INTO affected VALUES(?)",
+                               ((r[1],) for r in batch if r[1]))
+        return done
 
     def override_changed(self):
         with self.lock:
@@ -432,12 +567,19 @@ class CrossIndex:
                 return
             with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
                 db.execute("CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY)")
-                reconcile(db, manual_links(self.catalog.favorites))
-                self.state.update(**_stats(db))
+                reconcile(db, manual_links(self.catalog.favorites), rejected_links(self.catalog.favorites))
+                summary = _stats(db, (self.state["ex"],self.state["nh"]))
+                db.execute("INSERT OR REPLACE INTO meta VALUES('stats',?)", (json.dumps(summary),))
+                self.state.update(**summary)
                 self.revision += 1
 
     @contextmanager
     def connection(self, *, empty=False, temp=False):
+        with self.lock, self._reader(empty, temp) as db:
+            yield db
+
+    @contextmanager
+    def _reader(self, empty, temp):
         ready = self.state["ready"]
         if not ready and not empty:
             raise ValueError(self.state["message"] + " 请在「跨站匹配」查看进度。")
@@ -451,10 +593,16 @@ class CrossIndex:
                     CREATE TABLE cx.links(gid INTEGER PRIMARY KEY,nid INTEGER UNIQUE,mode);
                     CREATE TABLE cx.manual(gid INTEGER PRIMARY KEY,nid);
                     CREATE TABLE cx.pairs(gid INTEGER PRIMARY KEY,nid,reason,candidates);
+                    CREATE TABLE cx.pending(gid INTEGER PRIMARY KEY,candidates);
+                    CREATE TABLE cx.rejected(gid,nid);
+                    CREATE TABLE cx.dismissed(gid);
+                    CREATE TABLE cx.native(id INTEGER PRIMARY KEY,available,category,terms);
+                    CREATE TABLE nh.nh_covers(id INTEGER PRIMARY KEY,path);
                     CREATE TABLE cx.terms(id INTEGER PRIMARY KEY,name);
                     CREATE TABLE cx.postings(id,term);
                     CREATE TABLE nh.nh_details(id INTEGER PRIMARY KEY,favorites,uploaded);
                 """)
+            db.execute("PRAGMA temp_store=MEMORY")
             if not temp:
                 db.execute("PRAGMA query_only=ON")
             deadline = time.monotonic()+30

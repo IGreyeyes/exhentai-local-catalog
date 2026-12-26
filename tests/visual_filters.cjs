@@ -16,6 +16,24 @@ async function start(){
 }
 async function stop(){if(server&&server.exitCode===null){server.kill();await new Promise(resolve=>server.once('exit',resolve));}}
 async function checked(page,id){return page.locator(id+' .category-options input:checked').evaluateAll(nodes=>nodes.map(node=>node.value).sort());}
+async function checkTagLayout(page){
+  const toggle='button[aria-controls="tag-input-namespaces"]';
+  const bounds=()=>page.evaluate(()=>{
+    const rect=selector=>document.querySelector(selector).getBoundingClientRect();
+    const button=rect('button[aria-controls="tag-input-namespaces"]'), choices=rect('#tag-input-namespaces');
+    return {x:button.left,y:button.top,controlsEnd:Math.max(button.bottom,rect('.finder').bottom,rect('.quick-tags').bottom),
+      top:choices.top,bottom:choices.bottom,height:choices.height,panelEnd:rect('.search-panel').bottom};
+  });
+  await page.waitForSelector(toggle);
+  const closed=await bounds();
+  await page.click(toggle);
+  const open=await bounds();
+  assert(open.x===closed.x&&open.y===closed.y,'Opening category choices moved the toggle');
+  assert(open.height>0&&open.top>=open.controlsEnd&&open.bottom<=open.panelEnd,'Category choices overlap the search controls or results');
+  await page.click(toggle);
+  const restored=await bounds();
+  assert(!restored.height&&restored.panelEnd===closed.panelEnd,'Collapsing category choices left extra space');
+}
 async function tagOptions(page){
   const prefix='input[value="prefix"]',artist='.tag-namespaces input[value="artist"]';
   const saved=panel=>panel.locator('[role="status"]').filter({hasText:'已保存'}).waitFor();
@@ -60,8 +78,13 @@ async function tagOptions(page){
   await records.locator(artist).uncheck();
   await saved(records);
   await suggestions('#record-exclude-suggestions',false,false);
+  await page.setViewportSize({width:1280,height:1000});
+  await page.goto(base+'/?tag=language%3Aenglish');
+  await page.waitForSelector('#results .saved-card');
+  await checkTagLayout(page);
   await page.setViewportSize({width:1440,height:1000});
-  await page.goto(base+'/');
+  await checkTagLayout(page);
+  await page.locator('#reset-filters').click();
   const search=page.locator('.search-panel > .tag-options');
   await search.locator('button').click();
   assert(!await search.locator(prefix).isChecked()&&!await search.locator(artist).isChecked(),'Search lost saved records settings');

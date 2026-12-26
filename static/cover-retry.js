@@ -20,20 +20,31 @@
       const status = await request("/api/status");
       const result = await request("/api/covers/retry", {method: "POST",
         headers: {"Content-Type": "application/json", "X-Catalog-Token": status.action_token}, body: "{}"});
-      const images = document.querySelectorAll(".saved-cover img[data-cover-path]");
-      for (const image of images) {
-        const url = new URL(image.dataset.coverPath, location.origin);
-        url.searchParams.set("retry", String(Date.now()));
-        image.src = url.pathname + url.search;
+      const images=[...document.querySelectorAll('.saved-cover img[data-cover-path][data-cover-state="failed"]')]
+        .filter(image=>{const rect=image.getBoundingClientRect();return rect.height&&rect.bottom>=-320&&rect.top<=innerHeight+320});
+      const waiting=result.waiting?" "+result.waiting+" 张封面仍需等待服务器冷却结束。":"";
+      if(!images.length){
+        feedback.textContent="已解除 "+result.cleared+" 条失败等待。当前没有需要重载的可见封面。"+waiting;
+        return;
       }
-      feedback.textContent = images.length
-        ? "正在重新加载可见封面；仍失败时，可点击图片下方的「测试封面连接」，核对这张图片是否可访问。"
-        : `已解除 ${result.cleared} 张封面的失败等待；返回搜索或已记录页面，使用扩展或缩略图视图加载封面。`;
-      if (result.waiting) feedback.textContent += ` ${result.waiting} 张封面仍需等待服务器冷却结束。`;
+      feedback.textContent="正在重试 "+images.length+" 张封面…"+waiting;
+      const states=await Promise.all(images.map(image=>new Promise(resolve=>{
+        const finish=()=>{
+          clearTimeout(timer);
+          image.removeEventListener("load",finish);image.removeEventListener("error",finish);
+          resolve(image.dataset.coverState);
+        };
+        const timer=setTimeout(finish,20000);
+        image.addEventListener("load",finish);image.addEventListener("error",finish);
+        window.galleryCards.loadCover(image,true);
+      })));
+      const ok=states.filter(s=>s==="ok").length,failed=states.filter(s=>s==="failed").length;
+      feedback.textContent="已恢复 "+ok+" 张封面。"+(failed?" 仍有 "+failed+" 张未取得，请检查图片连接。":"")
+        +(ok+failed<states.length?" 部分请求耗时较长，结果暂时无法确认。":"")+waiting;
     } catch (error) {
       feedback.classList.add("error");
       feedback.textContent = error.message === "Failed to fetch" || error.name === "TimeoutError"
-        ? "无法连接本地服务，请稍后重试；已有封面保留。" : error.message;
+        ? "连接中断，重试结果暂时无法确认。已有封面保留。" : error.message;
     } finally {
       button.removeAttribute("aria-busy");
       setTimeout(() => { button.disabled = Boolean(window.catalogStopped); }, 5000);

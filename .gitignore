@@ -24,6 +24,7 @@ cookies*.txt
 *.ehcred
 *.ehproxy
 *.ehfavorites.json
+*.ehlinks.json
 *.zip
 *.ehcollector.json
 

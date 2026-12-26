@@ -273,6 +273,24 @@ class CoverCache:
                 self.next_manual_retry_at = now + MANUAL_RETRY_INTERVAL
         return {"cleared": cleared, "waiting": waiting}
 
+    def repair(self):
+        """Drop stale index entries only. Never unlink cover files or shorten a cooldown."""
+        stale = []
+        with self.connection() as db:
+            for key, relative, size, checked in db.execute("""
+                    SELECT source_hash,relative_path,size_bytes,checked_at FROM covers WHERE status='ok'"""):
+                try:
+                    if relative and self._safe_path(relative).stat().st_size == size:
+                        continue
+                except (FileNotFoundError, CoverUnavailable):
+                    pass
+                stale.append((key,checked,size))
+            db.executemany("""DELETE FROM covers WHERE status='ok' AND source_hash=?
+                AND checked_at=? AND size_bytes=?""",stale)
+            db.execute("DELETE FROM covers WHERE status='failed' AND checked_at+retry_seconds<=?",
+                       (int(time.time()),))
+            return db.total_changes
+
     def info(self, source):
         key = self.key(self.normalize(source))
         with self.connection() as db:

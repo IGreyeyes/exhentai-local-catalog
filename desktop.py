@@ -22,6 +22,7 @@ from favorite_transfer import MAX_FILE_BYTES, ZIP_SIGNATURE, ZIP_SUFFIX
 TITLE = "藏目 · ExHentai 资料库"
 WEBVIEW_HELP = "https://developer.microsoft.com/microsoft-edge/webview2/"
 EXPORTS = {
+    "/api/cross/export": ("personal.ehlinks.json", "个人绑定文件 (*.json)"),
     "/api/credentials/export": ("exhentai-login.ehcred", "加密登录文件 (*.ehcred)"),
     "/api/maintenance/favorites-export": ("favorites.ehfavorites.json", "收藏数文件 (*.json)"),
     "/api/maintenance/collector-identity-export": ("collector-identity.ehcollector.json", "采集身份文件 (*.json)"),

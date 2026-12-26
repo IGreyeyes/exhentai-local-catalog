@@ -2,6 +2,8 @@
 import hashlib
 from contextlib import closing
 import sqlite3
+import shutil
+import errno
 import sync_channels
 import json
 import os
@@ -98,6 +100,36 @@ def plan(info, version):
         if version == full["version"] and sum(d["bytes"] for d in changes) < full["bytes"]:
             return changes
     return [full]
+
+
+# Allow for the expanded records, indexes and SQLite transaction journals.
+# These per-row budgets are estimates. Compressed length alone is misleading
+# for titles with repeated tags and histories containing many small numbers.
+ROW_SPACE = {"ex":512,"nh_catalog":1600,"nh_counts":224,"nh_matches":128,
+             "ex_history":64,"nh_history":64}
+
+
+def space_plan(folder, packages):
+    download, working = 0, 0
+    for meta in packages:
+        size,name = meta["bytes"],meta["channel"]
+        if (not re.fullmatch("[0-9a-f]{64}",meta["sha256"])
+                or not 0<size<=(256 if name=="ex" else 1024)*1024**2
+                or not 0<=meta["records"]<=sync_channels.MAX_ROWS):
+            raise ValueError("同步包标识或大小不正确。")
+        path = folder/"sync-cache"/(meta["sha256"]+".part")
+        have = path.stat().st_size if path.is_file() else 0
+        download += size-have if have<=size else size
+        working += max(2*size,meta["records"]*ROW_SPACE[name])
+    free = shutil.disk_usage(folder).free
+    needed = download + working + (16*1024**2 if packages else 0)
+    return dict(remaining=download,required=needed,free=free,enough=free>=needed)
+
+
+def require_space(plan):
+    if not plan["enough"]:
+        raise ValueError(f"磁盘空间不足，预计需要 {plan['required']/1024**2:,.1f} MiB，"
+                         f"剩余 {plan['free']/1024**2:,.1f} MiB。已保留下载进度，腾出空间后请重试。")
 
 
 class Subscription:
@@ -246,15 +278,22 @@ class Subscription:
                     if response.headers.get("Content-Length") != str(end-offset):
                         raise ValueError("下载大小与发布清单不一致。")
                     start, initial = time.monotonic(), offset
+                    read = getattr(response,"read1",response.read)
+                    reported = 0
                     with path.open("ab" if offset else "wb") as stream:
                         while offset < end:
-                            data = response.read(min(16384, end-offset))
+                            if self.interrupt.is_set() or self.stop.is_set():
+                                raise Interrupted
+                            data = read(min(256*1024 if reported else 16*1024,end-offset))
                             if not data:
                                 raise ConnectionError
                             stream.write(data)
                             offset += len(data)
-                            rate = int((offset-initial)/max(.05,time.monotonic()-start))
-                            self._progress("download","正在下载"+label+"…",prior+offset,total,rate)
+                            now = time.monotonic()
+                            if not reported or now-reported>=.12 or offset==end:
+                                rate = int((offset-initial)/max(.05,now-start))
+                                self._progress("download","正在下载"+label+"…",prior+offset,total,rate)
+                                reported = now
             except HTTPError as error:
                 error.close()
                 delay = int(error.headers.get("Retry-After","5"))
@@ -264,7 +303,10 @@ class Subscription:
                     self._progress("waiting", f"服务器繁忙，{remaining} 秒后重试。",prior+offset,total)
                     if self.interrupt.wait(1):
                         raise Interrupted
-            except (OSError, HTTPException):
+            except (OSError, HTTPException) as error:
+                if getattr(error,"errno",None)==errno.ENOSPC:
+                    raise ValueError("磁盘空间不足，已保留下载进度，腾出空间后请重试。") from None
+                offset = path.stat().st_size if path.exists() else 0
                 failures += 1
                 if failures > 2:
                     raise
@@ -327,27 +369,32 @@ class Subscription:
                     save(db, "official", cache)
                 self.cached = cache
             total = sum(p["bytes"] for p in packages)
+            folder = self.store().path.parent
+            space = space_plan(folder,packages)
             with self.lock:
-                self.state["remote"] = dict(**info["full"], size=total, notice=info["notice"]+warning,
+                self.state["remote"] = dict(**info["full"], size=total, space=space, notice=info["notice"]+warning,
                     channels=planned, nh_missing=missing, delta=bool(packages and all(m["base"] for m in packages)))
             if not packages:
                 self._progress("current","已是最新版本。"+warning)
                 return
             if action == "check" or action == "auto" and not config["automatic"]:
-                self._progress("ready","发现新数据，等待确认下载。")
+                self._progress("ready","发现新数据，等待确认下载。" if space["enough"] else
+                               "发现新数据，磁盘空间不足。腾出空间后请重新检查。")
                 return
-            cache = self.store().path.parent/"sync-cache"
+            require_space(space)
+            cache = folder/"sync-cache"
             cache.mkdir(exist_ok=True)
             received = 0
             for meta in packages:
-                max_size = (256 if meta["channel"]=="ex" else 1024)*1024**2
-                if (not re.fullmatch("[0-9a-f]{64}",meta["sha256"]) or not 0 < meta["bytes"] <= max_size or
-                        not 0 <= meta["records"] <= sync_channels.MAX_ROWS):
-                    raise ValueError("同步包标识或大小不正确。")
                 path = cache/(meta["sha256"]+".part")
                 files.append((path,meta))
                 self._fetch(url,meta,path,received,total)
                 received += meta["bytes"]
+            self._progress("merge","正在复核可用磁盘空间…")
+            space = space_plan(folder,packages)
+            with self.lock:
+                self.state["remote"]["space"] = space
+            require_space(space)
             self._progress("merge","正在准备合并…")
             standard = [(path,m) for path,m in files if m["channel"]=="ex"]
             extra = [(path,m) for path,m in files if m["channel"]!="ex"]
@@ -358,7 +405,7 @@ class Subscription:
                 self._progress("merge","正在检查本地资料…")
                 if n_changed and self.index:
                     with self.index.lock:
-                        if self.index.collecting or self.index.state["busy"] or self.index.verifying:
+                        if self.index.collecting or self.index.state["busy"] or self.index.verifying or self.index.indexing:
                             raise ValueError("N 站资料正在更新，请稍后继续同步。")
                         if n_path.exists() and not self.index.info["available"]:
                             raise ValueError("N 站目录不可用，请先检查或恢复目录。")
@@ -367,8 +414,10 @@ class Subscription:
                 committed = False
                 try:
                     with self.store().connection() as db:
+                        db.execute("PRAGMA cache_size=-32768")
                         if n_changed:
                             sync_channels.attach(db,n_path)
+                            db.execute("PRAGMA nh.cache_size=-49152")
                         if ({**self.default, **setting(db,"config",{})} != config or
                                 setting(db,"extra",{}) != states):
                             raise ValueError("订阅已变化，请重新检查。")

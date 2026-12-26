@@ -286,7 +286,14 @@
       status.textContent = "正在保存…";
       try {
         const saved = await post("bind", {gid:item.gid,id});
-        if (id === null) delete entry.override;
+        if(saved.summary){
+          delete entry.id;delete entry.override;
+          Object.assign(entry,saved.summary.nh);
+          Object.assign(item,{native:saved.summary.native,nid:saved.summary.nid,
+            reading_state:saved.summary.reading_state,nh_favorites:saved.summary.favorites,
+            match_mode:saved.summary.match_mode});
+          box.dispatchEvent(new CustomEvent("catalog:edition-changed",{bubbles:true}));
+        }else if (id === null) delete entry.override;
         else entry.override = id;
         show();
         // Keep the open drawer and the original list card in sync without losing the current selection.

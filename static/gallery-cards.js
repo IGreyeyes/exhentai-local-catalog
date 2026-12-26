@@ -6,6 +6,22 @@
   const sources={"nhentai.net":"N 站","exhentai.org":"ExHentai","e-hentai.org":"E-Hentai"};
   const stateNames={none:"未分类",planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   function node(tag,className,text){const result=document.createElement(tag);if(className)result.className=className;if(text!==undefined)result.textContent=text;return result;}
+  function loadCover(image,retry=false){
+    if(!image.dataset.coverPath)return;
+    const url=new URL(image.dataset.coverPath,location.origin);
+    url.searchParams.set("fallback","local");
+    if(retry)url.searchParams.set("retry",String(Date.now()));
+    image.dataset.coverState="loading";
+    image.src=url.pathname+url.search;
+  }
+  // Native lazy loading can fetch several screens before the reader reaches
+  // them. Assign the URL only when the card approaches a visible viewport.
+  const lazy=typeof IntersectionObserver==="function"?new IntersectionObserver(entries=>{
+    for(const {target:image,isIntersecting} of entries){
+      if(!image.isConnected||isIntersecting)lazy.unobserve(image);
+      if(isIntersecting&&image.isConnected&&!image.dataset.coverState)loadCover(image);
+    }
+  },{rootMargin:"320px 0px"}):null;
   function stateIcon(state){
     const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
     svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("aria-hidden","true");svg.setAttribute("focusable","false");
@@ -110,20 +126,19 @@
           help.setAttribute("aria-label",help.title);
         }
         image.alt="";image.loading="lazy";image.decoding="async";image.width=176;image.height=235;
-        if(item.cover_path)image.dataset.coverPath=item.cover_path;
-        image.onload=async()=>{
-          const loaded=image.src;
-          if(loaded.endsWith("/cover-placeholder.svg")){help.hidden=false;return;}
-          if(!image.isConnected)return;
-          try{
-            const response=await fetch(native?"/api/nh/cover/"+item.nid+"/status":"/api/cover/"+item.gid+"/status",{cache:"no-store",signal:AbortSignal.timeout(10000)});
-            if(!response.ok)throw new Error();
-            const status=await response.json();
-            if(image.src===loaded)help.hidden=status.status==="ok";
-          }catch(error){if(image.src===loaded)help.hidden=false;}
+        image.onload=()=>{
+          if(image.src.endsWith("/cover-placeholder.svg"))return;
+          image.dataset.coverState="ok";help.hidden=true;
         };
-        image.onerror=()=>{help.hidden=false;if(!image.src.endsWith("/cover-placeholder.svg"))image.src="/cover-placeholder.svg";};
-        image.src=item.cover_path||"/cover-placeholder.svg";cover.append(image);
+        image.onerror=()=>{
+          image.dataset.coverState="failed";help.hidden=false;
+          if(!image.src.endsWith("/cover-placeholder.svg"))image.src="/cover-placeholder.svg";
+        };
+        if(item.cover_path){
+          image.dataset.coverPath=item.cover_path;
+          if(lazy&&!options.detail)lazy.observe(image);else loadCover(image);
+        }else{image.src="/cover-placeholder.svg";help.hidden=false}
+        cover.append(image);
         if(item.metadata_available)cover.append(help);
         card.append(cover);
       }
@@ -257,5 +272,5 @@
     const control={selected,set,write(params){params.delete("category");selected().forEach(value=>params.append("category",value));},onchange:null};
     set([]);return control;
   }
-  window.galleryCards={render,updateRecord,dateParts,renderRatingGuide,categoryFilter,categoryNames:values=>values.map(value=>categories[value]||value).join("、")};
+  window.galleryCards={render,loadCover,updateRecord,dateParts,renderRatingGuide,categoryFilter,categoryNames:values=>values.map(value=>categories[value]||value).join("、")};
 })();

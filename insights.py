@@ -4,6 +4,8 @@ import math
 import time
 
 import dual_search
+from edition_match import assess
+from nh_catalog import normalize
 from observations import history
 
 DAY = 86400
@@ -45,7 +47,7 @@ def matches(cross, query):
     if len(q)>200:
         raise ValueError("关键词最多 200 个字符。")
     filters = {
-        "pending":"p.gid IS NOT NULL AND l.gid IS NULL AND m.gid IS NULL",
+        "pending":"1", "rejected":"1",
         "auto":"l.mode='auto'", "manual":"m.nid>0", "blocked":"m.nid=0",
         "all":"1",
     }
@@ -61,7 +63,8 @@ def matches(cross, query):
             where += " AND (g.title LIKE ? ESCAPE '\\' OR g.title_jpn LIKE ? ESCAPE '\\')"
             args = ["%"+like_literal(q)+"%"]*2
     with cross.connection() as db:
-        start = {"pending":"cx.pairs","manual":"cx.manual","blocked":"cx.manual",
+        start = {"pending":"cx.pending","rejected":"(SELECT DISTINCT gid FROM cx.rejected)",
+                 "manual":"cx.manual","blocked":"cx.manual",
                  "auto":"cx.links"}.get(kind)
         base = (f"{start} x JOIN gallery g ON g.gid=x.gid" if start else "gallery g")
         tail = f""" FROM {base}
@@ -77,15 +80,33 @@ def matches(cross, query):
         for row in rows:
             item = dict(row)
             ids = json.loads(item.pop("candidates") or "[]")
-            if item["override"] and item["override"] not in ids:
+            denied = {r[0] for r in db.execute("SELECT nid FROM cx.rejected WHERE gid=?",(item["gid"],))}
+            ids = sorted(denied) if kind=="rejected" else [nid for nid in ids if nid not in denied]
+            if kind!="rejected" and item["override"] and item["override"] not in ids:
                 ids.insert(0,item["override"])
-            item["candidates"] = [result for nid in ids if (result:=dual_search.native_info(db,nid))]
             item["tags"] = [t for t, in db.execute("""SELECT t.name FROM gid_tid gt JOIN tag t ON t.id=gt.tid
                 WHERE gt.gid=? AND (t.name LIKE 'language:%' OR t.name LIKE 'artist:%' OR t.name LIKE 'group:%')""",
                 (item["gid"],))]
-            if item["override"] is not None:
+            item["candidates"] = []
+            for nid in ids:
+                other = dual_search.native_info(db,nid)
+                if not other:
+                    if nid in denied:
+                        item["candidates"].append(dict(id=nid,title="当前目录未收录",rejected=True,
+                                                       confidence="待核对",evidence=[]))
+                    continue
+                native = db.execute("SELECT title,jp,pages,lang,artist,circle FROM nh.works WHERE id=?",
+                                    (nid,)).fetchone()
+                other.update(assess(normalize(item["title"]),normalize(item["title_jpn"]),item["filecount"],
+                                    item["tags"],native,explain=True),rejected=nid in denied)
+                item["candidates"].append(other)
+            if kind=="rejected":
+                item["reason"] = "已否决的候选"
+            elif item["override"] is not None:
                 item["reason"] = ("已设为仅搜索" if not item["override"] else
                                   "手动绑定" if item["nid"] else "手动编号未收录或有重复绑定")
+            elif denied and not ids:
+                item["reason"] = "候选已否决"
             elif item["reason"]=="自动匹配" and not item["nid"]:
                 item["reason"] = "同一 N 站编号有其他关联，请核对版本"
             items.append(item)
@@ -144,6 +165,7 @@ def _combined():
 
 
 def ranking(cross, query, now=None):
+    explicit_now = now
     now = int(time.time()) if now is None else now
     board = value(query,"board","popular")
     site = value(query,"site","ex")
@@ -178,7 +200,18 @@ def ranking(cross, query, now=None):
         limit = min(100,max(1,int(value(query,"limit","30"))))
         # A bounded list keeps the percentile sort and daily growth calculation
         # single-pass. The order is global even when only the first 100 are shown.
-        rows = db.execute("SELECT * FROM ("+sql+") ORDER BY "+order+" LIMIT ?",(*params,limit)).fetchall()
+        key = (cross.version(),board,site,days,explicit_now)
+        cached = cross.rank_cache.get(key)
+        if cached and value(query,"refresh")!="1" and time.monotonic()-cached[0]<60:
+            rows = cached[1]
+            snapshot = cached[2]
+        else:
+            rows = db.execute("SELECT * FROM ("+sql+") ORDER BY "+order+" LIMIT 100",params).fetchall()
+            snapshot = now
+            if len(cross.rank_cache)>=12 and key not in cross.rank_cache:
+                del cross.rank_cache[next(iter(cross.rank_cache))]
+            cross.rank_cache[key] = (time.monotonic(),rows,snapshot)
+        rows = rows[:limit]
         items = []
         for r in rows:
             if board == "growth" and r["score"] <= 0:
@@ -186,6 +219,6 @@ def ranking(cross, query, now=None):
             item = dual_search.card(db,r["gid"],r["nid"],prefer_n=native)
             item["rank"] = {**dict(r),"position":len(items)+1}
             items.append(item)
-        return dict(board=board, site=site, days=days, now=now, items=items, tolerance=tolerance,
+        return dict(board=board, site=site, days=days, now=snapshot, items=items, tolerance=tolerance,
                     accumulating=board=="growth" and not rows, limit=limit,
                     tag_labels=dual_search.labels(cross.catalog,[t for i in items for t in i["tags"]]))

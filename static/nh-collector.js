@@ -67,7 +67,11 @@
     showHint();
     $("job").hidden = !job;
     if (!job) return;
-    $("nh-run-rate").textContent = window.shelf.rate(job,job.requests);
+    const extra=[];
+    if(job.duplicates)extra.push("跳过跨页重复 "+fmt(job.duplicates)+" 部");
+    if(job.reused)extra.push("复用列表 "+fmt(job.reused)+" 次");
+    if(s.busy&&job.remaining!=null)extra.push((job.batch?"本批":"")+"剩余 "+fmt(job.remaining)+(job.kind==="dates"?" 部":" 页"));
+    $("nh-run-rate").textContent = [window.shelf.rate(job,job.requests),...extra].join(" · ");
     const dates = job.kind === "dates";
     const page = dates ? job.completed : job.next_page - 1;
     $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + labels[job.kind] + (job.automatic ? " · 定时" : "");

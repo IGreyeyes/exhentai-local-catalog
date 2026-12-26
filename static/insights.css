@@ -90,3 +90,19 @@ body .insight-content {max-width:1390px}
   .insight-actions input {width:146px}
   .insight-actions .id-label input {width:123px}
 }
+
+.match-tools,.candidate-actions,.pick-label {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.match-tools {justify-content:space-between;margin-top:14px;gap:12px}
+.candidate>div:first-child {flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
+.candidate-actions {justify-content:flex-end;flex:0 0 100px}
+.pick-label {font-size:12px;color:var(--muted);gap:5px;cursor:pointer;padding:4px}
+.pick-version {accent-color:var(--accent);width:15px;height:15px}
+.candidate .proof {line-height:1.8;margin-top:7px}
+.confidence {display:inline-block;background:var(--wash);padding:0 6px;border-radius:4px;margin-right:6px;color:var(--ink)}
+.confidence.high {color:var(--n-color);background:var(--n-tint)}
+#decision-note {color:var(--n-color);overflow-wrap:anywhere}
+#decision-note.error {color:var(--accent)}
+@media(max-width:760px){
+  .candidate-actions {flex:1 1 100%;justify-content:flex-start}
+  .match-tools .button {font-size:12px;padding-inline:9px}
+}

@@ -671,7 +671,7 @@ class FavoriteStore:
             raise ValueError("作品 ID 列表不正确。")
         unique = list(dict.fromkeys(gids))
         placeholders = ",".join("?" for _ in unique)
-        now = int(time.time())
+        now = time.time()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             found = {row[0] for row in db.execute(f"SELECT gid FROM favorites WHERE gid IN ({placeholders}) UNION SELECT gid FROM collection_failures WHERE gid IN ({placeholders})", (*unique,*unique))}

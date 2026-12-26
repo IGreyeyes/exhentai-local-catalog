@@ -90,12 +90,24 @@
           <div class="insight-toolbar">
             <h2>核对版本</h2>
             <form id="match-form" class="insight-actions">
-              <select id="match-kind" aria-label="匹配状态"><option value="pending">待确认</option><option value="auto">自动匹配</option><option value="manual">手动绑定</option><option value="blocked">仅搜索</option><option value="all">全部 E/EX 作品</option></select>
+              <select id="match-kind" aria-label="匹配状态"><option value="pending">待确认</option><option value="auto">自动匹配</option><option value="manual">手动绑定</option><option value="blocked">仅搜索</option><option value="rejected">已否决</option><option value="all">全部 E/EX 作品</option></select>
               <input type="search" id="match-q" aria-label="E/EX 编号或标题" maxlength="200" placeholder="E/EX 编号或标题">
               <button class="button secondary" id="match-search">查找</button>
             </form>
           </div>
-          <p class="insight-help">按标题、页数、语言和作者核对同一版本。手动绑定优先于自动匹配。选「仅搜索」可阻止错误合并。</p>
+          <p class="insight-help">每部作品可勾选一个候选。「否决」只排除该版本，可在「已否决」中撤销。「仅搜索」会停止合并整部作品。</p>
+          <div class="match-tools">
+            <div class="insight-actions">
+              <button id="confirm-selection" class="button primary" disabled>确认所选（0）</button>
+              <button id="clear-selection" class="quiet-button" disabled>取消选择</button>
+            </div>
+            <div class="insight-actions">
+              <button id="export-decisions" class="button secondary">导出个人绑定</button>
+              <button id="import-decisions" class="button secondary">导入个人绑定</button>
+              <input type="file" id="decision-file" accept=".json" hidden>
+            </div>
+          </div>
+          <p id="decision-note" role="status" class="result-note"></p>
           <p class="result-note" id="match-note" role="status"></p>
           <div id="match-items"></div>
           <nav id="match-pages" class="insight-actions" aria-label="匹配列表翻页" hidden>

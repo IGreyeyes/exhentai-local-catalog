@@ -48,7 +48,7 @@ def source_rows(db, name, now):
     elif name == "nh_matches":
         # Do not join cx.links, cx.manual, app_settings or any reading tables.
         yield from db.execute("""SELECT gid,0,nid,proof FROM cx.pairs
-            WHERE nid IS NOT NULL ORDER BY gid""")
+            WHERE nid IS NOT NULL AND reason='自动匹配' ORDER BY gid""")
     elif name == "nh_catalog":
         yield from db.execute("""SELECT w.id,0,coalesce(d.english,w.title,''),coalesce(d.japanese,w.jp,''),
             coalesce(w.pages,0),coalesce(w.lang,''),coalesce(w.artist,''),coalesce(w.circle,''),
@@ -92,7 +92,7 @@ def read(path, name):
         while raw := stream.readline(MAX_LINE+1):
             if len(raw)>MAX_LINE or not raw.endswith(b"\n"):
                 raise ValueError("分项同步记录过长或不完整。")
-            row = json.loads(raw)
+            row = json.loads(raw.decode("utf-8"))
             if not _valid(name,row) or tuple(row[:2])<=prior:
                 raise ValueError("分项同步记录字段或顺序不正确。")
             prior = tuple(row[:2])
@@ -192,33 +192,33 @@ def attach(db, path):
 
 
 def _catalog(db, rows):
-    # Preserve live observations and their metadata, as well as locally imported
-    # records when a publisher withdraws a row. Feed-only withdrawals become
-    # unavailable; the historical record and reading state remain accessible.
-    for row in rows:
-        nid = row[0]
-        if len(row)==2:
-            db.execute("""UPDATE nh.nh_details SET status='unavailable'
-                WHERE id=? AND id IN (SELECT id FROM nh.feed_only) AND updated_at IS NULL""",(nid,))
-            continue
-        _,_,en,jp,pages,lang,artist,circle,tags,uploaded,hidden,cover = row
-        existing = db.execute("""SELECT w.id,d.updated_at,d.uploaded FROM nh.works w
-            LEFT JOIN nh.nh_details d ON d.id=w.id WHERE w.id=?""",(nid,)).fetchone()
-        if not existing:
-            db.execute("INSERT OR IGNORE INTO nh.feed_only VALUES(?)",(nid,))
-        if not existing or not existing[1]:
-            db.execute("""INSERT INTO nh.works VALUES(?,?,?,?,?,?,?,'') ON CONFLICT(id) DO UPDATE SET
-                title=excluded.title,jp=excluded.jp,pages=excluded.pages,lang=excluded.lang,
-                artist=excluded.artist,circle=excluded.circle""",
-                (nid,normalize(en),normalize(jp),pages,lang,artist,circle))
-            db.execute("""INSERT INTO nh.nh_details(id,english,japanese,tags,uploaded,status)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET english=excluded.english,
-                japanese=excluded.japanese,tags=excluded.tags,uploaded=coalesce(excluded.uploaded,uploaded),
-                status=excluded.status""",(nid,en,jp,tags,uploaded,"unavailable" if hidden else "synced"))
-        elif not existing[2] and uploaded:
-            db.execute("UPDATE nh.nh_details SET uploaded=? WHERE id=?",(uploaded,nid))
-        if cover:
-            db.execute("INSERT OR IGNORE INTO nh.nh_covers VALUES(?,?)",(nid,nh_thumbnail(cover)))
+    # Resolve the old local state once per batch. A live API observation owns
+    # the metadata, even when the incoming snapshot has a different title.
+    db.execute("DELETE FROM nh_incoming")
+    db.executemany("""INSERT INTO nh_incoming VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ((r[0],r[2],r[3],normalize(r[2]),normalize(r[3]),*r[4:10],"unavailable" if r[10] else "synced")
+         for r in rows if len(r)>2))
+    db.executemany("""UPDATE nh.nh_details SET status='unavailable'
+        WHERE id=? AND id IN (SELECT id FROM nh.feed_only) AND updated_at IS NULL""",
+        ((r[0],) for r in rows if len(r)==2))
+    db.execute("""INSERT OR IGNORE INTO nh.feed_only
+        SELECT i.id FROM nh_incoming i WHERE NOT EXISTS(SELECT 1 FROM nh.works w WHERE w.id=i.id)""")
+    db.execute("""INSERT INTO nh.works SELECT i.id,i.title,i.jp,i.pages,i.lang,i.artist,i.circle,''
+        FROM nh_incoming i LEFT JOIN nh.nh_details d ON d.id=i.id WHERE d.updated_at IS NULL
+        ON CONFLICT(id) DO UPDATE SET title=excluded.title,jp=excluded.jp,pages=excluded.pages,
+        lang=excluded.lang,artist=excluded.artist,circle=excluded.circle WHERE
+        (title,jp,pages,lang,artist,circle) IS NOT
+        (excluded.title,excluded.jp,excluded.pages,excluded.lang,excluded.artist,excluded.circle)""")
+    db.execute("""INSERT INTO nh.nh_details(id,english,japanese,tags,uploaded,status)
+        SELECT id,english,japanese,tags,uploaded,status FROM nh_incoming WHERE 1
+        ON CONFLICT(id) DO UPDATE SET english=excluded.english,japanese=excluded.japanese,
+        tags=excluded.tags,uploaded=coalesce(excluded.uploaded,uploaded),status=excluded.status
+        WHERE updated_at IS NULL AND (english,japanese,tags,uploaded,status) IS NOT
+            (excluded.english,excluded.japanese,excluded.tags,coalesce(excluded.uploaded,uploaded),excluded.status)""")
+    db.execute("""UPDATE nh.nh_details AS d SET uploaded=i.uploaded FROM nh_incoming i
+        WHERE d.id=i.id AND i.uploaded IS NOT NULL AND d.uploaded IS NULL AND d.updated_at IS NOT NULL""")
+    db.executemany("INSERT OR IGNORE INTO nh.nh_covers VALUES(?,?)",
+                   ((r[0],nh_thumbnail(r[11])) for r in rows if len(r)>2 and r[11]))
 
 
 def _batch(db, name, rows):
@@ -249,16 +249,28 @@ def apply(db, files, versions, progress):
             n_changed = True
         if name=="nh_matches" and meta["base"]==0:
             db.execute("DELETE FROM nh.feed_pairs")
-        if name=="nh_catalog" and meta["base"]==0:
-            db.execute("""UPDATE nh.nh_details SET status='unavailable'
-                WHERE id IN (SELECT id FROM nh.feed_only) AND updated_at IS NULL""")
+        snapshot = name=="nh_catalog" and meta["base"]==0
+        if name=="nh_catalog":
+            db.execute("""CREATE TEMP TABLE IF NOT EXISTS nh_incoming(id INTEGER PRIMARY KEY,
+                english,japanese,title,jp,pages,lang,artist,circle,tags,uploaded,status)""")
+        if snapshot:
+            db.execute("CREATE TEMP TABLE received_ids(id INTEGER PRIMARY KEY)")
         start = done
         for batch in itertools.batched(read(path,name),1000):
             if done-start+len(batch)>meta["records"]:
                 raise ValueError("同步记录超出清单范围。")
             progress(name,done,total)
             _batch(db,name,batch)
+            if snapshot:
+                db.execute("INSERT INTO received_ids SELECT id FROM nh_incoming")
             done += len(batch)
+        if snapshot:
+            # Withdraw only missing feed-owned works. Marking every work as
+            # unavailable and back again needlessly invalidates the whole index.
+            db.execute("""UPDATE nh.nh_details SET status='unavailable' WHERE updated_at IS NULL
+                AND status!='unavailable' AND id IN (SELECT id FROM nh.feed_only)
+                AND id NOT IN (SELECT id FROM received_ids)""")
+            db.execute("DROP TABLE received_ids")
         if done-start != meta["records"]:
             raise ValueError("分项同步记录数与清单不一致。")
         versions[name] = meta["version"]

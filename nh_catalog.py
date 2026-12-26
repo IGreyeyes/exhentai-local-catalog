@@ -2,17 +2,16 @@
 from contextlib import closing
 import csv
 import hashlib
-import html
 import io
 import json
 from pathlib import Path
 import re
 import sqlite3
 import threading
-import unicodedata
 from urllib.error import HTTPError
 from urllib.request import Request
 
+from edition_match import evaluate, normalize
 from network_settings import network_urlopen
 import observations
 
@@ -82,14 +81,6 @@ class Cancelled(Exception):
     pass
 
 
-def normalize(value):
-    return " ".join(unicodedata.normalize("NFKC", html.unescape(value or "")).casefold().split())
-
-
-def names(value):
-    return {normalize(s) for s in value.split(",")} - {"", "none", "n/a", "unknown"}
-
-
 def match(item, db, *, with_status=False, candidates=False):
     """Only choose a unique, well-supported edition. Never substitute IDs between sites."""
     title, jp = normalize(item.get("title")), normalize(item.get("title_jpn"))
@@ -97,10 +88,6 @@ def match(item, db, *, with_status=False, candidates=False):
     if not (title or jp) or not pages:
         return {"reason": "缺少标题或页数"}
     tags = item.get("tags", [])
-    def parts(key):
-        return {normalize(t[len(key)+1:]) for t in tags if t.startswith(key + ":")}
-    language = parts("language") - {"translated", "rewrite"}
-    artists, groups = parts("artist"), parts("group")
     active = """AND NOT EXISTS (SELECT 1 FROM nh_details d
         WHERE d.id=works.id AND d.status='unavailable')""" if with_status else ""
     rows = db.execute("""SELECT id, title, jp, lang, artist, circle FROM works
@@ -110,28 +97,13 @@ def match(item, db, *, with_status=False, candidates=False):
         return {"reason": "标题和页数未匹配"}
     if len(rows) > 50:
         return {"reason": "同名候选过多"}
-    choices = []
-    for nid, en, original, lang, artist, circle in rows:
-        languages = names(lang) - {"translated", "rewrite"}
-        author, group = names(artist), names(circle)
-        if language and language != languages:
-            continue
-        if artists and author and not artists.intersection(author):
-            continue
-        if groups and group and not groups.intersection(group):
-            continue
-        creator = bool(artists.intersection(author) or groups.intersection(group))
-        both = bool(title and jp and title != jp and title == en and jp == original)
-        # Original-language entries often have no explicit language tag on E.
-        strong = (bool(language) and (creator or both)) or (
-            not language and languages == {"japanese"} and both and creator)
-        choices.append((nid, strong))
-    result = {"candidates": [row[0] for row in rows]} if candidates else {}
-    if len(choices) == 1 and choices[0][1]:
-        return {**result, "id": choices[0][0], "reason": "自动匹配"}
-    if len(choices) > 1:
-        return {**result, "reason": "有多个相近版本"}
-    return {**result, "reason": "版本信息不足或不一致"}
+    pool = [(nid,(en,original,pages,lang,artist,circle))
+            for nid,en,original,lang,artist,circle in rows]
+    nid,reason,ids = evaluate((item.get("title"),item.get("title_jpn"),pages),tags,pool)
+    result = {"candidates":ids} if candidates else {}
+    if reason=="自动匹配":
+        result["id"] = nid
+    return {**result,"reason":reason}
 
 
 def preferences(store, values=None):
@@ -169,6 +141,8 @@ def bind(catalog, payload):
             db.execute("DELETE FROM app_settings WHERE key=?", (key,))
         else:
             db.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (key, str(nid)))
+            if nid:
+                db.execute("DELETE FROM app_settings WHERE key=?", (f"nh_reject:{gid}:{nid}",))
     return {"gid": gid, "id": nid}
 
 
@@ -284,6 +258,10 @@ class NHIndex:
                         row = saved.execute("SELECT value FROM app_settings WHERE key=?", (f"nh_link:{item['gid']}",)).fetchone()
                         if row and re.fullmatch(r"\d{1,12}", row[0]):
                             link["override"] = int(row[0])
+                        if link.get("id") and saved.execute("SELECT 1 FROM app_settings WHERE key=?",
+                                (f"nh_reject:{item['gid']}:{link['id']}",)).fetchone():
+                            link.pop("id")
+                            link["reason"] = "已否决此版本"
                         item["nh"] = link
             except sqlite3.Error:
                 for item in items:

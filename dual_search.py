@@ -23,7 +23,7 @@ RANGES = ("ex_min", "ex_max", "nh_min", "nh_max")
 
 def changes_scope(query):
     return (query.get("site", ["ex"])[0] != "ex" or query.get("matching", ["any"])[0] != "any"
-            or any(k in query for k in RANGES) or "site" in query and not ("tag" in query or "title" in query))
+            or any(k in query for k in RANGES) or query.get("complete",["0"])[0]!="0" or "site" in query and not ("tag" in query or "title" in query))
 
 
 def uses_cross(query):
@@ -145,10 +145,9 @@ def _where(catalog, s, query, mode):
         clauses.append("c.mode=?")
         params.append(mode)
     elif mode == "pending":
-        clauses.append("""c.mode IS NULL AND ((c.gid IN (SELECT gid FROM cx.pairs)
-            AND c.gid NOT IN (SELECT gid FROM cx.manual)) OR c.nid IN (
-            SELECT j.value FROM cx.pairs p, json_each(p.candidates) j
-            WHERE p.gid NOT IN (SELECT gid FROM cx.links) AND p.gid NOT IN (SELECT gid FROM cx.manual)))""")
+        clauses.append("""c.mode IS NULL AND (c.gid IN (SELECT gid FROM cx.pending)
+            OR c.nid IN (SELECT j.value FROM cx.pending p, json_each(p.candidates) j
+                WHERE NOT EXISTS(SELECT 1 FROM cx.rejected r WHERE r.gid=p.gid AND r.nid=j.value)))""")
     elif mode != "any":
         raise ValueError("请选择有效的匹配状态。")
     if s.excluded_tags:
@@ -157,8 +156,8 @@ def _where(catalog, s, query, mode):
             clauses.append("""NOT EXISTS (SELECT 1 FROM gid_tid WHERE gid=c.gid AND +tid IN
                 (SELECT value FROM json_each(?)))""")
             params.append(json.dumps(e_ids))
-        clauses.append("""NOT EXISTS(SELECT 1 FROM cx.postings WHERE id=c.nid AND +term IN
-            (SELECT id FROM cx.terms WHERE name IN (SELECT value FROM json_each(?))))""")
+        clauses.append("""NOT EXISTS(SELECT 1 FROM json_each((SELECT terms FROM cx.native WHERE id=c.nid))
+            WHERE value IN (SELECT id FROM cx.terms WHERE name IN (SELECT value FROM json_each(?))))""")
         params.append(json.dumps(sorted(_native_terms(s.excluded_tags)), ensure_ascii=False))
     for group, column in (("ex","f.favorite_count"), ("nh","d.favorites")):
         bounds = []
@@ -175,8 +174,239 @@ def _where(catalog, s, query, mode):
     return " AND ".join(clauses) or "1", params
 
 
-def search(cross, query, *, count_only=False):
+def _tag_hits(catalog,db,s,site):
+    """Union both qualifying catalogs using only signed work keys."""
+    db.execute("CREATE TEMP TABLE hits(work INTEGER PRIMARY KEY)")
+    if not s.tags:
+        db.execute("INSERT INTO hits SELECT gid FROM cx.editions")
+        db.execute("""INSERT INTO hits SELECT -id FROM cx.native WHERE available=1
+            AND id NOT IN (SELECT nid FROM cx.links)""")
+    else:
+        ids = [catalog.tag_ids[t] for t in s.tags if t in catalog.tag_ids] if site=="all" else []
+        if ids and (len(ids)==len(s.tags) or s.tag_mode=="or"):
+            if s.tag_mode=="and" and len(ids)>1:
+                ids.sort(key=lambda tid:db.execute("SELECT count(*) FROM gid_tid WHERE tid=?",(tid,)).fetchone()[0])
+            sql, values = _postings("gid_tid","tid","gid",ids,s.tag_mode)
+            db.execute(f"""INSERT OR IGNORE INTO hits SELECT p.gid FROM gid_tid p
+                CROSS JOIN cx.editions e ON e.gid=p.gid WHERE {sql}""",values)
+        names = set(map(native_name,s.tags))
+        terms = [r[0] for r in db.execute("SELECT id FROM cx.terms WHERE name IN (SELECT value FROM json_each(?))",
+                                         (json.dumps(sorted(names)),))]
+        if terms and (len(terms)==len(names) or s.tag_mode=="or"):
+            sql, values = _postings("cx.postings","term","id",terms,s.tag_mode)
+            if site=="nh_only":
+                sql += " AND l.gid IS NULL"
+            db.execute(f"""INSERT OR IGNORE INTO hits SELECT coalesce(l.gid,-p.id) FROM cx.postings p
+                CROSS JOIN cx.native n ON n.id=p.id LEFT JOIN cx.links l ON l.nid=p.id
+                WHERE n.available=1 AND {sql}""",values)
+    if s.excluded_tags:
+        # Subtract the union of both sites' exclusions after merging matches.
+        ids = [catalog.tag_ids[t] for t in s.excluded_tags if t in catalog.tag_ids]
+        if ids:
+            db.execute("""DELETE FROM hits WHERE work IN (SELECT gid FROM gid_tid
+                WHERE tid IN (SELECT value FROM json_each(?)))""", (json.dumps(ids),))
+        names = sorted(_native_terms(s.excluded_tags))
+        db.execute("""DELETE FROM hits WHERE work IN (SELECT coalesce(l.gid,-p.id)
+            FROM cx.postings p LEFT JOIN cx.links l ON l.nid=p.id
+            WHERE p.term IN (SELECT id FROM cx.terms WHERE name IN (SELECT value FROM json_each(?))))""",
+            (json.dumps(names,ensure_ascii=False),))
+
+
+def _postings(table,term,key,ids,mode):
+    if mode=="or":
+        return "p."+term+" IN ("+",".join("?" for _ in ids)+")",ids
+    probe = f" AND EXISTS (SELECT 1 FROM {table} t WHERE t.{term}=? AND t.{key}=p.{key})"
+    return f"p.{term}=?"+probe*(len(ids)-1),ids
+
+
+def _hit_keys():
+    return """SELECT CASE WHEN h.work>0 THEN h.work END,
+        CASE WHEN h.work<0 THEN -h.work ELSE l.nid END,l.mode
+        FROM hits h LEFT JOIN cx.links l ON l.gid=h.work"""
+
+
+def _unknown_counts(db, sort, tagged, offset, size):
+    # Null counts form a separate, deterministic tail: E keys descending,
+    # followed by native-only keys descending. Avoid a deep global OFFSET sort.
+    by_n = sort.startswith("nh_")
+    source = "hits h" if tagged else "cx.editions h"
+    key = "h.work" if tagged else "h.gid"
+    missing = ("NOT EXISTS (SELECT 1 FROM nh.nh_details d WHERE d.id=l.nid AND d.favorites IS NOT NULL)"
+               if by_n else f"NOT EXISTS (SELECT 1 FROM collected.favorites f WHERE f.gid={key})")
+    e_sql = f"""SELECT {key} AS gid,l.nid AS nid FROM {source}
+        LEFT JOIN cx.links l ON l.gid={key} WHERE {key}>0 AND {missing}"""
+    if tagged:
+        n_sql = "SELECT NULL AS gid,-h.work AS nid FROM hits h WHERE h.work<0"
+        nid = "-h.work"
+    else:
+        n_sql = """SELECT NULL AS gid,n.id AS nid FROM cx.native n WHERE n.available=1
+            AND n.id NOT IN (SELECT nid FROM cx.links)"""
+        nid = "n.id"
+    if by_n:
+        n_sql += f" AND NOT EXISTS(SELECT 1 FROM nh.nh_details d WHERE d.id={nid} AND d.favorites IS NOT NULL)"
+    # An explicit compound ORDER BY would force SQLite to sort both branches.
+    rows = db.execute(e_sql+f" ORDER BY {key} DESC LIMIT ? OFFSET ?",(size,offset)).fetchall()
+    if len(rows)<size:
+        passed = db.execute("SELECT count(*) FROM ("+e_sql+")").fetchone()[0] if offset and not rows else offset
+        order = "h.work ASC" if tagged else "n.id DESC"
+        rows.extend(db.execute(n_sql+" ORDER BY "+order+" LIMIT ? OFFSET ?",(size-len(rows),max(0,offset-passed))))
+    return rows
+
+
+def _all_coverage(db, tagged, now):
     from app import FAVORITE_RATING_RATIO
+    if tagged:
+        total = db.execute("SELECT count(*) FROM hits").fetchone()[0]
+        e_join = "JOIN hits h ON h.work=f.gid"
+        n_join = "LEFT JOIN cx.links l ON l.nid=d.id JOIN hits h ON h.work=coalesce(l.gid,-d.id)"
+    else:
+        total = db.execute("""SELECT (SELECT count(*) FROM cx.editions) +
+            (SELECT count(*) FROM cx.native WHERE available=1 AND id NOT IN (SELECT nid FROM cx.links))""").fetchone()[0]
+        e_join = "JOIN cx.editions e ON e.gid=f.gid"
+        n_join = """JOIN cx.native n ON n.id=d.id AND
+                  (n.available=1 OR EXISTS (SELECT 1 FROM cx.links l WHERE l.nid=d.id))"""
+    known, fresh, ratios = db.execute(f"""SELECT count(*),count(*) FILTER(WHERE f.checked_at>=?),
+        count({FAVORITE_RATING_RATIO}) FROM collected.favorites f NOT INDEXED {e_join}
+        LEFT JOIN collected.rating_counts rc ON rc.gid=f.gid""", (now-7*86400,)).fetchone()
+    nh_known = db.execute(f"""SELECT count(*) FROM nh.nh_details d NOT INDEXED {n_join}
+        WHERE d.favorites IS NOT NULL""").fetchone()[0]
+    return total, known, nh_known, fresh, ratios
+
+
+def _ordered_counts(db,sort,tagged,offset,size,where,params):
+    # Scan the site-specific count index. SQLite only sorts a single group of
+    # equal counts at a time, preserving the global gid/nid tie breakers.
+    if sort.startswith("nh_"):
+        join = ("CROSS JOIN hits h ON h.work=coalesce(l.gid,-d.id)" if tagged else
+                "CROSS JOIN cx.native n ON n.id=d.id AND (n.available=1 OR l.gid IS NOT NULL)")
+        sql = f"""SELECT l.gid,d.id FROM nh.nh_details d INDEXED BY nh_favorites
+            LEFT JOIN cx.links l ON l.nid=d.id {join} WHERE d.favorites IS NOT NULL AND {where}
+            ORDER BY {SORT[sort]}, l.gid DESC,d.id DESC"""
+    else:
+        join = "hits h ON h.work=f.gid" if tagged else "cx.editions e ON e.gid=f.gid"
+        sql = f"""SELECT f.gid,l.nid FROM collected.favorites f INDEXED BY favorites_count_gid
+            CROSS JOIN {join} LEFT JOIN cx.links l ON l.gid=f.gid WHERE {where}
+            ORDER BY {SORT[sort]}, f.gid DESC"""
+    return db.execute(sql+" LIMIT ? OFFSET ?", (*params,size,offset)).fetchall()
+
+
+def _complete(db, catalog, site):
+    """Check available metadata, never initiate cover downloads while searching."""
+    from covers import normalize_cover_url, CoverUnavailable
+    def valid(url):
+        try:
+            return bool(normalize_cover_url(url))
+        except (CoverUnavailable, ValueError):
+            return False
+    db.create_function("has_thumb",1,valid,deterministic=True)
+    ex = ("f.favorite_count IS NOT NULL AND g.posted>0 AND has_thumb(g.thumb)"
+          if catalog.has_thumb else "0")
+    nh = """d.favorites IS NOT NULL AND d.uploaded>0 AND EXISTS
+        (SELECT 1 FROM nh.nh_covers t WHERE t.id=c.nid AND length(t.path)>0)"""
+    if site in ("ex","ex_only"):
+        return ex
+    if site in ("nh","nh_only"):
+        return nh
+    return f"(c.gid IS NULL OR ({ex})) AND (c.nid IS NULL OR ({nh}))"
+
+
+def _page_query(cross, db, s, site, mode, sort, query, page, limit, count_only):
+    from app import FAVORITE_RATING_RATIO
+    from dataclasses import replace
+    start = time.monotonic()
+    now = int(time.time())
+    catalog = cross.catalog
+    native = site in ("nh","nh_only")
+    complete = query.get("complete",["0"])[0]
+    if complete not in ("0","1"):
+        raise ValueError("资料完整筛选值无效。")
+    key = (cross.version(),site,mode,sort,limit,s,tuple(query.get(k,[""])[0] for k in RANGES),complete)
+    cache = cross.search_cache.get(key)
+    if cache and start-cache[1] < 90:
+        _,snapshot,coverage,window = cache
+        total = coverage[0]
+        if count_only:
+            return {"total":total}
+        page = min(page,max(1,math.ceil(total/limit)))
+        if page in window:
+            cross.last_page = cache
+            return coverage, page, window[page]
+    else:
+        snapshot,coverage,window = start,None,{}
+    plain = not s.title and not s.include_inactive and not s.categories
+    materialize = plain and bool((site=="all" and (s.tags or s.excluded_tags)) or (native and s.tags))
+    where, params = _where(catalog,replace(s,excluded_tags=()) if materialize else s,query,mode)
+    if complete=="1":
+        where += " AND " + _complete(db,catalog,site)
+    by_count = sort in ("favorites","favorites_asc","nh_favorites","nh_favorites_asc")
+    indexed = plain and (site=="all" or materialize)
+    fast = indexed and where=="1"
+    # A count range on the sorted site also excludes all unknown counts.
+    other = ("ex_min","ex_max") if sort.startswith("nh_") else ("nh_min","nh_max")
+    bounded = (indexed and mode=="any" and not s.minimum_rating and complete=="0"
+               and bool(params) and not any(query.get(k,[""])[0] for k in other))
+    if materialize:
+        _tag_hits(catalog,db,s,site)
+        candidates,values = _hit_keys(),()
+    else:
+        candidates,values = _candidates(catalog,db,s,site)
+    args = (*values,*params)
+    sql = f"WITH candidates(gid,nid,mode) AS ({candidates}) "
+    needs_e = s.minimum_rating or complete=="1" or sort in ("newest","oldest","rating","pages","ex_posted")
+    gallery = "LEFT JOIN gallery g ON g.gid=c.gid" if needs_e else ""
+    tail = f""" FROM candidates c {gallery}
+          LEFT JOIN collected.favorites f ON f.gid=c.gid
+          LEFT JOIN collected.rating_counts rc ON rc.gid=c.gid
+          LEFT JOIN nh.nh_details d ON d.id=c.nid WHERE {where}"""
+    if count_only:
+        if fast and materialize:
+            return {"total":db.execute("SELECT count(*) FROM hits").fetchone()[0]}
+        return {"total":db.execute(sql+"SELECT count(*)"+tail,args).fetchone()[0]}
+    if coverage is None:
+        if fast and (not materialize or db.execute("SELECT count(*) FROM hits").fetchone()[0]>50000):
+            coverage = _all_coverage(db,materialize,now)
+        else:
+            coverage = tuple(db.execute(sql+f"""SELECT count(*),count(f.favorite_count),
+                count(d.favorites),count(*) FILTER(WHERE f.checked_at>=?),count({FAVORITE_RATING_RATIO})"""+tail,
+                (*values,now-7*86400,*params)).fetchone())
+    total, known, nk, _, _ = coverage
+    pages = max(1,math.ceil(total/limit))
+    page = min(page,pages)
+    first,last = max(1,page-4),min(pages,page+6)
+    offset, size = (first-1)*limit, (last-first+1)*limit
+    if (fast or bounded) and by_count and (not materialize or total>5000):
+        ranked = nk if sort.startswith("nh_") else known
+        take = max(0,min(ranked-offset,size))
+        rows = _ordered_counts(db,sort,materialize,offset,take,where,params) if take else []
+        if len(rows)<size and offset+len(rows)<total:
+            rows.extend(_unknown_counts(db,sort,materialize,max(0,offset-ranked),size-len(rows)))
+    elif fast and materialize and not native and sort in ("newest","oldest"):
+        # Only look up the native upload date when E has no publication date.
+        rows = db.execute(f"""SELECT g.gid,CASE WHEN h.work<0 THEN -h.work END AS nid,
+                coalesce(g.posted,(SELECT uploaded FROM nh.nh_details WHERE id=
+                    CASE WHEN h.work<0 THEN -h.work ELSE (SELECT nid FROM cx.links WHERE gid=h.work) END)) AS posted
+            FROM hits h LEFT JOIN gallery g ON g.gid=h.work ORDER BY {SORT[sort]},g.gid DESC,nid DESC
+            LIMIT ? OFFSET ?""",(size,offset)).fetchall()
+    else:
+        posted = "d.uploaded" if native or not needs_e else "coalesce(g.posted,d.uploaded)"
+        page_count = "NULL"
+        if sort == "pages":
+            n_pages = "(SELECT pages FROM nh.works WHERE id=c.nid)"
+            page_count = n_pages if native else f"coalesce(g.filecount,{n_pages})"
+        rows = db.execute(sql+f"""SELECT c.gid,c.nid,{posted} AS posted,{page_count} AS pages,
+            {FAVORITE_RATING_RATIO} AS ratio"""+tail+
+            f" ORDER BY {SORT[sort]},c.gid DESC,c.nid DESC LIMIT ? OFFSET ?", (*args,size,offset)).fetchall()
+    ids = [(r[0],r[1]) for r in rows]
+    for p in range(first,last+1):
+        window[p] = ids[(p-first)*limit:(p-first+1)*limit]
+    window = {p:w for p,w in window.items() if abs(p-page)<=12}
+    if len(cross.search_cache)>=6 and key not in cross.search_cache:
+        del cross.search_cache[next(iter(cross.search_cache))]
+    cross.last_page = cross.search_cache[key] = (key,snapshot,coverage,window)
+    return coverage, page, window[page]
+
+
+def search(cross, query, *, count_only=False):
     start = time.monotonic()
     catalog = cross.catalog
     site = query.get("site",["ex"])[0]
@@ -190,50 +420,14 @@ def search(cross, query, *, count_only=False):
     native = site in ("nh","nh_only")
     allow_empty = site == "ex" and mode == "any" and not sort.startswith("nh_") and not any(
         k in query for k in ("nh_min", "nh_max"))
-    with cross.connection(empty=allow_empty) as db:
-        candidates, values = _candidates(catalog, db, s, site)
-        where, params = _where(catalog, s, query, mode)
-        args = (*values, *params)
-        sql = f"""WITH candidates(gid,nid,mode) AS ({candidates}) """
-        needs_e = s.minimum_rating or sort in ("newest","oldest","rating","pages","ex_posted")
-        gallery = "LEFT JOIN gallery g ON g.gid=c.gid" if needs_e else ""
-        tail = f""" FROM candidates c {gallery}
-          LEFT JOIN collected.favorites f ON f.gid=c.gid
-          LEFT JOIN collected.rating_counts rc ON rc.gid=c.gid
-          LEFT JOIN nh.nh_details d ON d.id=c.nid
-          WHERE {where}"""
-        now = int(time.time())
+    with cross.connection(empty=allow_empty, temp=True) as db:
+        result = _page_query(cross, db, s, site, mode, sort, query, page, limit, count_only)
         if count_only:
-            return {"total": db.execute(sql+"SELECT count(*)"+tail,args).fetchone()[0]}
-        key = (cross.version(), site, mode, sort, limit, s, tuple(query.get(k,[""])[0] for k in RANGES))
-        cache = cross.last_page
-        if cache and cache[0]==key and start-cache[1]<60:
-            _,snapshot,coverage,window = cache
-        else:
-            snapshot, window = start, {}
-            coverage = tuple(db.execute(sql+f"""SELECT count(*), count(f.favorite_count),
-                count(d.favorites),count(*) FILTER(WHERE f.checked_at>=?),count({FAVORITE_RATING_RATIO})"""+tail,
-                (*values,now-7*86400,*params)).fetchone())
+            return result
+        coverage, page, ids = result
         total, known, nk, fresh, ratios = coverage
-        pages = max(1, math.ceil(total/limit))
-        page = min(page,pages)
-        posted = "d.uploaded" if native or not needs_e else "coalesce(g.posted,d.uploaded)"
-        page_count = "NULL"
-        if sort == "pages":
-            n_pages = "(SELECT pages FROM nh.works WHERE id=c.nid)"
-            page_count = n_pages if native else f"coalesce(g.filecount,{n_pages})"
-        if page not in window:
-            # Cache identifiers, never covers or personal card data. A click on
-            # the adjacent page costs only the joins for the visible works.
-            offset = (page-1)*limit
-            rows = db.execute(sql+f"""SELECT c.gid,c.nid,{posted} AS posted,{page_count} AS pages,
-                 {FAVORITE_RATING_RATIO} AS ratio"""+tail+
-                 f" ORDER BY {SORT[sort]}, c.gid DESC, c.nid DESC LIMIT ? OFFSET ?",
-                 (*args,limit*2,offset)).fetchall()
-            ids = [(r[0],r[1]) for r in rows]
-            window = {page:ids[:limit],page+1:ids[limit:]}
-        cross.last_page = (key,snapshot,coverage,window)
-        items = [card(db,gid,nid,prefer_n=native) for gid,nid in window[page]]
+        pages = max(1,math.ceil(total/limit))
+        items = [card(db,gid,nid,prefer_n=native) for gid,nid in ids]
     details = catalog._filter_info(s,query,items)
     details["tag_labels"] = labels(catalog,details["tag_labels"])
     return dict(items=items, total=total, pages=pages, page=page, limit=limit, site=site, sort=sort,
@@ -255,8 +449,8 @@ def native_info(db, nid):
         (nid,)).fetchone()
     if not row:
         return None
-    return {**dict(row), "tags":[r[0] for r in db.execute("""SELECT name FROM cx.postings p
-        JOIN cx.terms t ON t.id=p.term WHERE p.id=? ORDER BY name""", (nid,))]}
+    return {**dict(row), "tags":[r[0] for r in db.execute("""SELECT t.name FROM json_each((SELECT terms FROM cx.native WHERE id=?)) p
+        JOIN cx.terms t ON t.id=p.value ORDER BY t.name""", (nid,))]}
 
 
 def enrich(db, item, *, nid=None, prefer_n=False):
@@ -276,6 +470,10 @@ def enrich(db, item, *, nid=None, prefer_n=False):
             entry.update(id=automatic or mapped, reason="手动绑定" if mode=="manual" else "自动匹配")
         elif reason == "自动匹配":
             entry["reason"] = "关联存在冲突，需手动确认"
+        if not mapped and candidates and db.execute(
+                "SELECT 1 FROM cx.dismissed WHERE gid=?", (gid,)).fetchone():
+            candidates = None
+            entry["reason"] = "候选已否决"
         item["nh"] = entry
     elif not nid:
         nid = -gid
@@ -356,7 +554,8 @@ def mark(cross, gids, state, *, search=False, opened=False):
     if not opened and (not isinstance(state,str) or state not in READING_STATES):
         raise ValueError("请选择有效的阅读状态。")
     ids = mapping(cross,gids)
-    now = int(time.time())
+    # Retain subsecond ordering when two previously independent marks are joined.
+    now = int(time.time()) if opened else time.time()
     changes = {s:0 for s in READING_STATES}
     rows = []
     with cross.catalog.favorites.connection() as db:
@@ -385,9 +584,13 @@ def mark(cross, gids, state, *, search=False, opened=False):
                     (key,state,now))
             result = dict(db.execute("SELECT * FROM record_status WHERE gid=?",(key,)).fetchone())
             result["opened_count"] = sum(row["opened_count"] for row in old)+int(opened)
+            first = [r["first_opened_at"] for r in old if r["first_opened_at"] is not None]
+            last = [r["last_opened_at"] for r in old if r["last_opened_at"] is not None]
+            result["first_opened_at"] = min(first + ([now] if opened else []),default=None)
+            result["last_opened_at"] = max(last + ([now] if opened else []),default=None)
             if opened:
                 result["state"] = previous
-                result["first_opened_at"] = min([r["first_opened_at"] for r in old if r["first_opened_at"]]+[now])
+                result["state_updated_at"] = old[0]["state_updated_at"] if old else None
                 return result
             rows.append(result)
     return dict(updated=len(rows), state=state, items=rows, state_changes=changes)

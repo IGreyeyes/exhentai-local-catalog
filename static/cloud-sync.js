@@ -79,7 +79,9 @@
     text("sync-version",source+(remote && current.ex_enabled ? " #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" : ""));
     text("sync-size",remote ? stamp(remote.time)+(remote.size ? " · "+(remote.delta?"增量包 ":"完整包 ")+bytes(remote.size) : "") :
       official && s.official_cached ? "已缓存官方订阅配置" : "");
-    const notice=[s.cache_fallback && official ? "官方配置暂时无法更新，沿用本地缓存。" : "",remote?.notice].filter(Boolean).join(" ");
+    const space=remote?.size&&remote.space;
+    const estimate=space?"还需下载 "+bytes(space.remaining)+" · 预计需空间 "+bytes(space.required)+" · 可用 "+bytes(space.free)+(space.enough?"":"（空间不足）"):"";
+    const notice=[estimate,s.cache_fallback && official ? "官方配置暂时无法更新，沿用本地缓存。" : "",remote?.notice].filter(Boolean).join(" ");
     ui("sync-notice").hidden=!notice;
     text("sync-notice",notice);
     text("cloud-sync-last",!current.ex_enabled?(s.components?.nh_catalog?"N 站目录已同步 · "+stamp(s.components.nh_catalog.time):"尚未同步 N 站目录"):local.time ? "上次同步成功 #"+local.version+" · "+stamp(local.time)+" · 新增 "+num(local.added)+

@@ -282,6 +282,21 @@
     message(merged?"收藏数合并已完成":state.message,state.phase==="failed"||state.phase==="interrupted");
     controls();
   }
+  ui("cover-repair").onclick=async()=>{
+    const button=ui("cover-repair"),note=ui("cover-repair-feedback");
+    button.disabled=true;
+    note.textContent="正在核对两站封面缓存…";note.classList.remove("error");
+    try{
+      const r=await fetch("/api/covers/repair",{method:"POST",headers:{"Content-Type":"application/json",
+        "X-Catalog-Token":token},body:"{}",signal:AbortSignal.timeout(120000)});
+      const result=await r.json();
+      if(!r.ok)throw Error(result.error||"整理失败，请检查读写权限。");
+      note.textContent="整理完成，清除 E/EX "+number(result.ex)+" 条、N 站 "+number(result.nh)+" 条失效记录。图片文件已保留。";
+      await refresh();
+    }catch(e){
+      note.textContent=e.name==="Error"?e.message:"连接中断，整理结果暂时无法确认，请刷新核对。";note.classList.add("error");
+    }finally{button.disabled=false}
+  };
   async function refresh(){
     if(polling||busy||window.catalogStopped)return;
     polling=true;

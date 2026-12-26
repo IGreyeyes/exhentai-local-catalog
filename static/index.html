@@ -81,8 +81,10 @@
               <button type="button" data-example="other:anthology">合集</button>
               <button type="button" data-example="language:japanese">日语</button>
               <button type="button" data-example="language:english">英语</button>
+              <button type="button" id="open-library" aria-haspopup="dialog">最近搜索与方案</button>
               <button type="button" id="reset-filters"><span data-symbol="rotate-ccw"></span>重置</button>
             </div>
+            <p id="library-feedback" role="status" hidden></p>
             <div id="query-info" hidden></div>
             <details class="advanced-filters" id="search-advanced">
               <summary><span>更多筛选</span><span class="filter-summary" id="search-filter-summary">排除标签、黑名单与历史记录</span></summary>
@@ -114,7 +116,9 @@
               <div class="blacklist-heading"><label class="checkbox"><input id="use-tag-blacklist" type="checkbox" checked>本次搜索应用持久黑名单</label><button type="button" class="button secondary" id="save-excluded-blacklist" disabled>将当前排除标签加入黑名单</button></div>
               <div id="blacklist-tags" class="blacklist-tags"><span class="blacklist-empty">黑名单为空</span></div>
               <p id="blacklist-status" class="field-hint">黑名单保存在本地收藏资料库中，关闭服务或重启电脑后仍会保留。</p>
-            </div><label class="checkbox"><input id="include-inactive" type="checkbox">包含已移除、已隐藏及旧版本记录</label><details id="rating-system-guide" class="rating-system-guide"><summary>收藏/评分怎么算？查看评级标准</summary><div class="rating-guide-content"><p>正在读取评级标准…</p></div></details>
+            </div><label class="checkbox"><input id="complete-only" type="checkbox">仅显示资料完整的作品</label>
+            <p class="field-hint">要求有收藏数、封面地址和上传时间。双站合并的作品须两站均具备。</p>
+            <label class="checkbox"><input id="include-inactive" type="checkbox">包含已移除、已隐藏及旧版本记录</label><details id="rating-system-guide" class="rating-system-guide"><summary>收藏/评分怎么算？查看评级标准</summary><div class="rating-guide-content"><p>正在读取评级标准…</p></div></details>
               <p id="translation-status" class="field-hint"></p>
               <div class="drawer-actions"><span id="preview-total" role="status"></span><button type="button" id="cancel-filter" class="button secondary">取消</button><button type="button" id="apply-filter" class="button primary">应用筛选</button></div>
             </div>
@@ -254,5 +258,18 @@
   </div>
   <script src="/release-notes.js"></script>
   <script src="/platform.js"></script>
+  <dialog id="filter-library" aria-labelledby="library-title">
+    <div class="library-head"><h2 id="library-title">最近搜索与方案</h2><button id="close-library" type="button" aria-label="关闭搜索方案">关闭</button></div>
+    <form id="save-filter-form">
+      <input id="preset-name" placeholder="给当前筛选起个名字" aria-label="方案名称" autocomplete="off" maxlength="36" required>
+      <button class="button primary">收藏当前筛选</button>
+    </form>
+    <p id="library-note" role="status"></p>
+    <h3>收藏的方案</h3>
+    <div id="saved-filters" class="filter-list"></div>
+    <div class="library-head"><h3>最近搜索</h3><button id="clear-recent" type="button">清空最近搜索</button></div>
+    <label class="checkbox"><input id="remember-recent" type="checkbox">在本地资料库保留最近 15 次搜索</label>
+    <div id="recent-filters" class="filter-list"></div>
+  </dialog>
 </body>
 </html>

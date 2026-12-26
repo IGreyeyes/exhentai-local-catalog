@@ -131,9 +131,16 @@
       if(options.recordControls&&item.opened_count)head.append(node("span","opened-badge",`已点开 ${number(item.opened_count)} 次`));
       else if(options.recordControls)head.append(node("span","opened-badge","从未点开"));
       head.append(node("span","saved-id",`ID ${item.gid}`));content.append(head);
-      const link=sourceURL(item.source_url),title=node(link?"a":"span","saved-title",item.title||item.title_jpn||`作品 ID ${item.gid}`);
+      const link=sourceURL(item.source_url),dest=window.nhLinks.destination(item,link);
+      const title=node(dest.href?"a":"span","saved-title",item.title||item.title_jpn||`作品 ID ${item.gid}`);
       const captured=dateParts(item.recorded_at||item.checked_at);title.title=`${title.textContent}\nID ${item.gid} · ${sources[item.source]||"来源未知"}\n记录于 ${captured.date} ${captured.time}`;
-      if(link){title.href=link;title.target="_blank";title.rel="noopener noreferrer";trackLink(title,item);}content.append(title);
+      if(dest.hint)title.title+="\n"+dest.hint;
+      if(dest.href){
+        title.href=dest.href;title.target="_blank";title.rel="noopener noreferrer";
+        if(dest.label)title.dataset.nhGid=item.gid;
+        if(options.onOpen)title.onclick=()=>{if(!window.nhLinks.destination(item,link).searchOnly)options.onOpen(item);};
+      }
+      content.append(title);
       if(item.title_jpn&&item.title_jpn!==item.title)content.append(node("p","saved-subtitle",item.title_jpn));
       const details=node("div","saved-metadata");
       if(item.metadata_available){
@@ -187,11 +194,12 @@
       if(item.source)stamp.append(node("span","saved-source",sources[item.source]||"来源未知"));footer.append(stamp);
       const actions=node("div","saved-footer-actions");
       if(link){const open=node("a","","查看源站 ↗");open.href=link;open.target="_blank";open.rel="noopener noreferrer";trackLink(open,item);actions.append(open);}footer.append(actions);
-      card.append(footer);if(options.recordControls)updateRecord(card,item,options.recordBusy);return card;
+      card.append(footer);if(options.recordControls)updateRecord(card,item,options.recordBusy);
+      if(!options.detail)window.shelf?.decorate(card,item,options);
+      window.nhLinks.decorate(card,item,dest,options.detail);
+      return card;
     }
-    const card=recordCard(item);
-    if(!options.detail)window.shelf?.decorate(card,item,options);
-    return card;
+    return recordCard(item);
   }
   function categoryFilter(container,label="作品类型"){
     const picker=node("details","category-picker"),summary=node("summary"),panel=node("div","category-picker-panel");

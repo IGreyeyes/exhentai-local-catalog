@@ -449,7 +449,7 @@
   ui("maintenance-stop").onclick=()=>action("stop");
   if(location.hash==="#stop")showStop();
   controls();
-  (async()=>{try{const response=await fetch("/api/status");if(!response.ok)throw new Error();const data=await response.json();token=data.action_token||"";await refresh();}catch(error){message("维护工具未连接，请重启服务后刷新。",true);}})();
+  (async()=>{try{const response=await fetch("/api/status");if(!response.ok)throw new Error();const data=await response.json();token=data.action_token||"";window.nhLinks.setupMaintenance(data.nh_catalog,token);await refresh();}catch(error){message("维护工具未连接，请重启服务后刷新。",true);}})();
   setInterval(refresh,3000);
   setInterval(()=>{if(catalogRequest||state?.busy&&["prepare","apply"].includes(state.kind))renderCatalog();},1000);
 })();

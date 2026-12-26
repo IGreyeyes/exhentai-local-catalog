@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/records.css">
   <link rel="stylesheet" href="/client-updates.css">
+  <script src="/nh-links.js" defer></script>
   <script src="/gallery-cards.js" defer></script>
   <script src="/cover-retry.js" defer></script>
   <script src="/tag-exclusions.js" defer></script>
@@ -192,7 +193,7 @@
           </div>
         </details>
         <section class="results-section" aria-labelledby="results-heading">
-          <div class="results-heading"><div><h2 id="results-heading">资料库概况</h2><p id="results-summary" aria-live="polite"></p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">收藏数</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target"><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option></select></label></div></div>
+          <div class="results-heading"><div><h2 id="results-heading">资料库概况</h2><p id="results-summary" aria-live="polite"></p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">收藏数</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target" title="打开作品时使用" disabled><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option><option value="nhentai.net">N 站</option></select></label></div></div>
           <p id="favorite-coverage" class="coverage-note" hidden></p><p id="cover-retry-feedback" class="field-hint cover-retry-feedback" role="status" hidden></p>
           <div id="results" aria-busy="false"></div>
           <nav class="pagination" id="pagination" aria-label="搜索结果翻页" hidden><span id="page-range"></span><div><button class="button secondary" id="previous">上一页</button><label><input id="page-input" type="number" min="1" value="1" aria-label="页码"><span id="page-total"></span></label><button class="button secondary" id="jump-page">跳转</button><button class="button secondary" id="next">下一页</button></div></nav>

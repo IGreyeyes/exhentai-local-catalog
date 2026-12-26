@@ -38,6 +38,22 @@ body .record-display-controls :is(label:not(.category-picker label),.category-co
 body .record-display-controls :is(select,.category-picker>summary,.button) {border:0;color:var(--text);background:var(--wash);font-size:13px;min-height:34px;height:34px;padding:0 9px;border-radius:6px;width:auto}
 body .record-display-controls .category-picker>summary {padding-right:25px}
 .record-display-controls .category-control {order:-2}
+.nh-panel,.nh-binding,.nh-actions {display:flex;flex-wrap:wrap;align-items:center;gap:7px 12px;min-width:0}
+.nh-panel,.nh-binding,.nh-feedback,#nh-result {font-size:13px;color:var(--muted);line-height:1.65;overflow-wrap:anywhere}
+.nh-panel:has(a:not([hidden])),.nh-panel:has(.nh-feedback:not(:empty)) {margin:-4px 0 15px}
+.nh-panel a,.nh-binding a,#nh-directory a {color:var(--accent);text-decoration:underline;text-underline-offset:3px}
+.nh-feedback,#nh-result {color:var(--positive)}
+.nh-feedback.error,#nh-result.error {color:var(--accent)}
+.nh-binding,#nh-directory {margin-top:18px;padding-top:15px;border-top:1px solid var(--line)}
+.nh-binding input {flex:1 1 175px;min-width:0;width:100%;font-size:13px}
+.nh-binding .button {font-size:12px;min-height:32px;padding:5px 10px}
+.nh-binding .nh-feedback {flex-basis:100%}
+.nh-tag {font-size:12px;font-weight:500;color:var(--accent);white-space:nowrap}
+.nh-tag.direct {color:var(--positive)}
+#nh-progress {margin:10px 0 0;width:100%;accent-color:var(--accent);height:9px}
+#nh-result {margin:8px 0 0}
+#nh-directory {scroll-margin-top:150px}
+#nh-directory .maintenance-row {flex-wrap:wrap;gap:10px}
 .sort-label {order:-1}
 .view-feedback,.pref-result,.reading-result,.detail-index {font-size:12px;color:var(--muted)}
 .view-feedback:empty {display:none}

@@ -218,6 +218,7 @@
     $("record-state-overview").replaceChildren(...overview.map(item=>{const active=item.opened?$("record-opened").value===item.opened:item.value==="all"?$("record-state").value==="all"&&$("record-opened").value==="all":$("record-state").value===item.value;const button=node("button",`state-summary-button${active?" active":""}`);button.type="button";button.append(node("span","",item.label),node("strong","",number(item.count)));button.onclick=()=>{if(item.opened)$("record-opened").value=item.opened;else if(item.value==="all"){$("record-state").value="all";$("record-opened").value="all";}else $("record-state").value=item.value;load();};return button;}));
   }
   function render(){
+    window.nhLinks.updatePanel(current.nh_catalog);
     const {summary}=current,latest=dateParts(summary.last_recorded_at||summary.last_checked_at);
     $("saved-total").textContent=number(summary.total);$("nav-count").textContent=number(summary.total);$("saved-recent").textContent=number(summary.recent_7_days);
     $("saved-latest").textContent=latest.date;$("saved-latest-time").textContent=latest.time;
@@ -360,6 +361,8 @@
       if(!response.ok||!preferencesResponse.ok)throw new Error(status.error||preferences.error||"无法读取服务状态");
       window.galleryCards.renderRatingGuide(status.favorite_rating_system);
       actionToken=status.action_token||"";
+      window.nhLinks.setup(status.nh_catalog,preferences.title_links,actionToken,
+        ()=>{if(current)render();},()=>{if(current&&!loading)load(current.page,false,false);});
       window.tagSuggestions.setup(status,preferences);
       if(views.includes(preferences.records_view))view=preferences.records_view;
       else if(legacyView)await post("view",{view:legacyView});

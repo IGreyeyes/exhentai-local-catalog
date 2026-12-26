@@ -34,6 +34,7 @@ from collector_identity import MAX_IDENTITY_BYTES, parse_identity
 from subscription import Subscription
 from sync_publisher import configured_publisher
 from network_settings import NetworkSettings
+import nh_catalog
 from release_history import ReleaseHistory
 from runtime_paths import library_lock, library_root, resource_root
 
@@ -838,6 +839,7 @@ class Server(ThreadingHTTPServer):
         self.action_token = secrets.token_urlsafe(32)
         project_root = catalog.path.parent.parent if catalog.path.parent.name=="data" else catalog.path.parent
         self.network = NetworkSettings(project_root)
+        self.nh_index = nh_catalog.NHIndex(project_root / "data", self.network)
         self.release_history = ReleaseHistory(network=self.network)
         self.catalog_gate = threading.RLock()
         self.record_reader = RecordReader()
@@ -945,6 +947,8 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self.shutdown,daemon=True).start()
 
     def server_close(self):
+        if hasattr(self, "nh_index"):
+            self.nh_index.close()
         if getattr(self, "publisher", None):
             self.publisher.close()
         if hasattr(self,"cloud_sync"):
@@ -1037,6 +1041,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(self.server.release_history.info())
             elif request.path == "/api/maintenance":
                 self.reply({**self.server.maintenance.status(), "cover_cache": self.server.cover_cache.stats()})
+            elif request.path == "/api/nh/status":
+                self.reply(self.server.nh_index.status())
             elif match := re.fullmatch(r"/api/cover/(\d{1,18})/status", request.path):
                 try:
                     with self.server.catalog_gate:
@@ -1056,11 +1062,13 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path.startswith("/api/"):
                 with self.server.catalog_gate:
                     if request.path == "/api/status":
-                        self.reply({**self.server.catalog.status(),"action_token":self.server.action_token})
+                        self.reply({**self.server.catalog.status(),"action_token":self.server.action_token,
+                                    "nh_catalog":self.server.nh_index.status()})
                     elif request.path == "/api/collector":
                         self.reply(public_collector_result(self.server.collector.status()))
                     elif request.path == "/api/preferences":
-                        self.reply(self.server.catalog.preferences())
+                        self.reply({**self.server.catalog.preferences(),
+                                    "title_links": nh_catalog.preferences(self.server.catalog.favorites)})
                     elif request.path == "/api/tags":
                         self.reply(self.server.catalog.suggest(query.get("q", [""])[0], query.get("hide_namespace", ())))
                     elif request.path == "/api/tags/browse":
@@ -1069,15 +1077,19 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(self.server.catalog.tag_labels(query.get("tag", [])))
                     elif request.path == "/api/search/count":
                         self.reply(self.server.catalog.preview_count(query))
-                    elif request.path == "/api/search":
-                        self.reply(self.server.catalog.search(query))
-                    elif request.path == "/api/records":
-                        self.reply(self.server.catalog.recorded(query, self.server.record_reader))
+                    elif request.path in {"/api/search", "/api/records"}:
+                        catalog = self.server.catalog
+                        result = (catalog.search(query) if request.path == "/api/search"
+                                  else catalog.recorded(query, self.server.record_reader))
+                        self.server.nh_index.resolve(result["items"], catalog.favorites)
+                        result["nh_catalog"] = self.server.nh_index.status()
+                        self.reply(result)
                     else:self.reply({"error":"接口不存在。"},status=404)
             else:
                 files = {"/": ("index.html", "text/html"), "/records": ("records.html", "text/html"), "/records/": ("records.html", "text/html"), "/maintenance": ("maintenance.html", "text/html"), "/maintenance/": ("maintenance.html", "text/html"), "/maintenance.css": ("maintenance.css", "text/css"), "/service.js": ("service.js", "text/javascript"), "/records.js": ("records.js", "text/javascript"), "/records.css": ("records.css", "text/css"), "/app.js": ("app.js", "text/javascript"), "/collector.js": ("collector.js", "text/javascript"), "/maintenance.js": ("maintenance.js", "text/javascript"), "/style.css": ("style.css", "text/css"), "/favicon.svg": ("favicon.svg", "image/svg+xml"), "/cover-placeholder.svg": ("cover-placeholder.svg", "image/svg+xml")}
                 files["/platform.js"] = ("platform.js", "text/javascript")
                 files["/gallery-cards.js"] = ("gallery-cards.js", "text/javascript")
+                files["/nh-links.js"] = ("nh-links.js", "text/javascript")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
                 files["/tag-exclusions.js"] = ("tag-exclusions.js", "text/javascript")
                 files["/tags"] = files["/tags/"] = ("tags.html", "text/html")
@@ -1156,7 +1168,22 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path == "/api/tags/exclusions":
+            if self.path in {"/api/nh/update", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping:
+                        raise ValueError("服务正在停止，请重新启动后再操作。")
+                    index = self.server.nh_index
+                    if self.path == "/api/nh/preferences":
+                        result = nh_catalog.preferences(self.server.catalog.favorites, payload)
+                    elif self.path == "/api/nh/bind":
+                        if not index.status()["available"]:
+                            raise ValueError("请先下载 N 站目录。")
+                        result = nh_catalog.bind(self.server.catalog, payload)
+                    elif payload:
+                        raise ValueError("目录操作不接受额外参数。")
+                    else:
+                        result = index.start() if self.path == "/api/nh/update" else index.stop()
+            elif self.path == "/api/tags/exclusions":
                 with self.server.catalog_gate:
                     result = self.server.catalog.edit_exclusions(payload)
             elif self.path == "/api/covers/retry":

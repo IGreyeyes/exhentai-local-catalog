@@ -320,6 +320,7 @@ function renderResults() {
   document.dispatchEvent(new Event("catalog:filters-changed"));
   const data = responseData;
   if (!data) return;
+  window.nhLinks.updatePanel(data.nh_catalog);
   const coverage=data.favorite_coverage;
   if(coverage) {
     $("favorite-coverage").hidden=false;
@@ -340,7 +341,7 @@ function renderResults() {
   data.items.forEach(item=>{
     const card=window.galleryCards.render({
       ...item,metadata_available:true,checked_at:item.favorite_checked_at,source:item.favorite_source,
-      source_url:item.gallery_path?`https://${$("link-target").value}${item.gallery_path}`:null,
+      source_url:item.gallery_path?`https://${$("link-target").value==="e-hentai.org"?"e-hentai.org":"exhentai.org"}${item.gallery_path}`:null,
     },{
       view:searchView,tags:data.tags,labels:tagLabels,collectorIdentity:data.collector_identity,
       onState:async ([gid],state)=>{
@@ -369,7 +370,6 @@ $("previous").onclick = () => goPage(responseData.page-1);
 $("next").onclick = () => goPage(responseData.page+1);
 $("jump-page").onclick = () => goPage($("page-input").value);
 $("page-input").onkeydown = event => { if(event.key === "Enter") { event.preventDefault(); goPage(event.target.value); } };
-$("link-target").onchange = () => renderResults();
 formCategory.onchange=values=>{if(!advanced.open)searchCategory.set(values);previewCount();window.collectorUI?.invalidatePreview();};
 searchCategory.onchange=values=>{
   formCategory.set(values);
@@ -409,7 +409,7 @@ function saveSearchSession() {
     tags, excludeTags, excludeSet, categories:formCategory.selected(),
     title:$("title-input").value, tagInput:$("tag-input").value, excludeInput:$("exclude-tag-input").value,
     minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
-    blacklist:$("use-tag-blacklist").checked, advanced:false, linkTarget:$("link-target").value,
+    blacklist:$("use-tag-blacklist").checked, advanced:false,
   };
   try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY})); }
   catch (error) { /* Searching remains available when session storage is disabled. */ }
@@ -418,7 +418,7 @@ function restoreSearchDraft(draft) {
   if (!draft || !Array.isArray(draft.tags) || !Array.isArray(draft.excludeTags)) return;
   tags=draft.tags.slice(0,12);excludeTags=draft.excludeTags;excludeSet=draft.excludeSet || "";
   formCategory.set(draft.categories||[]);
-  for (const [id,key] of [["minimum","minimum"],["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"],["link-target","linkTarget"]]) {
+  for (const [id,key] of [["minimum","minimum"],["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"]]) {
     if (typeof draft[key] === "string") $(id).value=draft[key];
   }
   $("include-inactive").checked=Boolean(draft.inactive);$("use-tag-blacklist").checked=draft.blacklist!==false;
@@ -529,6 +529,8 @@ async function start() {
     const data=await response.json(),preferences=await preferencesResponse.json();
     window.galleryCards.renderRatingGuide(data.favorite_rating_system);
     catalogActionToken=data.action_token||"";
+    window.nhLinks.setup(data.nh_catalog,preferences.title_links,catalogActionToken,renderResults,
+      ()=>{if(responseData)search(responseData.page,false,false);});
     window.tagSuggestions.setup(data,preferences);
     if(searchViews.includes(preferences.search_view))searchView=preferences.search_view;
     $("search-view").value=searchView;$("search-view").disabled=false;

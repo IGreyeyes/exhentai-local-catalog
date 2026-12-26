@@ -1,0 +1,336 @@
+"""Optional local N gallery index. Only public GitHub CSV metadata is downloaded."""
+from contextlib import closing
+import csv
+import hashlib
+import html
+import io
+import json
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import unicodedata
+from urllib.error import HTTPError
+from urllib.request import Request
+
+from network_settings import network_urlopen
+
+
+REPOSITORY = "van-geaux/nh-metadata-archive"
+TREE = f"https://api.github.com/repos/{REPOSITORY}/git/trees/main?recursive=1"
+DIRECTORY = f"https://github.com/{REPOSITORY}/tree/main/by_month"
+RAW = f"https://raw.githubusercontent.com/{REPOSITORY}"
+MONTH = r"by_month/(\d{4}-(?:0[1-9]|1[012]))\.csv"
+FIELDS = ("ID", "EN_TITLE", "JP_TITLE", "PAGES", "LANGUAGE", "ARTIST", "GROUP_NAME")
+TARGETS = ("source", "exhentai.org", "e-hentai.org", "nhentai.net")
+MODES = ("auto", "search")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def normalize(value):
+    return " ".join(unicodedata.normalize("NFKC", html.unescape(value or "")).casefold().split())
+
+
+def names(value):
+    return {normalize(s) for s in value.split(",")} - {"", "none", "n/a", "unknown"}
+
+
+def match(item, db):
+    """Only choose a unique, well-supported edition. Never substitute IDs between sites."""
+    title, jp = normalize(item.get("title")), normalize(item.get("title_jpn"))
+    pages = item.get("filecount")
+    if not (title or jp) or not pages:
+        return {"reason": "缺少标题或页数"}
+    tags = item.get("tags", [])
+    def parts(key):
+        return {normalize(t[len(key)+1:]) for t in tags if t.startswith(key + ":")}
+    language = parts("language") - {"translated", "rewrite"}
+    artists, groups = parts("artist"), parts("group")
+    rows = db.execute("""SELECT id, title, jp, lang, artist, circle FROM works
+        WHERE ((title=? AND title<>'') OR (jp=? AND jp<>'')) AND pages=? LIMIT 51""",
+        (title, jp, pages)).fetchall()
+    if not rows:
+        return {"reason": "标题和页数未匹配"}
+    if len(rows) > 50:
+        return {"reason": "同名候选过多"}
+    choices = []
+    for nid, en, original, lang, artist, circle in rows:
+        languages = names(lang) - {"translated", "rewrite"}
+        author, group = names(artist), names(circle)
+        if language and language != languages:
+            continue
+        if artists and author and not artists.intersection(author):
+            continue
+        if groups and group and not groups.intersection(group):
+            continue
+        creator = bool(artists.intersection(author) or groups.intersection(group))
+        both = bool(title and jp and title != jp and title == en and jp == original)
+        # Original-language entries often have no explicit language tag on E.
+        strong = (bool(language) and (creator or both)) or (
+            not language and languages == {"japanese"} and both and creator)
+        choices.append((nid, strong))
+    if len(choices) == 1 and choices[0][1]:
+        return {"id": choices[0][0], "reason": "自动匹配"}
+    if len(choices) > 1:
+        return {"reason": "有多个相近版本"}
+    return {"reason": "版本信息不足或不一致"}
+
+
+def preferences(store, values=None):
+    with store.connection() as db:
+        if values is None:
+            row = db.execute("SELECT value FROM app_settings WHERE key='title_links'").fetchone()
+            try:
+                values = json.loads(row[0]) if row else {}
+            except ValueError:
+                values = {}
+            if not isinstance(values, dict) or values.get("site") not in TARGETS or values.get("mode") not in MODES:
+                return {"site": "source", "mode": "auto"}
+        else:
+            if set(values) != {"site", "mode"} or values["site"] not in TARGETS or values["mode"] not in MODES:
+                raise ValueError("请选择有效的站点和跳转方式。")
+            db.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES('title_links',?)", (json.dumps(values),))
+    return values
+
+
+def bind(catalog, payload):
+    gid, nid = payload.get("gid"), payload.get("id")
+    if set(payload) != {"gid", "id"} or type(gid) is not int or not 0 < gid < 2**63:
+        raise ValueError("请选择有效的本地作品。")
+    if nid is not None and (type(nid) is not int or not 0 <= nid <= 999999999999):
+        raise ValueError("N 站编号无效。")
+    with catalog.connection() as db:
+        if not db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone():
+            raise ValueError("本地目录没有这部作品。")
+    key = f"nh_link:{gid}"
+    with catalog.favorites.connection() as db:
+        if nid is None:
+            db.execute("DELETE FROM app_settings WHERE key=?", (key,))
+        else:
+            db.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (key, str(nid)))
+    return {"gid": gid, "id": nid}
+
+
+def read_manifest(fetch):
+    try:
+        data = json.loads(fetch(TREE, 5 << 20))
+        revision = data["sha"]
+        if data.get("truncated"):
+            raise ValueError("目录清单不完整。")
+        months = {m[1]: item["sha"] for item in data["tree"]
+                  if (m := re.fullmatch(MONTH, item["path"])) and item["type"] == "blob"}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
+        # Public GitHub API quotas can be exhausted even when normal downloads work.
+        source = fetch(DIRECTORY, 6 << 20).decode()
+        ref = re.search(r'"currentOid"\s*:\s*"([a-f0-9]{40})"', source)
+        revision = ref[1] if ref else ""
+        months = dict.fromkeys(re.findall(r'"path"\s*:\s*"' + MONTH + '"', source), "")
+    if not re.fullmatch("[a-f0-9]{40}", revision) or not months:
+        raise ValueError("GitHub 月份清单不可用，请稍后重试。")
+    return revision, dict(sorted(months.items()))
+
+
+def csv_rows(data, month, check):
+    reader = csv.DictReader(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline=""))
+    if not set(FIELDS).issubset(reader.fieldnames or ()):
+        raise ValueError(f"{month} 月度文件字段不完整。")
+    count = 0
+    for row in reader:
+        if count % 500 == 0:
+            check()
+        if None in row or None in row.values() or not re.fullmatch(r"[1-9]\d{0,11}", row["ID"]) or not row["PAGES"].isdigit():
+            raise ValueError(f"{month} 第 {reader.line_num} 行格式异常。")
+        count += 1
+        yield (int(row["ID"]), normalize(row["EN_TITLE"]), normalize(row["JP_TITLE"]),
+               int(row["PAGES"]), row["LANGUAGE"], row["ARTIST"], row["GROUP_NAME"], month)
+    if not count:
+        raise ValueError(f"{month} 月度文件没有作品。")
+
+
+def metadata(path):
+    with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
+        db.execute("SELECT id,title,jp,pages,lang,artist,circle,month FROM works LIMIT 0")
+        revision, count, last = db.execute("SELECT revision,total,last FROM info").fetchone()
+        return {"available": True, "revision": revision, "total": count, "last": last}
+
+
+class NHIndex:
+    def __init__(self, directory, network):
+        self.path = Path(directory).resolve() / "nh-catalog.sqlite3"
+        self.network = network
+        self.lock = threading.RLock()
+        self.cancel = threading.Event()
+        self.thread = None
+        self.closed = False
+        self.state = {"busy": False, "phase": "idle", "message": "", "done": 0, "months": 0}
+        self.refresh()
+
+    def refresh(self):
+        self.info = {"available": False}
+        if self.path.is_file():
+            try:
+                self.info = metadata(self.path)
+            except (OSError, sqlite3.Error, TypeError):
+                self.state.update(phase="failed", message="N 站目录不可用，请重新下载。")
+
+    def status(self):
+        with self.lock:
+            return {**self.info, **self.state}
+
+    def resolve(self, items, store):
+        with self.lock:
+            if not self.info["available"] or not items:
+                return
+            try:
+                with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)) as db, store.connection() as saved:
+                    for item in items:
+                        link = match(item, db)
+                        row = saved.execute("SELECT value FROM app_settings WHERE key=?", (f"nh_link:{item['gid']}",)).fetchone()
+                        if row and re.fullmatch(r"\d{1,12}", row[0]):
+                            link["override"] = int(row[0])
+                        item["nh"] = link
+            except sqlite3.Error:
+                for item in items:
+                    item.pop("nh", None)
+                self.refresh()
+
+    def start(self):
+        with self.lock:
+            if self.closed or self.state["busy"]:
+                raise ValueError("服务正在关闭或已有 N 站目录任务运行。")
+            self.cancel.clear()
+            self.state.update(busy=True, phase="running", message="正在读取 GitHub 月份清单…", done=0, months=0)
+            self.thread = threading.Thread(target=self._run, name="nh-catalog", daemon=True)
+            self.thread.start()
+            return self.status()
+
+    def stop(self):
+        with self.lock:
+            if self.state["busy"]:
+                self.cancel.set()
+                self.state.update(phase="cancelling", message="正在取消，等待当前请求结束…")
+            return self.status()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.stop()
+        if self.thread:
+            self.thread.join(timeout=2)
+
+    def _check(self):
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    def _progress(self, message, **progress):
+        with self.lock:
+            self._check()
+            self.state.update(message=message, **progress)
+
+    def _fetch(self, url, limit):
+        request = Request(url, headers={"User-Agent":"ExCatalog-NH-Index", "Accept-Encoding":"identity"})
+        for attempt in range(3):
+            self._check()
+            try:
+                with network_urlopen(request, timeout=18, network=self.network) as response:
+                    size = int(response.headers.get("Content-Length", 0))
+                    data = bytearray()
+                    while chunk := response.read(256 * 1024):
+                        self._check()
+                        data.extend(chunk)
+                        if len(data) > limit:
+                            raise ValueError("目录文件超出大小限制。")
+                    if size and size != len(data):
+                        raise OSError("incomplete")
+                    return data
+            except OSError as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+                if attempt == 2 or isinstance(exc, HTTPError) and exc.code < 500:
+                    raise
+                self.cancel.wait(1+attempt)
+
+    def _build(self, revision, months, stage):
+        self._progress("正在准备 N 站目录…", months=len(months))
+        with closing(sqlite3.connect(stage.as_uri(), timeout=5, uri=True)) as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS works(id INTEGER PRIMARY KEY, title TEXT, jp TEXT, pages INTEGER,
+                    lang TEXT, artist TEXT, circle TEXT, month TEXT);
+                CREATE TABLE IF NOT EXISTS imports(month TEXT PRIMARY KEY, blob TEXT, revision TEXT);
+                CREATE TABLE IF NOT EXISTS info(revision TEXT, total INTEGER, last TEXT);
+                CREATE INDEX IF NOT EXISTS by_month ON works(month);
+            """)
+            if self.info["available"]:
+                db.execute("ATTACH DATABASE ? AS old", (self.path.as_uri()+"?mode=ro",))
+            cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
+            with db:
+                for month in cached.keys() - months.keys():
+                    db.execute("DELETE FROM works WHERE month=?", (month,))
+                    db.execute("DELETE FROM imports WHERE month=?", (month,))
+            for step, (month, blob) in enumerate(months.items()):
+                self._progress(f"正在处理 {month} 的作品…", done=step)
+                if month in cached and (cached[month][1] == revision or blob and cached[month][0] == blob):
+                    continue
+                reuse = self.info["available"] and blob and db.execute(
+                    "SELECT 1 FROM old.imports WHERE month=? AND blob=?", (month, blob)).fetchone()
+                if not reuse:
+                    data = self._fetch(f"{RAW}/{revision}/by_month/{month}.csv", 96 << 20)
+                    digest = hashlib.sha1(f"blob {len(data)}\0".encode(), usedforsecurity=False)
+                    digest.update(data)
+                    if blob and blob != digest.hexdigest():
+                        raise ValueError(f"{month} 月度文件校验未通过。")
+                    blob = digest.hexdigest()
+                with db:
+                    if month in cached:
+                        db.execute("DELETE FROM works WHERE month=?", (month,))
+                    if reuse:
+                        db.execute("INSERT INTO works SELECT * FROM old.works WHERE month=?", (month,))
+                    else:
+                        db.executemany("INSERT INTO works VALUES(?,?,?,?,?,?,?,?)", csv_rows(data, month, self._check))
+                    db.execute("INSERT OR REPLACE INTO imports VALUES(?,?,?)", (month,blob,revision))
+            self._progress("正在建立标题索引并检查目录…", done=len(months))
+            db.set_progress_handler(lambda: int(self.cancel.is_set()), 20000)
+            with db:
+                db.execute("CREATE INDEX IF NOT EXISTS by_title ON works(title,pages)")
+                db.execute("CREATE INDEX IF NOT EXISTS by_jp ON works(jp,pages)")
+                total = db.execute("SELECT count(*) FROM works").fetchone()[0]
+                db.execute("DELETE FROM info")
+                db.execute("INSERT INTO info VALUES(?,?,?)", (revision,total,max(months)))
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("新目录未通过完整性检查。")
+
+    def _run(self):
+        try:
+            revision, months = read_manifest(self._fetch)
+            self._check()
+            if revision == self.info.get("revision"):
+                message = "N 站目录已是当前公开版本。"
+            else:
+                stage = self.path.with_suffix(".partial")
+                self._build(revision, months, stage)
+                info = metadata(stage)
+                with self.lock:
+                    self._check()
+                    stage.replace(self.path)
+                    self.info = info
+                message = f"已更新 N 站目录，共 {info['total']:,} 条。返回列表即可按页匹配。"
+            phase = "success"
+        except Exception as exc:
+            phase = "failed"
+            if self.cancel.is_set() or isinstance(exc, Cancelled):
+                phase, message = "cancelled", "已取消。下次下载可复用已完成的月份。"
+            elif isinstance(exc, HTTPError):
+                message = f"GitHub 返回 HTTP {exc.code}，请稍后重试。"
+            elif isinstance(exc, (ValueError, csv.Error)) and not isinstance(exc, UnicodeError):
+                message = str(exc) if str(exc).startswith(("目录","GitHub","新目录","无法解密")) or re.match(r"^\d{4}-\d\d ", str(exc)) else "月度目录格式异常，请稍后重试。"
+            elif isinstance(exc, (sqlite3.Error, PermissionError)):
+                message = "目录写入或校验失败，请检查磁盘空间、文件占用及写入权限。"
+            else:
+                message = "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。"
+        with self.lock:
+            self.state.update(busy=False, phase=phase, message=message)

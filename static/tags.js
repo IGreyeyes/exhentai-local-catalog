@@ -4,6 +4,9 @@
   const number = n => n.toLocaleString("zh-CN");
   const original = new URLSearchParams(location.search);
   const from = original.get("from");
+  const exclude = "exclude_tag";
+  const initialOperation = original.get("operation") === exclude ? exclude : "tag";
+  original.delete("operation");
   const records = from === "records";
   const destination = records ? "/records" : "/";
   original.delete("from");
@@ -13,14 +16,18 @@
   const names = new Map(saved.names || []);
   const query = $("tag-query"), list = $("tag-list"), match = $("tag-match");
   let sort = saved.sort || "popular", namespace = saved.namespace || "", initial = saved.initial || "";
-  let operation = saved.operation || "tag", page = saved.page || 1;
+  let operation = saved.operation || initialOperation, page = saved.page || 1;
+  const bulk = window.tagExclusions, selectAll = $("tag-select-all");
+  let group = saved.group ?? original.get("exclude_set") ?? "";
+  let total = 0, editing = null, token = "";
+  let groupedOnPage = new Set();
   let request, timer, namespaces;
   query.value = saved.query || "";
   match.value = (saved.match || original.get("tag_mode")) === "or" ? "or" : "and";
 
   function remember() {
     history.replaceState({sort, namespace, initial, operation, page, query:query.value,
-      selection:[...selected], match:match.value,
+      selection:[...selected], group, match:match.value,
       names:[...selected.keys()].filter(tag => names.has(tag)).map(tag => [tag, names.get(tag)])}, "");
   }
   function element(tag, cls, text) {
@@ -45,15 +52,20 @@
     $("tag-feedback").classList.toggle("error", error);
   }
   function showChosen(b) {
-    const kind = selected.get(b.value);
+    const kind = selected.get(b.value) || (groupedOnPage.has(b.value) ? exclude : "");
     b.setAttribute("aria-pressed", String(!!kind));
     if (kind) b.dataset.kind = kind;
     else delete b.dataset.kind;
     b.setAttribute("aria-label", (kind ? (kind === "tag" ? "已包含 " : "已排除 ") : "") + b.title);
   }
   function renderSelection() {
-    $("tag-selected-count").textContent = "已选 " + selected.size + " 项";
-    $("tag-clear").hidden = !selected.size;
+    const count = selected.size + bulk.size(group);
+    $("tag-selected-count").textContent = "已选 " + number(count) + " 项";
+    $("tag-clear").hidden = !count;
+    selectAll.hidden = operation !== exclude;
+    selectAll.disabled = !total || !!editing;
+    selectAll.textContent = editing ? "处理中…" : total ? "全选 " + number(total) + " 项" : "全选";
+    selectAll.title = "排除当前筛选结果的所有页，保留已包含的标签";
     $("tag-selected").replaceChildren(...Array.from(selected, ([tag, kind]) => {
       const prefix = kind === "tag" ? "包含 " : "排除 ";
       const text = names.get(tag) || tag;
@@ -64,23 +76,92 @@
       chip.dataset.kind = kind;
       return chip;
     }));
+    if (group) {
+      const chip = button(bulk.label(group) + " ×", "");
+      chip.dataset.kind = exclude;
+      chip.title = "移除整组排除标签，或在上方点选单个标签取消排除";
+      chip.setAttribute("aria-label", "移除这组排除标签");
+      $("tag-selected").prepend(chip);
+    }
     for (const b of list.children) showChosen(b);
     const canSearch = [...selected.values()].includes("tag") || original.has("title");
-    $("tag-apply").textContent = records ? "筛选记录" : !canSearch && selected.size ? "带回搜索" : "搜索作品";
-    $("tag-apply").disabled = !records && !selected.size && !original.has("title") &&
-      !original.has("tag") && !original.has("exclude_tag");
+    $("tag-apply").textContent = records ? "筛选记录" : !canSearch && count ? "带回搜索" : "搜索作品";
+    $("tag-apply").disabled = !!editing || (!records && !count && !original.has("title") &&
+      !original.has("tag") && !original.has(exclude) && !original.has("exclude_set"));
+  }
+  function values(kind) {
+    return [...selected].filter(([, value]) => value === kind).map(([tag]) => tag);
+  }
+  function criteria() {
+    return {sort, namespace, initial, q:query.value.trim()};
+  }
+  async function editGroup(change, include = "") {
+    if (editing) return;
+    const active = editing = new AbortController();
+    const locked = document.querySelectorAll(".tag-directory,.tag-selection,.tag-operation,#tag-match");
+    for (const area of locked) area.inert = true;
+    renderSelection();
+    feedback(change.all ? "正在全选所有页的匹配标签…" : "正在调整排除标签…");
+    try {
+      if (!token) {
+        const response = await fetch("/api/status", {signal:active.signal});
+        if (!response.ok) throw new Error("无法读取服务状态，请重试。");
+        token = (await response.json()).action_token;
+      }
+      const visible = Array.from(list.children, item => item.value);
+      const data = await bulk.edit({base:group, original:original.get("exclude_set"),
+        add:values(exclude), visible, ...change}, token, active.signal);
+      if (active.signal.aborted) return;
+      for (const tag of values(exclude)) selected.delete(tag);
+      for (const tag of change.add || []) selected.delete(tag);
+      if (include) selected.set(include, "tag");
+      group = data.key;
+      groupedOnPage = new Set(group ? data.checked : []);
+      for (const tag of data.tags) selected.set(tag, exclude);
+      remember();
+      const skipped = data.skipped ? "，跳过已包含的 " + number(data.skipped) + " 项" : "";
+      feedback((change.all ? "已全选匹配标签" + skipped : "已调整选择") + "，共排除 " + number(data.count) + " 项。");
+      return true;
+    } catch (error) {
+      if (!active.signal.aborted) {
+        token = "";
+        feedback(error instanceof TypeError ? "无法连接本地服务，原选择已保留，请重试。" : error.message, true);
+      }
+    } finally {
+      for (const area of locked) area.inert = false;
+      editing = null;
+      renderSelection();
+    }
   }
   function choose(tag, kind) {
-    const previous = selected.get(tag);
+    if (editing) return;
+    if (!tag) {
+      group = "";
+      groupedOnPage.clear();
+      remember();
+      renderSelection();
+      feedback("已移除这组排除标签");
+      if (!list.children.length) load(page);
+      return;
+    }
+    const previous = selected.get(tag) || (groupedOnPage.has(tag) ? exclude : "");
+    if (kind === "tag" && previous !== kind && values(kind).length >= 12) {
+      feedback("最多同时包含 12 个标签，请先移除一项。", true);
+      return;
+    }
+    if (groupedOnPage.has(tag)) {
+      editGroup({remove:[tag]}, kind === "tag" ? tag : "");
+      return;
+    }
+    if (kind === exclude && previous !== kind && values(exclude).length >= 24) {
+      editGroup({add:[...values(exclude), tag]});
+      return;
+    }
     if (previous === kind || !kind) {
       selected.delete(tag);
       feedback("已移除「" + (names.get(tag) || tag) + "」");
     } else {
       const action = kind === "tag" ? "包含" : "排除";
-      if ([...selected.values()].filter(value => value === kind).length >= 12) {
-        feedback("最多同时" + action + " 12 个标签，请先移除一项。", true);
-        return;
-      }
       selected.delete(tag);
       selected.set(tag, kind);
       feedback((previous ? "已改为" : "已") + action + "「" + (names.get(tag) || tag) + "」");
@@ -130,7 +211,10 @@
     clearTimeout(timer);
     request?.abort();
     const active = request = new AbortController();
-    const params = new URLSearchParams({sort, namespace, initial, q:query.value.trim(), page:target});
+    const params = new URLSearchParams({...criteria(), page:target});
+    if (group) params.set("exclude_set", group);
+    total = 0;
+    selectAll.disabled = true;
     highlight(".tag-order", sort);
     highlight("#tag-groups", namespace);
     highlight("#tag-letters", initial);
@@ -152,6 +236,8 @@
         highlight("#tag-groups", namespace);
       }
       page = data.page;
+      total = data.total;
+      groupedOnPage = new Set(data.items.filter(item => group && item.excluded).map(item => item.tag));
       renderPages(data);
       list.replaceChildren(...data.items.map(entry));
       remember();
@@ -201,41 +287,59 @@
   onButton(".tag-operation", value => {
     operation = value;
     highlight(".tag-operation", operation);
-    feedback(operation === "tag" ? "点击标签可包含，再点一次取消。" : "点击标签可排除，再点一次取消。");
+    renderSelection();
+    feedback(operation === "tag" ? "点击标签可包含，再点一次取消。" : "全选覆盖所有匹配页，跳过已包含项。再点单个标签可取消排除。");
     remember();
   });
   match.onchange = () => { remember(); feedback("已选" + match.selectedOptions[0].textContent); };
   query.oninput = () => {
     request?.abort();
+    total = 0;
+    selectAll.disabled = true;
     clearTimeout(timer);
     timer = setTimeout(() => load(), 180);
   };
   query.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) load(); };
   $("tag-reset").onclick = reset;
+  selectAll.onclick = () => editGroup({all:criteria(), keep:values("tag")});
   $("tag-prev").onclick = () => load(page - 1, true);
   $("tag-next").onclick = () => load(page + 1, true);
   $("tag-jump").onsubmit = event => { event.preventDefault(); load($("tag-page").valueAsNumber, true); };
   $("tag-clear").onclick = () => {
     selected.clear();
+    group = "";
+    groupedOnPage.clear();
     remember();
     renderSelection();
     feedback("已清空所选标签");
+    if (!list.children.length) load(page);
   };
   $("tag-cancel").onclick = () => {
+    editing?.abort();
+    request?.abort();
     feedback("已取消本次选择，正在返回…");
     if (from && history.length > 1) history.back();
     else location.assign(destination + "?" + original);
   };
-  $("tag-apply").onclick = () => {
+  $("tag-apply").onclick = async () => {
     const params = new URLSearchParams(original);
     params.delete("page");
     params.delete("tag");
     params.delete("exclude_tag");
+    params.delete("exclude_set");
+    if (group) params.set("exclude_set", group);
     params.set("tag_mode", match.value);
     for (const [tag, kind] of selected) params.append(kind, tag);
-    if (params.getAll("tag").length > 12 || params.getAll("exclude_tag").length > 12) {
-      feedback("包含和排除各最多 12 个标签，请先移除多出的标签。", true);
+    if (params.getAll("tag").length > 12) {
+      feedback("最多同时包含 12 个标签，请先移除多出的标签。", true);
       return;
+    }
+    if (bulk.needsPacking(params)) {
+      if (!await editGroup({})) return;
+      params.delete("exclude_set");
+      params.delete("exclude_tag");
+      if (group) params.set("exclude_set", group);
+      for (const tag of values(exclude)) params.append(exclude, tag);
     }
     feedback(records ? "正在返回已记录…" : "正在返回标签搜索…");
     location.assign(destination + "?" + params);

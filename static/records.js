@@ -37,7 +37,8 @@
   }
   function tagField(prefix,key,caption){
     const box=$(prefix+"-tag-box"),input=$(prefix+"-tag"),chips=$(prefix+"-chips"),list=$(prefix+"-suggestions");
-    let values=[],suggestions=[],index=-1,timer,controller;
+    const exclude=key==="exclude_tag";
+    let values=[],group="",suggestions=[],index=-1,timer,controller;
     function close(){
       clearTimeout(timer);controller?.abort();index=-1;list.hidden=true;
       input.setAttribute("aria-expanded","false");input.removeAttribute("aria-activedescendant");
@@ -50,12 +51,15 @@
         remove.onclick=()=>{values=values.filter(value=>value!==tag);render();filterFeedback("标签已调整，待筛选。");};
         chip.append(remove);return chip;
       }));
+      if(group)chips.prepend(window.tagExclusions.chip(group,()=>{
+        group="";render();filterFeedback("已移除这组屏蔽标签，待筛选。");
+      }));
     }
     function add(value){
       value=value.trim().toLowerCase().replace(/\$$/,"");
       if(!value)return true;
       if(!values.includes(value)){
-        if(values.length>=12){filterFeedback(`${caption}最多可选 12 个。`,true);return false;}
+        if(!exclude&&values.length>=12){filterFeedback(`${caption}最多可选 12 个。`,true);return false;}
         values.push(value);render();
       }
       input.value="";close();filterFeedback("标签已选择，待筛选。");return true;
@@ -95,12 +99,24 @@
     document.addEventListener("pointerdown",event=>{if(!box.contains(event.target))close();});
     return {
       add,close,commit:()=>add(input.value),
-      write(params){values.forEach(tag=>params.append(key,tag));},
-      reset(params){close();values=params.getAll(key).slice(0,12);render();},
-      sync(params,canonical){
-        const sent=params.getAll(key);
-        const unchanged=values.length===sent.length&&values.every((tag,i)=>tag===sent[i]);
-        if(unchanged){values=[...canonical];render();}
+      write(params){
+        if(group)params.set("exclude_set",group);
+        values.forEach(tag=>params.append(key,tag));
+      },
+      reset(params){
+        close();values=params.getAll(key);
+        if(exclude)group=params.get("exclude_set")||"";
+        else values=values.slice(0,12);
+        render();
+      },
+      sync(params,canonical,original){
+        const sent=original.getAll(key);
+        const unchanged=(!exclude||group===(original.get("exclude_set")||""))&&values.length===sent.length&&values.every((tag,i)=>tag===sent[i]);
+        if(unchanged){
+          values=[...canonical];
+          if(exclude)group=params.get("exclude_set")||"";
+          render();
+        }
         params.delete(key);canonical.forEach(tag=>params.append(key,tag));
         return unchanged;
       }
@@ -254,7 +270,8 @@
       applied=next;
     }
     request?.abort();const active=new AbortController();request=active;
-    const params=new URLSearchParams(applied);params.set("page",String(Math.max(1,Number(page)||1)));
+    const original=new URLSearchParams(applied);
+    const params=new URLSearchParams(original);params.set("page",String(Math.max(1,Number(page)||1)));
     error();tagFields.forEach(field=>field.close());busy(true);
     $("records-range").classList.remove("page-error");
     if(paging){
@@ -266,15 +283,17 @@
     }
     try{
       await Promise.allSettled([...recordWrites]);if(active.signal.aborted)return;
+      await window.tagExclusions.pack(params,actionToken,active.signal);
+      if(active.signal.aborted)return;
       const response=await fetch(`/api/records?${params}`,{signal:active.signal});const data=await response.json();
       if(!response.ok)throw new Error(data.error||"记录读取失败，请重试。");if(active.signal.aborted)return;
       remember(data.tag_labels);
-      const sameIncluded=included.sync(params,data.tags),sameExcluded=excluded.sync(params,data.exclude_tags);
+      const sameIncluded=included.sync(params,data.tags,original),sameExcluded=excluded.sync(params,data.exclude_tags,original);
       params.set("page",String(data.page));
       applied=new URLSearchParams(params);applied.delete("page");
       current=data;render();
-      const blocked=data.exclude_tags.length;
-      const detail=blocked?`已屏蔽 ${blocked} 个标签 · `:"";
+      const blocked=data.exclude_count;
+      const detail=blocked?`已屏蔽 ${number(blocked)} 个标签 · `:"";
       const missing=blocked&&data.summary.missing_metadata?"。缺少目录信息的记录无法按标签屏蔽。":"";
       filterFeedback(sameIncluded&&sameExcluded?`${detail}筛选出 ${number(data.total)} 条记录${missing}`:"标签已调整，待筛选。");
       $("record-action-feedback").textContent="";

@@ -105,14 +105,14 @@
   function collectionQuery(){return libraryMode()?"":submittedFilters?.toString()||"";}
   function savedTask(){return Boolean(state?.job&&["paused","awaiting_next","completed_with_errors"].includes(state.job.state));}
   function queryScope(query){
-    return JSON.stringify({tags:[...(query.tag||[])].sort(),excluded:[...(query.exclude_tag||[])].sort(),
+    return JSON.stringify({tags:[...(query.tag||[])].sort(),excluded:query.exclude_set?.[0]||[...(query.exclude_tag||[])].sort(),
       rating:query.min_rating?.[0]||"",mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
   }
   function matchesSavedTask(){
     if(libraryMode())return state?.job?.collection_mode==="rating_full";
     if(state?.job?.query?.scope?.[0]==="library")return false;
     if(!submittedFilters||!responseData||!state?.job)return false;
-    return queryScope(state.job.query||{})===queryScope({tag:responseData.tags,exclude_tag:[...new Set([...(responseData.exclude_tags||[]),...(responseData.blacklist_tags||[])])],
+    return queryScope(state.job.query||{})===queryScope({tag:responseData.tags,exclude_set:[responseData.exclude_scope],exclude_tag:[...new Set([...(responseData.exclude_tags||[]),...(responseData.blacklist_tags||[])])],
       min_rating:[submittedFilters.get("min_rating")||""],tag_mode:[responseData.tag_mode||"and"],title:[submittedFilters.get("title")||""],category:responseData.categories,include_inactive:[responseData.include_inactive?"1":"0"]});
   }
   function searchOperation(){
@@ -126,6 +126,7 @@
     const terms=[];
     if(query.scope?.[0]==="library")terms.push("整个作品目录");
     if(query.tag?.length)terms.push(query.tag.map(tagName).join(query.tag_mode?.[0]==="or"?" 或 ":" 且 "));
+    if(query.exclude_set?.[0])terms.push(window.tagExclusions.label(query.exclude_set[0]));
     (query.exclude_tag||[]).forEach(tag=>terms.push("排除："+tagName(tag)));
     if(query.min_rating?.[0])terms.push("评分 ≥ "+query.min_rating[0]);
     if(query.title?.[0])terms.push("标题："+query.title[0]);
@@ -160,7 +161,7 @@
   function scopeKey(){
     if(libraryMode())return "rating_full";
     if(!submittedFilters)return "";
-    return JSON.stringify({tags:submittedFilters.getAll("tag").sort(),rating:submittedFilters.get("min_rating")||"",mode:submittedFilters.get("tag_mode")||"and",excluded:submittedFilters.getAll("exclude_tag").sort(),blacklist:submittedFilters.get("use_blacklist")||"1",title:submittedFilters.get("title")||"",categories:submittedFilters.getAll("category").sort(),inactive:submittedFilters.get("include_inactive")||"0"});
+    return JSON.stringify({tags:submittedFilters.getAll("tag").sort(),rating:submittedFilters.get("min_rating")||"",mode:submittedFilters.get("tag_mode")||"and",excluded:submittedFilters.get("exclude_set")||submittedFilters.getAll("exclude_tag").sort(),blacklist:submittedFilters.get("use_blacklist")||"1",title:submittedFilters.get("title")||"",categories:submittedFilters.getAll("category").sort(),inactive:submittedFilters.get("include_inactive")||"0"});
   }
   function invalidatePreview(){preview=null;previewRevision++;ui("collector-estimate").hidden=true;}
   function duration(seconds){

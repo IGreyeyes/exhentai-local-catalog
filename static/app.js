@@ -4,6 +4,8 @@ const number = value => Number(value).toLocaleString("zh-CN");
 let tags = [], excludeTags = [], blacklistTags = [], suggestions = [], activeSuggestion = -1, suggestionTimer, suggestionRequest, suggestionKind = "include";
 let searchRequest, responseData, submittedFilters;
 let catalogActionToken = "", blacklistBusy = false;
+let excludeSet = "";
+const bulk = window.tagExclusions;
 const searchViews=["minimal","compact","extended","thumbnails"];
 let searchView="thumbnails";
 const formCategory=window.galleryCards.categoryFilter($("category"),"作品分类");
@@ -74,7 +76,9 @@ function chips(values, removeTag, blacklist = false) {
 function renderTags() {
   document.querySelectorAll("[data-example]").forEach(b=>b.setAttribute("aria-pressed",String(tags.includes(b.dataset.example))));
   const extra = [$("title-input").value && "标题："+$("title-input").value,
-    ...excludeTags.map(t=>"排除："+tagName(t)),$("minimum").value && "评分 ≥ "+$("minimum").value,
+    excludeSet && bulk.label(excludeSet),
+    ...(excludeTags.length > 12 ? ["排除 " + number(excludeTags.length) + " 个标签"] : excludeTags.map(t=>"排除："+tagName(t))),
+    $("minimum").value && "评分 ≥ "+$("minimum").value,
     $("include-inactive").checked && "含历史版本",!$("use-tag-blacklist").checked && "未应用黑名单"].filter(Boolean);
   $("query-info").textContent=extra.join(" · ");
   $("query-info").hidden=!extra.length;
@@ -85,17 +89,20 @@ function renderTags() {
   $("selected-exclude-tags").replaceChildren(...chips(excludeTags, tag => {
     excludeTags = excludeTags.filter(value => value !== tag); renderTags(); window.collectorUI?.invalidatePreview();
   }));
+  if (excludeSet) $("selected-exclude-tags").prepend(bulk.chip(excludeSet, () => {
+    excludeSet = ""; renderTags(); window.collectorUI?.invalidatePreview();
+  }));
   $("blacklist-tags").replaceChildren(...(blacklistTags.length
     ? chips(blacklistTags, tag => updateBlacklist(blacklistTags.filter(value => value !== tag)), true)
     : [element("span", "blacklist-empty", "黑名单为空")]));
-  $("save-excluded-blacklist").disabled = blacklistBusy || !excludeTags.length || !catalogActionToken;
+  $("save-excluded-blacklist").disabled = blacklistBusy || (!excludeTags.length && !excludeSet) || !catalogActionToken;
 }
 function addTag(value, kind = "include") {
   const config = tagUI(kind);
   value = value.trim().toLowerCase().replace(/\$$/, "");
   if (!value) return;
   if (config.opposite.includes(value)) { message(`同一个标签不能同时包含和排除：${tagName(value)}。`); return; }
-  if (config.values.length >= 12 && !config.values.includes(value)) { message(`最多同时${kind === "exclude" ? "排除" : "包含"} 12 个标签。`); return; }
+  if (kind === "include" && config.values.length >= 12 && !config.values.includes(value)) { message("最多同时包含 12 个标签。"); return; }
   if (!config.values.includes(value)) config.values.push(value);
   window.collectorUI?.invalidatePreview();
   $(config.input).value = "";
@@ -182,11 +189,11 @@ async function updateBlacklist(values, clearTemporary = false) {
   $("blacklist-status").classList.remove("error");
   $("blacklist-status").textContent = "正在保存黑名单…";
   try {
-    const response = await fetch("/api/preferences", {method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":catalogActionToken},body:JSON.stringify({tag_blacklist:values})});
+    const response = await fetch("/api/preferences", {method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":catalogActionToken},body:JSON.stringify({tag_blacklist:values,exclude_set:clearTemporary ? excludeSet : ""})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "黑名单保存失败。");
     rememberLabels(data.tag_labels);blacklistTags=[...data.tag_blacklist];
-    if(clearTemporary)excludeTags=[];
+    if(clearTemporary){excludeTags=[];excludeSet="";}
     $("blacklist-status").textContent = `已保存 ${number(blacklistTags.length)} 个黑名单标签，今后的搜索会默认排除。`;
     renderTags();window.collectorUI?.invalidatePreview();
     if(submittedFilters)await search(1,true);
@@ -207,6 +214,7 @@ function filters() {
   const params = new URLSearchParams();
   tags.forEach(tag => params.append("tag", tag));
   params.set("tag_mode", $("tag-mode").value);
+  if (excludeSet) params.set("exclude_set", excludeSet);
   excludeTags.forEach(tag => params.append("exclude_tag", tag));
   if(!$("use-tag-blacklist").checked)params.set("use_blacklist","0");
   const title = $("title-input").value.trim();
@@ -271,6 +279,8 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   $("results-summary").textContent = "正在检索全部匹配记录…";
   $("results").replaceChildren(element("div", "loading", "正在查询本地资料库，请稍候…"));
   try {
+    await bulk.pack(params, catalogActionToken, request.signal);
+    if (request.signal.aborted) return;
     const response = await fetch(`/api/search?${params}`, {signal:request.signal});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "搜索失败，请重试。");
@@ -281,14 +291,17 @@ async function search(page = 1, fresh = true, updateHistory = true) {
       tags = [...data.tags];
     }
     const searchedExcluded = submittedFilters.getAll("exclude_tag");
-    if (excludeTags.length === searchedExcluded.length && excludeTags.every((tag,index) => tag === searchedExcluded[index])) excludeTags = [...data.exclude_tags];
+    if (excludeSet === (submittedFilters.get("exclude_set") || "") && excludeTags.length === searchedExcluded.length && excludeTags.every((tag,index) => tag === searchedExcluded[index])) {
+      excludeTags = [...data.exclude_tags];
+      excludeSet = params.get("exclude_set") || "";
+    }
     renderTags();
-    submittedFilters.delete("tag");
-    submittedFilters.delete("exclude_tag");
     params.delete("tag");
     params.delete("exclude_tag");
-    data.tags.forEach(tag => { submittedFilters.append("tag", tag); params.append("tag", tag); });
-    data.exclude_tags.forEach(tag => { submittedFilters.append("exclude_tag", tag); params.append("exclude_tag", tag); });
+    data.tags.forEach(tag => params.append("tag", tag));
+    data.exclude_tags.forEach(tag => params.append("exclude_tag", tag));
+    submittedFilters = new URLSearchParams(params);
+    submittedFilters.delete("page");
     responseData = data;
     renderResults();
     params.set("page", String(data.page));
@@ -314,7 +327,7 @@ function renderResults() {
     $("favorite-coverage").textContent+=` 收藏/评分可评级 ${number(data.favorite_rating_ratio_coverage.known)} / ${number(data.total)} 条（至少 20 人评分）。`;
   }
   window.collectorUI?.updateControls();
-  const excludedCount=new Set([...(data.exclude_tags||[]),...(data.blacklist_tags||[])]).size;
+  const excludedCount=data.exclude_count;
   $("results-summary").textContent = `共 ${number(data.total)} 条匹配记录 · ${(data.elapsed_ms/1000).toFixed(2)} 秒 · ${data.include_inactive ? "包含历史及不可见记录" : "已排除移除、隐藏及旧版本"}${excludedCount?` · 排除 ${number(excludedCount)} 个标签`:""}`;
   if (!data.total) {
     const empty = element("div", "empty-state");
@@ -376,7 +389,7 @@ $("search-view").onchange=async()=>{
 };
 function resetForm() {
   searchRequest?.abort(); suggestionRequest?.abort(); clearTimeout(suggestionTimer);
-  searchRequest = null; tags=[];excludeTags=[]; responseData=null; submittedFilters=null;
+  searchRequest = null; tags=[];excludeTags=[];excludeSet=""; responseData=null; submittedFilters=null;
   $("search-form").reset();$("sort").value="newest";formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
   $("results").replaceChildren();
   $("results-heading").textContent="资料库概况";
@@ -393,7 +406,7 @@ function saveSearchSession() {
   const query = submittedFilters && responseData ? new URLSearchParams(submittedFilters) : null;
   if (query) query.set("page", String(responseData.page));
   const draft = {
-    tags, excludeTags, categories:formCategory.selected(),
+    tags, excludeTags, excludeSet, categories:formCategory.selected(),
     title:$("title-input").value, tagInput:$("tag-input").value, excludeInput:$("exclude-tag-input").value,
     minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
     blacklist:$("use-tag-blacklist").checked, advanced:false, linkTarget:$("link-target").value,
@@ -403,7 +416,7 @@ function saveSearchSession() {
 }
 function restoreSearchDraft(draft) {
   if (!draft || !Array.isArray(draft.tags) || !Array.isArray(draft.excludeTags)) return;
-  tags=draft.tags.slice(0,12);excludeTags=draft.excludeTags.slice(0,12);
+  tags=draft.tags.slice(0,12);excludeTags=draft.excludeTags;excludeSet=draft.excludeSet || "";
   formCategory.set(draft.categories||[]);
   for (const [id,key] of [["minimum","minimum"],["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"],["link-target","linkTarget"]]) {
     if (typeof draft[key] === "string") $(id).value=draft[key];
@@ -427,7 +440,7 @@ async function restoreURL(restoreSaved = false) {
   const useSaved = saved && searchQueryKey(location.search) === searchQueryKey(saved.query);
   resetForm();
   const params=new URLSearchParams(location.search);
-  tags=params.getAll("tag").slice(0,12);excludeTags=params.getAll("exclude_tag").slice(0,12);renderTags();
+  tags=params.getAll("tag").slice(0,12);excludeTags=params.getAll("exclude_tag");excludeSet=params.get("exclude_set") || "";renderTags();
   loadLabels([...tags,...excludeTags]);
   $("minimum").value=params.get("min_rating")||"";
   $("title-input").value=params.get("title")||"";
@@ -475,6 +488,7 @@ function previewCount(){
   previewTimer=setTimeout(async()=>{
     const request=previewRequest=new AbortController();
     try{
+      await bulk.pack(params,catalogActionToken,request.signal);
       const r=await fetch("/api/search/count?"+params,{signal:request.signal});
       const data=await r.json();
       if(!request.signal.aborted)output.textContent=r.ok?"匹配 "+number(data.total)+" 部":data.error;
@@ -484,6 +498,7 @@ function previewCount(){
 function closeFilters(cancel){
   if(cancel&&previousDraft){
     excludeTags=previousDraft.exclude;
+    excludeSet=previousDraft.excludeSet;
     formCategory.set(previousDraft.types);
     previousDraft.fields.forEach(([input,value])=>{if(input.type==="checkbox")input.checked=value;else input.value=value});
     renderTags();
@@ -496,7 +511,7 @@ filterDialog.id="filter-dialog";
 filterDialog.setAttribute("aria-label","高级筛选");
 advanced.before(filterDialog);filterDialog.append(advanced);
 $("open-filter").onclick=()=>{
-  previousDraft={exclude:[...excludeTags],types:formCategory.selected(),
+  previousDraft={exclude:[...excludeTags],excludeSet,types:formCategory.selected(),
     fields:[...advanced.querySelectorAll("input[id],select")].map(i=>[i,i.type==="checkbox"?i.checked:i.value])};
   advanced.open=true;filterDialog.showModal();previewCount();
 };

@@ -1,15 +1,18 @@
 """Read-only local catalog search. Uses only the Python standard library."""
 
+from bisect import bisect_left
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 import argparse
 import base64
 import binascii
+import hashlib
 import json
 import math
 import os
@@ -92,6 +95,36 @@ class SearchSelection:
     minimum_rating: float = 0
 
 
+def exclusion_key(tags):
+    """Stable identifier for a sorted selection, including persisted collector plans."""
+    digest = hashlib.sha256(json.dumps(tags, ensure_ascii=False).encode()).hexdigest()[:32]
+    return f"{len(tags)}.{digest}"
+
+
+def inline_exclusions(tags):
+    return len(tags) <= 24 and len(urlencode({"exclude_tag": tags}, doseq=True)) <= 4000
+
+
+def public_collector_result(result):
+    # Keep all names in jobs.query_json for resuming after a restart or catalog swap.
+    # Both the preview and a job status can be displayed repeatedly by the client.
+    owner = result.get("job") or result
+    query = owner.get("query", {})
+    tags = query.get("exclude_tag", [])
+    if not inline_exclusions(tags):
+        owner["query"] = {**query, "exclude_tag": [], "exclude_set": [exclusion_key(tags)]}
+    return result
+
+
+def parse_filters(text):
+    # The request is already length-limited. Allow older clients to repeat
+    # exclude_tag, without changing the field limit for unrelated parameters.
+    query = parse_qs(text)
+    if sum(len(values) for key, values in query.items() if key != "exclude_tag") > 64:
+        raise ValueError("搜索条件过多。")
+    return query
+
+
 def normalized_tag(value):
     value = value.strip().lower().removesuffix("$").strip()
     if ":" in value:
@@ -146,7 +179,9 @@ class Catalog:
                     "latest_posted": db.execute("SELECT MAX(posted) FROM gallery").fetchone()[0],
                 }
         with self.connection() as db:
-            self.available_tags = {row[0] for row in db.execute("SELECT name FROM tag")}
+            self.tag_ids = dict(db.execute("SELECT name, id FROM tag"))
+        self.available_tags = self.tag_ids.keys()
+        self._exclusion_sets = OrderedDict()
         self.translations = Translations(translations_path or self.path.with_name("tag-translations.json"), self.available_tags)
         self._tag_orders = None
 
@@ -218,7 +253,7 @@ class Catalog:
             raise ValueError("标签数量或长度超出限制。")
         return {"labels": self.translations.labels(tags)}
 
-    def browse_tags(self, query):
+    def _matching_tags(self, query):
         order = query.get("sort", ["popular"])[0]
         namespace = query.get("namespace", [""])[0].lower()
         initial = query.get("initial", [""])[0].lower()
@@ -229,19 +264,13 @@ class Catalog:
             raise ValueError("标签类别不存在，请重置筛选。")
         if len(term) > 200:
             raise ValueError("标签关键词不能超过 200 个字符。")
-        try:
-            page = max(1, int(query.get("page", ["1"])[0]))
-            limit = min(120, max(1, int(query.get("limit", ["60"])[0])))
-        except ValueError:
-            raise ValueError("页码和每页标签数必须是整数。") from None
-
         # Built on first visit under catalog_gate. A catalog swap creates a new
         # Catalog, while translation changes need no recount or reordering.
         if self._tag_orders is None:
             rows = []
             with self.connection() as db:
                 counts = dict(db.execute("SELECT tid, COUNT(DISTINCT gid) FROM gid_tid GROUP BY tid"))
-                for tid, tag in db.execute("SELECT id, name FROM tag"):
+                for tag, tid in self.tag_ids.items():
                     prefix, sep, name = tag.partition(":")
                     rows.append((tag, prefix.lower() if sep else "_",
                                  (name if sep else tag).casefold(), counts.get(tid, 0)))
@@ -264,12 +293,107 @@ class Catalog:
                 term = keyword.strip()
             rows = [row for row in rows if term in row[2] or term in names.get(row[0], "").casefold()
                     or any(term in alias for alias in SEARCH_ALIASES.get(row[0], ()))]
+        return rows
+
+    def browse_tags(self, query):
+        try:
+            page = max(1, int(query.get("page", ["1"])[0]))
+            limit = min(120, max(1, int(query.get("limit", ["60"])[0])))
+        except ValueError:
+            raise ValueError("页码和每页标签数必须是整数。") from None
+        rows = self._matching_tags(query)
+        blocked = self.exclusion_set(query.get("exclude_set", [""])[0])
         pages = max(1, math.ceil(len(rows) / limit))
         page = min(page, pages)
-        items = [{"tag": tag, "namespace": ns, "name": self.translations.names.get(tag, ""), "count": count}
-                 for tag, ns, _, count in rows[(page - 1) * limit:page * limit]]
+        items = []
+        for tag, ns, _, count in rows[(page - 1) * limit:page * limit]:
+            index = bisect_left(blocked, tag)
+            items.append({"tag": tag, "namespace": ns, "name": self.translations.names.get(tag, ""),
+                          "count": count, "excluded": index < len(blocked) and blocked[index] == tag})
         return {"items": items, "total": len(rows), "page": page, "pages": pages, "limit": limit,
                 "namespaces": self.translations.tag_namespaces}
+
+    def _resolve_tags(self, values):
+        if not isinstance(values, (list, tuple)) or any(not isinstance(tag, str) for tag in values):
+            raise ValueError("请提供有效的标签列表。")
+        result = set()
+        for value in values:
+            if not value.strip():
+                continue
+            if value in self.available_tags:
+                result.add(value)
+                continue
+            if len(value) > 200:
+                raise ValueError("标签不能超过 200 个字符。")
+            tag = self.translations.resolve(normalized_tag(value))
+            if tag not in self.available_tags:
+                raise ValueError(f"数据库中没有这个标签：{tag}。请从标签建议中选择完整名称。")
+            result.add(tag)
+        return result
+
+    def exclusion_set(self, key):
+        if key == "":
+            return ()
+        if not isinstance(key, str) or key not in self._exclusion_sets:
+            raise ValueError("这组排除标签已失效，请清除后重新选择。")
+        self._exclusion_sets.move_to_end(key)
+        return self._exclusion_sets[key]
+
+    def edit_exclusions(self, payload):
+        """Keep large temporary selections out of URLs, browser history and SQL parameter lists."""
+        visible = payload.get("visible", [])
+        if not isinstance(visible, list) or len(visible) > 120 or any(not isinstance(tag, str) for tag in visible):
+            raise ValueError("标签页内容无效，请重新加载。")
+        selected = set(self.exclusion_set(payload.get("base", "")))
+        selected.update(self._resolve_tags(payload.get("add", [])))
+        skipped = 0
+        if "all" in payload:
+            filters = payload["all"]
+            if not isinstance(filters, dict) or any(
+                    key not in {"sort", "namespace", "initial", "q"} or not isinstance(value, str)
+                    for key, value in filters.items()):
+                raise ValueError("全选条件无效，请重新筛选。")
+            matches = self._matching_tags({key: [value] for key, value in filters.items()})
+            keep = self._resolve_tags(payload.get("keep", []))
+            for tag, *_ in matches:
+                if tag in keep:
+                    skipped += 1
+                else:
+                    selected.add(tag)
+        selected.difference_update(self._resolve_tags(payload.get("remove", [])))
+        tags = tuple(sorted(selected))
+        key = ""
+        if not inline_exclusions(tags):
+            key = exclusion_key(tags)
+            # Entries share the catalog's strings. A sorted tuple takes only
+            # one pointer per tag and can be reused directly on every page.
+            self._exclusion_sets[key] = tags
+            # Keep the return destination available even after many individual edits.
+            original = payload.get("original")
+            if isinstance(original, str) and original in self._exclusion_sets:
+                self._exclusion_sets.move_to_end(original)
+            self._exclusion_sets.move_to_end(key)
+            while len(self._exclusion_sets) > 32:
+                self._exclusion_sets.popitem(last=False)
+        return {"key": key, "tags": [] if key else list(tags), "count": len(tags), "skipped": skipped,
+                "checked": [tag for tag in visible if tag in selected]}
+
+    def _filter_info(self, selection, query, items):
+        key = query.get("exclude_set", [""])[0]
+        extra = selection.explicit_excluded_tags
+        if key:
+            extra = sorted(self._resolve_tags(query["exclude_tag"]).difference(self.exclusion_set(key))) if query.get("exclude_tag") else ()
+        blocked = selection.excluded_tags
+        scope = ""
+        if not inline_exclusions(blocked):
+            scope = key if key and len(blocked) == len(self.exclusion_set(key)) else exclusion_key(blocked)
+        return {
+            "exclude_tags": list(extra),
+            "exclude_count": len(blocked),
+            "exclude_scope": scope,
+            "tag_labels": self.translations.labels([*selection.tags, *extra, *selection.blacklist_tags,
+                                                    *(tag for item in items for tag in item["tags"])]),
+        }
 
     def build_filter(self, db, tags, title, include_inactive, categories, excluded_tags=(), tag_mode="and", minimum_rating=0):
         clauses, params, resolved = [], [], []
@@ -291,15 +415,12 @@ class Catalog:
                 clauses.append("EXISTS (SELECT 1 FROM gid_tid AS gt WHERE gt.gid = g.gid AND gt.tid = ?)")
                 params.append(tid)
         if excluded_tags:
-            excluded_ids = []
-            for name in excluded_tags:
-                row = db.execute("SELECT id FROM tag WHERE name = ?", (name,)).fetchone()
-                if row is not None:
-                    excluded_ids.append(row[0])
-            if excluded_ids:
-                placeholders = ",".join("?" for _ in excluded_ids)
-                clauses.append(f"NOT EXISTS (SELECT 1 FROM gid_tid AS excluded WHERE excluded.gid=g.gid AND excluded.tid IN ({placeholders}))")
-                params.extend(excluded_ids)
+            excluded_ids = [self.tag_ids[name] for name in excluded_tags]
+            # Probe the few tags on each gallery, not every excluded ID for each gallery.
+            # Unary + keeps SQLite on the gid prefix of the (gid,tid) index.
+            clauses.append("NOT EXISTS (SELECT 1 FROM gid_tid AS excluded WHERE excluded.gid=g.gid "
+                           "AND +excluded.tid IN (SELECT value FROM json_each(?)))")
+            params.append(json.dumps(excluded_ids, separators=(",", ":")))
         if title:
             clauses.append("(g.title LIKE ? ESCAPE '\\' OR g.title_jpn LIKE ? ESCAPE '\\')")
             params.extend(["%" + like_literal(title) + "%"] * 2)
@@ -323,27 +444,21 @@ class Catalog:
         tag_mode = query.get("tag_mode", ["and"])[0]
         if tag_mode not in {"and", "or"}:
             raise ValueError("标签匹配方式请选择 AND（全部满足）或 OR（任意满足）。")
-        def parse_tags(key):
-            return tuple(sorted({tag if tag in self.available_tags else normalized_tag(tag)
-                                 for tag in query.get(key, []) if tag.strip()}))
-        tags = parse_tags("tag")
-        explicit_excluded = parse_tags("exclude_tag")
+        tags = tuple(sorted(self._resolve_tags(query.get("tag", []))))
+        explicit = self._resolve_tags(query.get("exclude_tag", []))
+        group = self.exclusion_set(query.get("exclude_set", [""])[0])
+        explicit_excluded = tuple(sorted(explicit.union(group))) if explicit else group
         title = query.get("title", [""])[0].strip()
-        if len(tags) > 12 or len(explicit_excluded) > 200 or any(len(tag) > 200 for tag in (*tags, *explicit_excluded)) or len(title) > 200:
-            raise ValueError("最多同时包含 12 个标签、排除 200 个标签，每项不超过 200 个字符。")
+        if len(tags) > 12 or len(title) > 200:
+            raise ValueError("最多同时包含 12 个标签，标题关键词不超过 200 个字符。")
         if not allow_empty and not tags and not title:
             raise ValueError("请添加至少一个标签，或输入标题关键词。")
-        tags = tuple(sorted(set(self.translations.resolve(tag) for tag in tags)))
-        explicit_excluded = tuple(sorted(set(self.translations.resolve(tag) for tag in explicit_excluded)))
-        missing = [tag for tag in (*tags, *explicit_excluded) if tag not in self.available_tags]
-        if missing:
-            raise ValueError(f"数据库中没有这个标签：{missing[0]}。请从标签建议中选择完整名称。")
         raw_use_blacklist = query.get("use_blacklist", ["1"])[0]
         if raw_use_blacklist not in {"0", "1"}:
             raise ValueError("黑名单开关值不正确。")
         use_blacklist = apply_blacklist and raw_use_blacklist == "1"
         blacklist = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags) if use_blacklist else ()
-        excluded = tuple(sorted(set((*explicit_excluded, *blacklist))))
+        excluded = tuple(sorted(set(blacklist).union(explicit_excluded))) if blacklist else explicit_excluded
         conflict = sorted(set(tags).intersection(excluded))
         if conflict:
             raise ValueError(f"同一个标签不能同时包含和排除：{conflict[0]}。")
@@ -406,14 +521,15 @@ class Catalog:
                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(saved),))
             return {"tag_suggestions": saved}
         values = payload.get("tag_blacklist")
-        if not isinstance(values, list) or len(values) > 200:
+        if not isinstance(values, list):
             raise ValueError("标签黑名单必须是列表，最多保存 200 项。")
+        if "exclude_set" in payload:
+            values = list(self.exclusion_set(payload["exclude_set"])) + values
         if any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in values):
             raise ValueError("黑名单标签格式不正确。")
-        tags = tuple(sorted(set(self.translations.resolve(normalized_tag(value)) for value in values)))
-        missing = [tag for tag in tags if tag not in self.available_tags]
-        if missing:
-            raise ValueError(f"数据库中没有这个标签：{missing[0]}。请从标签建议中选择完整名称。")
+        tags = tuple(sorted(self._resolve_tags(values)))
+        if len(tags) > 200:
+            raise ValueError("持久黑名单最多保存 200 项，本次临时排除不受影响。")
         self.favorites.set_tag_blacklist(tags)
         self.count.cache_clear()
         return {"tag_blacklist": list(tags), "tag_labels": self.translations.labels(tags)}
@@ -503,7 +619,7 @@ class Catalog:
         """List one record per collected work, retaining failures and earlier successful counts."""
         started=time.monotonic()
         selection=self.selection(
-            {key:query[key] for key in ("tag","exclude_tag","category","tag_mode") if key in query},
+            {key:query[key] for key in ("tag","exclude_tag","exclude_set","category","tag_mode") if key in query},
             allow_empty=True,apply_blacklist=False,
         )
         tags=selection.tags
@@ -625,10 +741,10 @@ class Catalog:
         finally:self.slots.release()
         return {
             "items":items,"total":total,"page":page,"pages":pages,"limit":limit,"tags":list(tags),"categories":list(selection.categories),"category":selection.categories[0] if len(selection.categories)==1 else "","sort":sort,"collection":collection,"job_id":job_id,
-            "tag_mode":selection.tag_mode,"exclude_tags":list(selection.explicit_excluded_tags),
+            "tag_mode":selection.tag_mode,
             "collector_identity":self.favorites.collector_identity(),
             "summary":summary,
-            "tag_labels":self.translations.labels([*tags,*selection.excluded_tags,*(tag for item in items for tag in item["tags"])]),
+            **self._filter_info(selection, query, items),
             "elapsed_ms":round((time.monotonic()-started)*1000),"snapshot_at":now,
         }
 
@@ -701,7 +817,6 @@ class Catalog:
         return {
             "items": items, "total": total, "page": page, "pages": pages,
             "limit": limit, "tags": list(selection.tags), "categories": list(selection.categories),
-            "exclude_tags": list(selection.explicit_excluded_tags),
             "blacklist_tags": list(selection.blacklist_tags),
             "use_blacklist": selection.use_blacklist, "sort": sort, "tag_mode": selection.tag_mode,
             "elapsed_ms": round((time.monotonic() - started) * 1000),
@@ -709,7 +824,7 @@ class Catalog:
             "collector_identity": self.favorites.collector_identity(),
             "favorite_coverage": {"known":coverage[0],"total":total,"fresh":coverage[1] or 0,"fresh_days":7,"oldest_checked_at":coverage[2],"newest_checked_at":coverage[3],"complete":total>0 and coverage[0]==total},
             "favorite_rating_ratio_coverage": {"known":coverage[4],"total":total},
-            "tag_labels": self.translations.labels([*selection.tags, *selection.excluded_tags, *(tag for item in items for tag in item["tags"])]),
+            **self._filter_info(selection, query, items),
         }
 
 
@@ -904,7 +1019,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = urlparse(self.path)
         try:
-            query = parse_qs(request.query, max_num_fields=64)
+            query = (parse_filters(request.query) if request.path in ("/api/records", "/api/search", "/api/search/count")
+                     else parse_qs(request.query, max_num_fields=64))
             if request.path == "/api/collector/diagnostics":
                 self.reply(self.server.collector.diagnostics.page(query.get("category", [""])[0],
                                                                  query.get("before", [""])[0]))
@@ -942,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                     if request.path == "/api/status":
                         self.reply({**self.server.catalog.status(),"action_token":self.server.action_token})
                     elif request.path == "/api/collector":
-                        self.reply(self.server.collector.status())
+                        self.reply(public_collector_result(self.server.collector.status()))
                     elif request.path == "/api/preferences":
                         self.reply(self.server.catalog.preferences())
                     elif request.path == "/api/tags":
@@ -963,6 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
                 files["/platform.js"] = ("platform.js", "text/javascript")
                 files["/gallery-cards.js"] = ("gallery-cards.js", "text/javascript")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
+                files["/tag-exclusions.js"] = ("tag-exclusions.js", "text/javascript")
                 files["/tags"] = files["/tags/"] = ("tags.html", "text/html")
                 files["/tags.js"] = ("tags.js", "text/javascript")
                 files["/tags.css"] = ("tags.css", "text/css")
@@ -1033,12 +1150,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 raise ValueError("请求必须使用 JSON 格式。")
             length = int(self.headers.get("Content-Length","0"))
-            if not 0 < length <= 32000:
+            max_body = 128 * 1024 * 1024 if self.path == "/api/tags/exclusions" else 32000
+            if not 0 < length <= max_body:
                 raise ValueError("请求内容大小不正确。")
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path == "/api/covers/retry":
+            if self.path == "/api/tags/exclusions":
+                with self.server.catalog_gate:
+                    result = self.server.catalog.edit_exclusions(payload)
+            elif self.path == "/api/covers/retry":
                 if payload:
                     raise ValueError("重试封面不接受额外选项。")
                 if self.server.maintenance.stopping:
@@ -1250,7 +1371,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif self.path in {"/api/collector/verify","/api/collector/start","/api/collector/preview"}:
                         query_text=payload.get("query","")
                         if not isinstance(query_text,str) or len(query_text)>12000:raise ValueError("搜索条件不正确。")
-                        query=parse_qs(query_text,max_num_fields=64)
+                        query=parse_filters(query_text)
                         if self.path.endswith("verify"):
                             if not isinstance(payload.get("use_job",False),bool):raise ValueError("任务验证选项须为开关值。")
                             result=collector.verify(None if payload.get("use_job") else query,payload.get("retry_unavailable",False),payload.get("recover_cooldown",False))
@@ -1265,6 +1386,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         self.reply({"error":"接口不存在。"},status=404)
                         return
+                    result = public_collector_result(result)
             else:
                 self.reply({"error":"接口不存在。"},status=404)
                 return

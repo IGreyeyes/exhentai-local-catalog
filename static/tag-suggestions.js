@@ -1,6 +1,6 @@
 "use strict";
 window.tagSuggestions = (() => {
-  let showPrefix = true, hidden = new Set(), saveQueue = Promise.resolve();
+  let showPrefix = true, hidden = new Set(), saveQueue = Promise.resolve(), token = "";
 
   function url(query) {
     const params = new URLSearchParams({q:query});
@@ -38,6 +38,7 @@ window.tagSuggestions = (() => {
   }
 
   function setup(status, preferences) {
+    token = status.action_token;
     const namespaces = Object.entries(status.tag_namespaces || {});
     if (!namespaces.length) return;
     showPrefix = preferences.tag_suggestions?.show_prefix !== false;
@@ -115,11 +116,34 @@ window.tagSuggestions = (() => {
     render("");
   }
   function connectBrowser(from, filters) {
-    document.addEventListener("click", event => {
+    document.addEventListener("click", async event => {
       const link = event.target.closest("a.tag-browser-link");
       if (!link) return;
       const params = filters();
       params.set("from", from);
+      if (link.hasAttribute("data-exclude") || params.has("exclude_set")) params.set("operation", "exclude_tag");
+      if (window.tagExclusions.needsPacking(params)) {
+        event.preventDefault();
+        if (link.getAttribute("aria-busy") === "true") return;
+        link.setAttribute("aria-busy", "true");
+        const status = link.nextElementSibling?.classList.contains("tag-browser-status")
+          ? link.nextElementSibling : document.createElement("span");
+        status.className = "tag-browser-status";
+        status.setAttribute("role", "status");
+        link.after(status);
+        status.textContent = "正在整理排除标签…";
+        try {
+          await window.tagExclusions.pack(params, token);
+          status.remove();
+          location.assign("/tags?" + params);
+        } catch (error) {
+          status.classList.add("error");
+          status.textContent = error instanceof TypeError ? "连接失败，已保留原选择。" : error.message;
+        } finally {
+          link.removeAttribute("aria-busy");
+        }
+        return;
+      }
       link.href = "/tags?" + params;
     });
   }

@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/tags.css">
   <script src="/workspace.js" defer></script>
   <script src="/shelf.js" defer></script>
+  <script src="/tag-exclusions.js" defer></script>
   <script src="/tags.js" defer></script>
 </head>
 <body class="tags-page">
@@ -72,6 +73,7 @@
               <button value="tag" aria-pressed="true"><span data-symbol="plus"></span>包含</button>
               <button value="exclude_tag" aria-pressed="false"><span data-symbol="circle-slash"></span>排除</button>
             </div>
+            <button id="tag-select-all" type="button" hidden disabled>全选</button>
             <span role="status" id="tag-feedback"></span>
             <select id="tag-match" aria-label="包含标签匹配方式"><option value="and">全部匹配</option><option value="or">任一匹配</option></select>
             <button id="tag-cancel" class="button secondary">取消</button>

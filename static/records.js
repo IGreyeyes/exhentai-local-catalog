@@ -23,6 +23,7 @@
   function error(text=""){$("records-error").textContent=text;$("records-error").hidden=!text;}
   function busy(value){
     loading=value;$("records-list").setAttribute("aria-busy",String(value));
+    $("records-list").inert=value;$("records-page").disabled=value;
     $("filter-records").disabled=value;$("refresh-records").disabled=value;
     $("records-previous").disabled=value||!current||current.page<=1;
     $("records-next").disabled=value||!current||current.page>=current.pages;
@@ -216,7 +217,8 @@
     $("record-job-filter").hidden=!jobFilter;
     $("record-job-label").textContent=jobFilter?`只查看采集任务 #${jobFilter} 的失败作品`:"";
     $("records-connection").replaceChildren(node("i"),document.createTextNode("本地记录已读取"));
-    $("record-summary").textContent=`筛选出 ${number(current.total)} 条 · 全部已记录 ${number(summary.total)} 条 · ${(current.elapsed_ms/1000).toFixed(2)} 秒`;
+    const elapsed=current.elapsed_ms<100?`${current.elapsed_ms} 毫秒`:`${(current.elapsed_ms/1000).toFixed(2)} 秒`;
+    $("record-summary").textContent=`第 ${number(current.page)} 页 · 筛选出 ${number(current.total)} 条 · 全部已记录 ${number(summary.total)} 条 · ${elapsed}`;
     renderOverview();
     renderBulk();
     if(!current.total){
@@ -243,7 +245,7 @@
     $("select-record-page").indeterminate=selectedOnPage>0&&selectedOnPage<pageIds.length;
     $("apply-bulk-state").disabled=loading||actionBusy||!selected.size;
   }
-  async function load(page=1,fresh=true,updateHistory=true){
+  async function load(page=1,fresh=true,updateHistory=true,paging=false){
     document.dispatchEvent(new Event("catalog:filters-changed"));
     if(fresh){
       if(!tagFields.every(field=>field.commit()))return;
@@ -253,9 +255,15 @@
     }
     request?.abort();const active=new AbortController();request=active;
     const params=new URLSearchParams(applied);params.set("page",String(Math.max(1,Number(page)||1)));
-    error();tagFields.forEach(field=>field.close());busy(true);$("record-bulk").hidden=true;$("records-pagination").hidden=true;
-    filterFeedback("正在筛选记录…");
-    $("records-list").replaceChildren(node("div","loading","正在读取已保存的作品…"));
+    error();tagFields.forEach(field=>field.close());busy(true);
+    $("records-range").classList.remove("page-error");
+    if(paging){
+      $("records-range").textContent=`正在读取第 ${number(params.get("page"))} 页…`;
+    }else{
+      $("record-bulk").hidden=true;$("records-pagination").hidden=true;
+      filterFeedback("正在筛选记录…");
+      $("records-list").replaceChildren(node("div","loading","正在读取已保存的作品…"));
+    }
     try{
       await Promise.allSettled([...recordWrites]);if(active.signal.aborted)return;
       const response=await fetch(`/api/records?${params}`,{signal:active.signal});const data=await response.json();
@@ -272,15 +280,24 @@
       $("record-action-feedback").textContent="";
       const url="/records?"+params;
       if(updateHistory&&location.pathname+location.search!==url)history.pushState(null,"",url);
+      if(paging)$("records-heading").scrollIntoView({block:"start"});
     }catch(failure){
       if(failure.name==="AbortError")return;
+      if(paging){
+        $("records-page").value=current.page;
+        const reason=failure.message==="Failed to fetch"?"本地服务连接中断，暂时无法读取新页":failure.message;
+        $("records-range").textContent=`翻页未完成，仍显示第 ${number(current.page)} 页。${reason}`;
+        $("records-range").classList.add("page-error");
+        return;
+      }
       current=null;$("records-list").replaceChildren();$("record-summary").textContent="本次读取未完成";
       $("record-bulk").hidden=true;
       filterFeedback(failure.message==="Failed to fetch"?"本地服务连接中断，筛选结果暂无法确认，请重试。":`筛选未完成：${failure.message}`,true);
     }finally{if(request===active)busy(false);}
   }
   function clearFilters(){collection="all";jobFilter="";selected.clear();$("records-form").reset();recordCategory.set([]);tagFields.forEach(field=>field.reset(new URLSearchParams()));load(1,true);}
-  function pageTo(value){load(value,false);$("records-heading").scrollIntoView({block:"start"});}
+  $("records-range").setAttribute("role","status");
+  function pageTo(value){if(current&&!loading)load(value,false,true,true);}
   function restore(){
     $("records-form").reset();
     const params=new URLSearchParams(location.search);tagFields.forEach(field=>field.reset(params));

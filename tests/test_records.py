@@ -1,5 +1,6 @@
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import json
@@ -9,7 +10,7 @@ import threading
 import time
 import unittest
 
-from app import Catalog, Server
+from app import Catalog, RecordReader, Server
 from favorites import FavoriteStore
 
 
@@ -128,6 +129,80 @@ class RecordedWorksTests(unittest.TestCase):
         self.assertEqual(last['page'],3)
         self.assertEqual(self.query(sort='favorites_asc')['items'][0]['gid'],1)
         self.assertEqual(self.query(sort='recorded_asc')['items'][0]['gid'],99)
+
+    def test_ranked_pages_include_ties_failed_refreshes_and_unranked_tail(self):
+        store = self.catalog.favorites
+        store.save(4, 20, 'exhentai.org')
+        store.set_reading_state([5], 'planned', from_catalog=True)
+        self.failure(2)
+        self.failure(7)
+        self.failure(8)
+        with closing(RecordReader()) as reader:
+            for sort, order in [('favorites_desc',[3,99,4,2,1,8,7,5]), ('favorites_asc',[1,4,2,99,3,8,7,5])]:
+                for limit in (1,2,3,5,8,40):
+                    with self.subTest(sort=sort,limit=limit):
+                        query = {'sort':[sort],'limit':[str(limit)]}
+                        rows = []
+                        for start in range(0,len(order),limit):
+                            result = self.catalog.recorded({**query,'page':[str(start//limit+1)]},reader)
+                            rows.extend(result['items'])
+                        self.assertEqual([row['gid'] for row in rows],order)
+                        self.assertEqual(next(r for r in rows if r['gid']==2)['collection_status'],'failed')
+                        self.assertEqual(rows[-1]['collection_status'],'marked')
+                        self.assertEqual(result['summary']['missing_metadata'],3)
+                        self.assertEqual((result['summary']['successful'],result['summary']['failed']),(4,3))
+            with store.connection() as db:
+                db.execute('DELETE FROM favorites')
+            self.assertEqual([r['gid'] for r in self.catalog.recorded({},reader)['items']],[8,7,5,2])
+
+    def test_prefetched_page_reuses_summary_and_invalidates_after_writes(self):
+        with closing(RecordReader()) as reader:
+            def page(index, **filters):
+                return self.catalog.recorded({'page':[str(index)],'limit':['1'],**filters},reader)
+            first = page(1)
+            self.assertEqual(first['items'][0]['gid'],3)
+            sql = []
+            reader.db.set_trace_callback(sql.append)
+            self.assertEqual(page(2)['items'][0]['gid'],99)
+            self.assertFalse(any('FROM collected.favorites' in statement for statement in sql))
+            self.assertFalse(reader.db.in_transaction)
+            self.catalog.favorites.save(1,200,'exhentai.org')
+            self.assertEqual(page(2)['items'][0]['gid'],3)
+            with closing(sqlite3.connect(self.path)) as other:
+                other.execute("UPDATE gallery SET title='Changed' WHERE gid=3")
+                other.commit()
+            self.assertEqual(page(2)['items'][0]['title'],'Changed')
+            self.assertEqual(page(1,state=['planned'])['total'],0)
+            self.catalog.favorites.set_reading_state([5],'planned',from_catalog=True)
+            self.assertEqual(page(1,state=['planned'])['total'],1)
+            self.catalog.favorites.mark_opened(5)
+            self.assertEqual(page(1)['summary']['opened'],1)
+            self.catalog.favorites.set_reading_state([5],'none')
+            self.assertEqual(page(1)['summary']['opened'],0)
+            self.assertEqual(page(1)['summary']['total'],5)
+            self.assertEqual(page(1,q=['book'])['total'],2)
+            self.assertEqual(page(1,q=['First'])['total'],1)
+            self.assertEqual(page(1,sort=['favorites_asc'])['items'][0]['gid'],4)
+
+    def test_seven_day_summary_expires_on_boundary_without_writes(self):
+        with closing(RecordReader()) as reader, patch('app.time.time') as now:
+            now.return_value = self.now + 7*86400 - 5
+            self.assertEqual(self.catalog.recorded({},reader)['summary']['recent_7_days'],1)
+            now.return_value += 1
+            self.assertEqual(self.catalog.recorded({},reader)['summary']['recent_7_days'],0)
+
+    def test_maintenance_releases_record_files_and_reloads_pages(self):
+        with Server(('127.0.0.1',0),self.catalog) as server:
+            server.catalog.recorded({},server.record_reader)
+            with server.exclusive_maintenance():
+                self.assertIsNone(server.record_reader.db)
+                moved = self.path.with_suffix('.old')
+                self.path.rename(moved)
+                moved.rename(self.path)
+                server.catalog.favorites.save(5,500,'exhentai.org')
+                server.reload_catalog()
+            self.assertEqual(server.catalog.recorded({},server.record_reader)['items'][0]['gid'],5)
+        self.assertIsNone(server.record_reader.db)
 
     def test_chinese_tags_intersect_without_hiding_old_versions(self):
         result=self.query(tag=['英语','合集'])

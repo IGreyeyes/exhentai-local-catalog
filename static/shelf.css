@@ -49,7 +49,7 @@ body .coverage-note {background:transparent;padding:0;border:0;font-size:12px;co
 body .saved-list.view-thumbnails {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(var(--book),100%),1fr));gap:26px var(--gutter);border:none;box-shadow:none;overflow:visible;background:none}
 :root[data-size="0"] {--book:146px}
 :root[data-size="2"] {--book:232px}
-body .view-thumbnails .saved-card.book-tile {display:grid;grid-template-columns:minmax(0,1fr) 26px;grid-template-rows:auto auto auto;align-content:start;align-items:center;gap:3px 0;min-width:0;padding:0;text-align:left;border:0;box-shadow:none;background:none;container-type:inline-size}
+body .view-thumbnails .saved-card.book-tile {display:grid;grid-template-columns:minmax(0,1fr) 26px;grid-template-rows:auto 1fr auto;align-self:stretch;align-items:start;gap:3px 0;min-width:0;padding:0;text-align:left;border:0;box-shadow:none;background:none;container-type:inline-size}
 body .view-thumbnails .book-tile .saved-cover {display:block;position:relative;grid-area:1/1/2/3;width:100%;height:auto;aspect-ratio:.71;margin:0 0 5px;padding:0;overflow:hidden;border:0;border-radius:7px;box-shadow:0 2px 4px #14141e0c;background:var(--wash)}
 .cover-opener {width:100%;overflow:hidden;display:block}
 body .book-tile .cover-opener {position:absolute;inset:0;height:100%}
@@ -61,7 +61,15 @@ body .book-tile .cover-opener img {display:block;width:100%;height:100%;max-heig
 body .book-tile .cover-test-link {pointer-events:auto;left:6px;bottom:auto;top:38px;right:auto;color:white;max-width:94%}
 body .book-tile .record-select {position:absolute;inset:9px auto auto 9px;margin:0;width:18px;height:18px;accent-color:var(--red)}
 body .book-tile.selected .saved-cover {outline:3px solid var(--red)}
-body .view-thumbnails .book-tile .saved-title {grid-area:2/1/3/2;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;font-size:15px;font-weight:650;line-height:1.55;color:var(--ink);margin:0;padding:0;min-width:0;min-height:0}
+body .view-thumbnails .book-tile .saved-title {
+  grid-area:2/1/3/2;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;
+  overflow:hidden;white-space:normal;overflow-wrap:anywhere;text-align:left;
+  font-size:15px;font-weight:650;line-height:1.45;color:var(--ink);margin:0;padding:0;min-width:0;
+}
+body .view-thumbnails .book-tile .saved-title.expanded {display:block;-webkit-line-clamp:unset}
+.book-tile .book-mark,.book-tile .title-toggle {grid-area:2/2;justify-self:end;align-self:start}
+.book-tile .title-toggle {width:26px;height:27px;margin-top:30px;color:var(--muted)}
+.title-toggle[aria-expanded=true] svg {transform:rotate(180deg)}
 body .book-tile>a:last-child {grid-column:1/-1}
 body .book-tile .saved-title:hover {color:var(--accent)}
 .book-mark {width:26px;height:27px;margin-left:auto;color:var(--quiet)}

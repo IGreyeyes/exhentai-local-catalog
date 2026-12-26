@@ -271,6 +271,14 @@
     if(!details.panel.open)details.panel.showModal();
     details.panel.scrollTop=0;
   }
+  const titleObserver=new ResizeObserver(entries=>{
+    for(const {target:title} of entries){
+      if(!title.isConnected){titleObserver.unobserve(title);continue;}
+      const toggle=title.parentElement?.querySelector(".title-toggle");
+      if(!toggle)continue;
+      toggle.hidden=!title.classList.contains("expanded")&&title.scrollHeight<=title.clientHeight+1;
+    }
+  });
   function decorate(card,item,options){
     cards.set(card,{item,options});
     const cover=card.querySelector(".saved-cover");
@@ -308,7 +316,19 @@
     const indicator=metrics.lastChild, rating=card.querySelector(".saved-ratio");
     indicator.setAttribute("aria-label",rating.textContent);
     indicator.title=rating.textContent+" · "+rating.title;
-    card.replaceChildren(cover,title,b,metrics);
+    const toggle=tool("chevron-down","展开完整标题",()=>{
+      const expanded=title.classList.toggle("expanded");
+      toggle.setAttribute("aria-expanded",String(expanded));
+      toggle.title=expanded?"收起标题":"展开完整标题";
+      toggle.setAttribute("aria-label",toggle.title);
+      if(!expanded&&title.scrollHeight<=title.clientHeight+1)toggle.hidden=true;
+    });
+    toggle.classList.add("title-toggle");toggle.hidden=true;
+    toggle.setAttribute("aria-expanded","false");
+    title.id="book-title-"+item.gid;
+    toggle.setAttribute("aria-controls",title.id);
+    card.replaceChildren(cover,title,b,toggle,metrics);
+    titleObserver.observe(title);
     if(help)card.append(help);
     mark(card,item,options.recordBusy);
   }

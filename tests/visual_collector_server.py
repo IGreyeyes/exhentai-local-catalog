@@ -30,7 +30,7 @@ def main():
                 CREATE TABLE gid_tid(gid INTEGER,tid INTEGER,PRIMARY KEY(gid,tid));
                 INSERT INTO tag VALUES(1,'language:english');
             """)
-            count=32 if len(sys.argv)>2 and sys.argv[2]=='auto-pause' else 46 if len(sys.argv)>2 and sys.argv[2]=='search-views' else 10001
+            count={'auto-pause':32,'search-views':46,'record-pages':86}.get(sys.argv[2] if len(sys.argv)>2 else '',10001)
             db.executemany("INSERT INTO gallery(gid,token,title,title_jpn,category,posted,filecount,rating) VALUES (?,'abcdef0123','示例作品','','Non-H',1760000000,10,'4.0')",((gid,) for gid in range(1,count+1)))
             db.executemany('INSERT INTO gid_tid VALUES(?,1)',((gid,) for gid in range(1,count+1)))
     if len(sys.argv)>2 and sys.argv[2]=='search-views':
@@ -46,6 +46,18 @@ def main():
             {'namespace':'artist','data':{'example':{'name':'示例画师'}}},
         ]},ensure_ascii=False),encoding='utf-8')
     catalog = Catalog(path)
+    if len(sys.argv)>2 and sys.argv[2]=='record-pages':
+        titles = [
+            '[Studio] A very long illustrated travel journal through the northern mountains and lakes · Volume 01',
+            '[画集] 秋日街景与雨夜列车的彩色速写 第三卷',
+            '短标题',
+            'AReallyLongUnbrokenTitleWithoutSpacesOrPunctuation'*3,
+        ]
+        with sqlite3.connect(path) as db:
+            db.executemany('UPDATE gallery SET title=? WHERE gid=?', ((name,86-i) for i,name in enumerate(titles)))
+        with catalog.favorites.connection() as db:
+            db.executemany("INSERT INTO favorites(gid,favorite_count,checked_at,source) VALUES(?,?,1760000000,'e-hentai.org')",
+                           ((gid,21000+gid) for gid in range(1,87)))
     if len(sys.argv)>2 and sys.argv[2]=='search-views':
         catalog.favorites.set_collector_name('测试采集者')
         for gid in range(1,7):catalog.favorites.save(gid,(gid-1)*1234,'e-hentai.org')

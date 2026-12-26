@@ -1,5 +1,15 @@
 [
   {
+    "version": "1.5.6",
+    "title": "修复弱网下客户端更新无法取消和退出的问题",
+    "date": "2026-12-25T22:35:52Z",
+    "prerelease": false,
+    "notes": "- 自动检查、手动检查、下载和重试时都可取消。更新弹窗中也可以按 Esc，取消后可重新检查或下载。\r\n- 网络无响应时，关闭主窗口会停止本次更新，保存进度后退出。取消后不会自动安装，迟到的网络响应也不会重新弹窗。\r\n- 点击「安装并重新打开」后，请等待安装完成。\r\n\r\n**Windows 升级**\r\n\r\n旧版更新仍可能卡住。建议先备份并退出，校验并完整解压 ZIP，只替换 `ExCatalog.exe`、`_internal` 和说明文件，保留 `data`、`logs`、`backups` 和 `e-hentai.db.zstd`。",
+    "changes": "- 自动检查、手动检查、下载和重试时都可取消。更新弹窗中也可以按 Esc，取消后可重新检查或下载。\n- 网络无响应时，关闭主窗口会停止本次更新，保存进度后退出。取消后不会自动安装，迟到的网络响应也不会重新弹窗。\n- 点击「安装并重新打开」后，请等待安装完成。",
+    "release_url": "https://github.com/IGreyeyes/exhentai-local-catalog/releases/tag/v1.5.6",
+    "source": "github"
+  },
+  {
     "version": "1.5.5",
     "title": "全部标签浏览与多选",
     "date": "2026-12-25T16:49:39Z",

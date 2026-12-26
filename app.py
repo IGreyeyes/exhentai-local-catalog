@@ -104,6 +104,31 @@ def like_literal(value):
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+class RecordReader:
+    """One read-only connection, used only under the server's catalog_gate."""
+
+    def __init__(self):
+        self.db = None
+        self._reset(None)
+
+    def _reset(self, version):
+        self.version = version
+        self.summary = self.count = self.pages = None
+
+    def refresh(self, db):
+        # data_version can only be compared on the same SQLite connection.
+        version = (db.execute("PRAGMA main.data_version").fetchone()[0],
+                   db.execute("PRAGMA collected.data_version").fetchone()[0])
+        if version != self.version:
+            self._reset(version)
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+            self._reset(None)
+
+
 class Catalog:
     def __init__(self, path, translations_path=None):
         self.path = Path(path).resolve()
@@ -126,17 +151,26 @@ class Catalog:
         self._tag_orders = None
 
     @contextmanager
-    def connection(self):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("ATTACH DATABASE ? AS collected", (self.favorites.path.as_uri()+"?mode=ro",))
-        db.execute("PRAGMA query_only=ON")
-        deadline = time.monotonic() + 30
-        db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+    def connection(self, reader=None):
+        db = reader.db if reader is not None else None
+        if db is None:
+            db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5,
+                                 check_same_thread=reader is None)
+            db.row_factory = sqlite3.Row
+            db.execute("ATTACH DATABASE ? AS collected", (self.favorites.path.as_uri()+"?mode=ro",))
+            db.execute("PRAGMA query_only=ON")
+            if reader is not None:
+                reader.db = db
         try:
+            deadline = time.monotonic() + 30
+            db.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
             yield db
         finally:
-            db.close()
+            if reader is None:
+                db.close()
+            else:
+                db.set_progress_handler(None, 0)
+                db.rollback()  # Never pin a WAL snapshot between pages.
 
     def status(self):
         return {**self.info, "app_id": APP_ID, "has_favorites": True, "ready": True,
@@ -384,7 +418,88 @@ class Catalog:
         self.count.cache_clear()
         return {"tag_blacklist": list(tags), "tag_labels": self.translations.labels(tags)}
 
-    def recorded(self, query):
+    @staticmethod
+    def _record_summary(db, now, reader):
+        # The seven-day counter can change even without a database write.
+        if reader and reader.summary:
+            start, expires, summary, saved = reader.summary
+            if start <= now < expires:
+                return summary, saved
+
+        # Count disjoint groups. Only the missing-metadata check needs to visit
+        # the full catalog in gid order. The other joins start from smaller tables.
+        saved, missing = db.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE g.gid IS NULL)
+            FROM collected.favorites AS f NOT INDEXED LEFT JOIN gallery AS g ON g.gid=f.gid
+        """).fetchone()
+        failed, failed_only, failed_missing, failed_at = db.execute("""
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE f.gid IS NULL),
+                   COUNT(*) FILTER (WHERE f.gid IS NULL AND g.gid IS NULL), MAX(e.failed_at)
+            FROM collected.collection_failures AS e
+            LEFT JOIN collected.favorites AS f ON f.gid=e.gid
+            LEFT JOIN gallery AS g ON g.gid=e.gid
+        """).fetchone()
+        marks = db.execute("""
+            SELECT COUNT(*) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL) AS extra,
+                   COUNT(*) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL AND g.gid IS NULL) AS missing,
+                   MAX(r.state_updated_at) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL) AS marked_at,
+                   COUNT(*) FILTER (WHERE r.opened_count>0) AS opened,
+                   COUNT(*) FILTER (WHERE r.state='planned') AS planned,
+                   COUNT(*) FILTER (WHERE r.state='reading') AS reading,
+                   COUNT(*) FILTER (WHERE r.state='watched') AS watched,
+                   COUNT(*) FILTER (WHERE r.state='ignored') AS ignored
+            FROM collected.record_status AS r
+            LEFT JOIN collected.favorites AS f ON f.gid=r.gid
+            LEFT JOIN collected.collection_failures AS e ON e.gid=r.gid
+            LEFT JOIN gallery AS g ON g.gid=r.gid
+            WHERE r.state!='none' OR f.gid IS NOT NULL OR e.gid IS NOT NULL
+        """).fetchone()
+        week = 7 * 86400
+        recent, oldest = db.execute(
+            "SELECT COUNT(*),MIN(checked_at) FROM collected.favorites WHERE checked_at>=?", (now-week,)
+        ).fetchone()
+        checked = db.execute("SELECT MAX(checked_at) FROM collected.favorites").fetchone()[0]
+        success_at = db.execute("""
+            SELECT MAX(f.checked_at) FROM collected.favorites AS f
+            WHERE NOT EXISTS (SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=f.gid)
+        """).fetchone()[0]
+        total = saved + failed_only + marks["extra"]
+        states = {key: marks[key] for key in ("planned","reading","watched","ignored")}
+        states["none"] = total - sum(states.values())
+        summary = {
+            "total": total, "recent_7_days": recent, "last_checked_at": checked,
+            "missing_metadata": missing + failed_missing + marks["missing"],
+            "opened": marks["opened"], "states": states,
+            "successful": saved + failed_only - failed, "failed": failed,
+            "last_recorded_at": max((stamp for stamp in (success_at, failed_at, marks["marked_at"])
+                                     if stamp is not None), default=None),
+        }
+        if reader:
+            reader.summary = (now, oldest + week + 1 if oldest is not None else math.inf, summary, saved)
+        return summary, saved
+
+    @staticmethod
+    def _favorite_page_ids(db, sort, limit, offset, saved):
+        # Counts surviving a failed refresh still belong in the ranked portion.
+        direction = "DESC" if sort == "favorites_desc" else "ASC"
+        ids = []
+        if offset < saved:
+            ids = [row[0] for row in db.execute(
+                f"SELECT gid FROM collected.favorites ORDER BY favorite_count {direction},gid DESC LIMIT ? OFFSET ?",
+                (limit, offset))]
+        if len(ids) < limit:
+            ids.extend(row[0] for row in db.execute("""
+                SELECT e.gid FROM collected.collection_failures AS e
+                WHERE NOT EXISTS (SELECT 1 FROM collected.favorites AS f WHERE f.gid=e.gid)
+                UNION ALL
+                SELECT r.gid FROM collected.record_status AS r WHERE r.state!='none'
+                    AND NOT EXISTS (SELECT 1 FROM collected.favorites AS f WHERE f.gid=r.gid)
+                    AND NOT EXISTS (SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=r.gid)
+                ORDER BY gid DESC LIMIT ? OFFSET ?
+            """, (limit - len(ids), max(0, offset - saved))))
+        return ids
+
+    def recorded(self, query, reader=None):
         """List one record per collected work, retaining failures and earlier successful counts."""
         started=time.monotonic()
         selection=self.selection(
@@ -416,8 +531,11 @@ class Catalog:
         if not self.slots.acquire(timeout=2):raise TimeoutError("正在处理其他查询，请稍后重试。")
         now=int(time.time())
         try:
-            with self.connection() as db:
+            with self.connection(reader) as db:
                 db.execute("BEGIN")
+                if reader:
+                    reader.refresh(db)
+                summary, saved = self._record_summary(db, now, reader)
                 records_cte="""WITH recorded AS (
                     SELECT f.gid,f.favorite_count,f.checked_at,f.source AS last_success_source,f.collector_id,f.collector_name,
                            COALESCE(e.source,f.source) AS source,COALESCE(e.failed_at,f.checked_at) AS recorded_at,
@@ -433,11 +551,7 @@ class Catalog:
                         AND NOT EXISTS(SELECT 1 FROM collected.favorites AS f WHERE f.gid=r.gid)
                         AND NOT EXISTS(SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=r.gid)
                 ) """
-                joined=" FROM recorded AS f LEFT JOIN collected.record_status AS rs ON rs.gid=f.gid LEFT JOIN gallery AS g ON g.gid=f.gid LEFT JOIN collected.rating_counts AS rc ON rc.gid=f.gid "
-                summary_row=db.execute(records_cte+"""SELECT COUNT(*),SUM(f.checked_at>=?),MAX(f.checked_at),SUM(g.gid IS NULL),
-                    SUM(COALESCE(rs.opened_count,0)>0),
-                    SUM(COALESCE(rs.state,'none')='none'),SUM(rs.state='planned'),SUM(rs.state='reading'),SUM(rs.state='watched'),SUM(rs.state='ignored'),
-                    SUM(f.collection_status='success'),SUM(f.collection_status='failed'),MAX(f.recorded_at)"""+joined,(now-7*86400,)).fetchone()
+                joined=" FROM recorded AS f LEFT JOIN collected.record_status AS rs ON rs.gid=f.gid LEFT JOIN gallery AS g ON g.gid=f.gid "
                 where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,selection.tag_mode)
                 clauses=[where];params=list(values)
                 if text:
@@ -458,11 +572,45 @@ class Catalog:
                 if reading_state!="all":clauses.append("COALESCE(rs.state,'none')=?");params.append(reading_state)
                 if opened!="all":clauses.append("COALESCE(rs.opened_count,0)>0" if opened=="yes" else "COALESCE(rs.opened_count,0)=0")
                 condition=" WHERE "+" AND ".join(clauses)
-                total=db.execute(records_cte+"SELECT COUNT(*)"+joined+condition,params).fetchone()[0]
+                unfiltered = clauses == ["1"]
+                count_key = (condition, tuple(params))
+                if unfiltered:
+                    total = summary["total"]
+                elif reader and reader.count and reader.count[0] == count_key:
+                    total = reader.count[1]
+                else:
+                    total = db.execute(records_cte+"SELECT COUNT(*)"+joined+condition,params).fetchone()[0]
+                    if reader:
+                        reader.count = (count_key, total)
                 pages=max(1,math.ceil(total/limit));page=min(page,pages)
-                sql=records_cte+"SELECT f.*,rc.rating_count,rc.checked_at AS rating_checked_at,"+FAVORITE_RATING_RATIO+" AS favorite_rating_ratio,COALESCE(rs.state,'none') AS reading_state,COALESCE(rs.opened_count,0) AS opened_count,rs.first_opened_at,rs.last_opened_at,rs.state_updated_at,g.gid AS catalog_gid,g.token,g.title,g.title_jpn,g.category,g.posted,g.filecount,g.rating,g.removed,g.replaced,g.expunged"+joined+condition+" ORDER BY "+RECORD_SORTS[sort]+" LIMIT ? OFFSET ?"
+                offset = (page-1)*limit
+                page_key = (count_key, sort, limit)
+                if not total:
+                    rows = []
+                elif reader and reader.pages and reader.pages[0] == page_key and page in reader.pages[1]:
+                    rows = reader.pages[1][page]
+                else:
+                    # Read the adjacent page in the same query. No background HTTP or cover downloads.
+                    window = min(total-offset, limit * 2 if reader else limit)
+                    if unfiltered and sort in ("favorites_desc","favorites_asc"):
+                        params = self._favorite_page_ids(db, sort, window, offset, saved)
+                        condition = " WHERE f.gid IN (" + ",".join("?" for _ in params) + ")"
+                        offset = 0
+                    sql = records_cte + f"""
+                        SELECT f.*,rc.rating_count,rc.checked_at AS rating_checked_at,
+                               {FAVORITE_RATING_RATIO} AS favorite_rating_ratio,
+                               COALESCE(rs.state,'none') AS reading_state,COALESCE(rs.opened_count,0) AS opened_count,
+                               rs.first_opened_at,rs.last_opened_at,rs.state_updated_at,g.gid AS catalog_gid,
+                               g.token,g.title,g.title_jpn,g.category,g.posted,g.filecount,g.rating,g.removed,g.replaced,g.expunged
+                        {joined} LEFT JOIN collected.rating_counts AS rc ON rc.gid=f.gid
+                        {condition} ORDER BY {RECORD_SORTS[sort]} LIMIT ? OFFSET ?
+                    """
+                    batch = db.execute(sql, (*params, window, offset)).fetchall()
+                    rows = batch[:limit]
+                    if reader:
+                        reader.pages = (page_key, {page: rows, page+1: batch[limit:]})
                 items=[]
-                for row in db.execute(sql,(*params,limit,(page-1)*limit)).fetchall():
+                for row in rows:
                     item=dict(row)
                     item["favorite_rating"] = describe_favorite_rating(item)
                     item["metadata_available"]=item.pop("catalog_gid") is not None
@@ -479,9 +627,7 @@ class Catalog:
             "items":items,"total":total,"page":page,"pages":pages,"limit":limit,"tags":list(tags),"categories":list(selection.categories),"category":selection.categories[0] if len(selection.categories)==1 else "","sort":sort,"collection":collection,"job_id":job_id,
             "tag_mode":selection.tag_mode,"exclude_tags":list(selection.explicit_excluded_tags),
             "collector_identity":self.favorites.collector_identity(),
-            "summary":{"total":summary_row[0],"recent_7_days":summary_row[1] or 0,"last_checked_at":summary_row[2],"missing_metadata":summary_row[3] or 0,"opened":summary_row[4] or 0,
-                       "states":{"none":summary_row[5] or 0,"planned":summary_row[6] or 0,"reading":summary_row[7] or 0,"watched":summary_row[8] or 0,"ignored":summary_row[9] or 0},
-                       "successful":summary_row[10] or 0,"failed":summary_row[11] or 0,"last_recorded_at":summary_row[12]},
+            "summary":summary,
             "tag_labels":self.translations.labels([*tags,*selection.excluded_tags,*(tag for item in items for tag in item["tags"])]),
             "elapsed_ms":round((time.monotonic()-started)*1000),"snapshot_at":now,
         }
@@ -579,6 +725,7 @@ class Server(ThreadingHTTPServer):
         self.network = NetworkSettings(project_root)
         self.release_history = ReleaseHistory(network=self.network)
         self.catalog_gate = threading.RLock()
+        self.record_reader = RecordReader()
         super().__init__(address, Handler)
         self.collector = Collector(catalog, network=self.network)
         self.cover_cache = CoverCache(project_root/"data"/"covers", project_root/"data"/"covers.sqlite3",
@@ -642,6 +789,7 @@ class Server(ThreadingHTTPServer):
     @contextmanager
     def exclusive_maintenance(self):
         with self.catalog_gate:
+            self.record_reader.close()  # Release both files before Windows replaces them.
             self.collector.pause(cause="资料库维护，采集暂停")
             thread=self.collector.thread
             if thread and thread.is_alive():
@@ -650,6 +798,7 @@ class Server(ThreadingHTTPServer):
             yield
 
     def reload_catalog(self):
+        self.record_reader.close()
         catalog=Catalog(self.catalog.path)
         self.catalog.count.cache_clear()
         self.catalog=catalog
@@ -689,6 +838,8 @@ class Server(ThreadingHTTPServer):
             self.maintenance.close()
         if hasattr(self,"collector"):
             self.collector.close()
+        with self.catalog_gate:
+            self.record_reader.close()
         super().server_close()
 
 
@@ -805,7 +956,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif request.path == "/api/search":
                         self.reply(self.server.catalog.search(query))
                     elif request.path == "/api/records":
-                        self.reply(self.server.catalog.recorded(query))
+                        self.reply(self.server.catalog.recorded(query, self.server.record_reader))
                     else:self.reply({"error":"接口不存在。"},status=404)
             else:
                 files = {"/": ("index.html", "text/html"), "/records": ("records.html", "text/html"), "/records/": ("records.html", "text/html"), "/maintenance": ("maintenance.html", "text/html"), "/maintenance/": ("maintenance.html", "text/html"), "/maintenance.css": ("maintenance.css", "text/css"), "/service.js": ("service.js", "text/javascript"), "/records.js": ("records.js", "text/javascript"), "/records.css": ("records.css", "text/css"), "/app.js": ("app.js", "text/javascript"), "/collector.js": ("collector.js", "text/javascript"), "/maintenance.js": ("maintenance.js", "text/javascript"), "/style.css": ("style.css", "text/css"), "/favicon.svg": ("favicon.svg", "image/svg+xml"), "/cover-placeholder.svg": ("cover-placeholder.svg", "image/svg+xml")}

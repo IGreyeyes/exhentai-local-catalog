@@ -29,6 +29,9 @@ def _filters(catalog, raw):
     query["exclude_tag"] = list(s.explicit_excluded_tags)
     query["tag"] = list(s.tags)
     summary = [SOURCES[site],s.title,*s.tags[:3],*s.categories[:2]]
+    if s.minimum_rating:
+        label = "评分" if site == "ex" else "E/EX 评分"
+        summary.append(f"{label} ≥ {s.minimum_rating:g}")
     if s.explicit_excluded_tags:
         summary.append(f"排除 {len(s.explicit_excluded_tags):,} 项")
     if query.get("complete")==["1"]:

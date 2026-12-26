@@ -127,6 +127,8 @@
 
   function filters(){
     const params=new URLSearchParams();
+    const minimum=Number($("record-minimum").value);
+    if(minimum)params.set("min_rating",String(minimum));
     params.set("tag_mode",$("record-tag-mode").value);
     const text=$("record-query").value.trim();if(text)params.set("q",text);
     params.set("sort",$("record-sort").value);params.set("age",$("record-age").value);
@@ -236,6 +238,7 @@
     $("records-connection").replaceChildren(node("i"),document.createTextNode("本地记录已读取"));
     const elapsed=current.elapsed_ms<100?`${current.elapsed_ms} 毫秒`:`${(current.elapsed_ms/1000).toFixed(2)} 秒`;
     $("record-summary").textContent=`第 ${number(current.page)} 页 · 筛选出 ${number(current.total)} 条 · 全部已记录 ${number(summary.total)} 条 · ${elapsed}`;
+    if(applied.has("min_rating"))$("record-summary").textContent+=" · E/EX 平均评分 ≥ "+applied.get("min_rating")+" 分";
     renderOverview();
     renderBulk();
     if(!current.total){
@@ -244,7 +247,8 @@
         empty.append(node("h3","","还没有已记录的作品"),node("p","","在综合搜索里标记阅读状态，或采集 E/EX 收藏数后，即可在这里查看。"));
         const link=node("a","button primary records-empty-link","前往综合搜索");link.href="/";empty.append(link);
       }else{
-        empty.append(node("h3","",collection==="failed"&&!summary.failed?"当前没有抓取失败的作品":"没有符合当前筛选的记录"),node("p","",collection==="failed"&&!summary.failed?"失败作品会在这里保留；重试成功后自动移出失败列表。":"可以调整采集状态、标签、关键词、来源或时间范围。"));
+        const hint=applied.has("min_rating")?"试着降低或清空最低评分。没有 E/EX 平均评分的作品会被隐藏。":"可以调整采集状态、标签、关键词、来源或时间范围。";
+        empty.append(node("h3","",collection==="failed"&&!summary.failed?"当前没有抓取失败的作品":"没有符合当前筛选的记录"),node("p","",collection==="failed"&&!summary.failed?"失败作品会在这里保留；重试成功后自动移出失败列表。":hint));
         const clear=node("button","button secondary records-empty-link","查看全部记录");clear.onclick=clearFilters;empty.append(clear);
       }
       $("records-list").replaceChildren(empty);$("records-pagination").hidden=true;
@@ -269,6 +273,7 @@
     if(updateHistory)rememberPosition();
     document.dispatchEvent(new Event("catalog:filters-changed"));
     if(fresh){
+      if(!$("record-minimum").reportValidity())return;
       if(!tagFields.every(field=>field.commit()))return;
       const next=filters();
       if(next.toString()!==applied.toString())selected.clear();
@@ -298,7 +303,8 @@
       applied=new URLSearchParams(params);applied.delete("page");
       current=data;render();
       const blocked=data.exclude_count;
-      const detail=blocked?`已屏蔽 ${number(blocked)} 个标签 · `:"";
+      const detail=(applied.has("min_rating")?`E/EX 平均评分 ≥ ${applied.get("min_rating")} 分 · `:"")+
+        (blocked?`已屏蔽 ${number(blocked)} 个标签 · `:"");
       const missing=blocked&&data.summary.missing_metadata?"。缺少目录信息的记录无法按标签屏蔽。":"";
       filterFeedback(sameIncluded&&sameExcluded?`${detail}筛选出 ${number(data.total)} 条记录${missing}`:"标签已调整，待筛选。");
       $("record-action-feedback").textContent="";
@@ -328,6 +334,7 @@
     $("record-tag-mode").value=params.get("tag_mode")==="or"?"or":"and";
     collection=["all","success","failed"].includes(params.get("collection"))?params.get("collection"):"all";jobFilter=params.get("job_id")||"";
     $("record-query").value=params.get("q")||"";
+    $("record-minimum").value=params.get("min_rating")||"";
     recordCategory.set(params.getAll("category"));
     selected.clear();
     for(const [id,key,fallback] of [["record-sort","sort",collection==="failed"?"recorded_desc":"favorites_desc"],["record-source","source",""],["record-age","age","all"],["record-state","state","all"],["record-opened","opened","all"]]){$(id).value=params.get(key)||fallback;if(!$(id).value&&fallback)$(id).value=fallback;}
@@ -337,6 +344,11 @@
     });
   }
   $("records-form").onsubmit=event=>{event.preventDefault();load();};
+  $("record-minimum").oninput=event=>{
+    const input=event.target;
+    if(!input.validity.valid)filterFeedback("最低评分请填 0 至 5，最多两位小数。",true);
+    else filterFeedback((Number(input.value)?"按 E/EX 平均评分筛选，隐藏无评分作品。":"不限评分。")+"点击「筛选记录」应用。");
+  };
   recordCategory.onchange=()=>{
     recordCategory.write(applied);
     selected.clear();load(1,false);

@@ -71,9 +71,17 @@
                 <div class="tag-field" id="tag-field"><div id="selected-tags" class="selected-tags"></div><div class="tag-input-wrap"><input id="tag-input" type="text" aria-label="标签、作者或标题" placeholder="搜索标题、作者或标签…" role="combobox" aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false" autocomplete="off" maxlength="200"><ul id="suggestions" role="listbox" hidden></ul></div></div>
                 <select id="tag-mode" aria-label="标签匹配方式"><option value="and">全部匹配</option><option value="or">任一匹配</option></select>
               </div>
+              <label class="rating-filter" title="按 E/EX 平均评分筛选，包含所填分数。留空或填 0 表示不限。">
+                <span data-symbol="star"></span>最低评分
+                <input id="minimum" type="number" min="0" max="5" step="0.01" inputmode="decimal" placeholder="不限" list="rating-options" aria-label="E/EX 最低评分">
+              </label>
               <button class="button primary" id="search-button" type="submit">搜索</button>
               <button type="button" class="button secondary" id="open-filter" aria-label="高级筛选"><span data-symbol="sliders-horizontal"></span><span>高级筛选</span></button>
             </div>
+            <datalist id="rating-options">
+              <option value="3"></option><option value="3.5"></option><option value="4"></option><option value="4.5"></option>
+              <option value="4.7"></option><option value="4.8"></option><option value="4.9"></option><option value="5"></option>
+            </datalist>
             <div class="quick-tags">
               <span>常用标签</span>
               <button type="button" data-example="language:chinese">中文</button>
@@ -85,7 +93,7 @@
               <button type="button" id="reset-filters"><span data-symbol="rotate-ccw"></span>重置</button>
             </div>
             <p id="library-feedback" role="status" hidden></p>
-            <div id="query-info" hidden></div>
+            <div id="query-info" role="status" hidden></div>
             <details class="advanced-filters" id="search-advanced">
               <summary><span>更多筛选</span><span class="filter-summary" id="search-filter-summary">排除标签、黑名单与历史记录</span></summary>
               <div class="advanced-content">
@@ -107,7 +115,6 @@
               <label>跨站关系<select id="matching">
                 <option value="any">所有关系</option><option value="auto">自动匹配</option>
                 <option value="manual">手动绑定</option><option value="pending">待确认</option></select></label>
-              <label>E/EX 最低评分<select id="minimum"><option value="">不限</option><option>3</option><option>3.5</option><option>4</option><option>4.5</option><option>4.7</option><option>4.8</option><option>4.9</option></select></label>
               <div class="tag-options" data-inputs="exclude-tag-input" hidden><a class="tag-browser-link" href="/tags?operation=exclude_tag" data-exclude>全部标签</a></div>
               <label class="field-label" for="exclude-tag-input">排除标签 <span>可选</span></label>
             <div class="tag-field exclude-tag-field" id="exclude-tag-field"><div id="selected-exclude-tags" class="selected-tags"></div><div class="tag-input-wrap"><input id="exclude-tag-input" type="text" placeholder="含有这些标签的作品不会出现" role="combobox" aria-autocomplete="list" aria-controls="exclude-suggestions" aria-expanded="false" autocomplete="off" maxlength="200"><ul id="exclude-suggestions" role="listbox" hidden></ul></div></div>

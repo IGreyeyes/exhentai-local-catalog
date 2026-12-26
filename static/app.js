@@ -75,7 +75,7 @@ async function dashboard() {
 $("site-filter").addEventListener("change",()=>{
   siteNote(); hideSuggestions(); suggestions=[]; renderTags();
   window.collectorUI?.invalidatePreview();
-  if (submittedFilters || tags.length || $("title-input").value || $("tag-input").value) search(1,true);
+  if (submittedFilters || tags.length || $("title-input").value || $("tag-input").value || $("minimum").value) search(1,true);
 });
 
 function rememberLabels(labels = {}) {
@@ -139,21 +139,31 @@ function chips(values, removeTag, blacklist = false) {
     return chip;
   });
 }
-function renderTags() {
-  document.querySelectorAll("[data-example]").forEach(b=>b.setAttribute("aria-pressed",String(tags.includes(b.dataset.example))));
+function renderQueryInfo() {
   const extra = [$("title-input").value && "标题："+$("title-input").value,
     excludeSet && bulk.label(excludeSet),
     ...(excludeTags.length > 12 ? ["排除 " + number(excludeTags.length) + " 个标签"] : excludeTags.map(t=>"排除："+tagName(t))),
-    $("minimum").value && "评分 ≥ "+$("minimum").value,
     ...["ex","nh"].map(prefix=>{
       const low = $(prefix+"_min").value, high = $(prefix+"_max").value;
       return (low || high) && (prefix==="ex"?"E/EX":"N 站")+" 收藏 "+(low||"0")+"–"+(high||"不限");
     }),
     $("matching").value!=="any" && $("matching").selectedOptions[0]?.textContent,
     $("include-inactive").checked && "含历史版本",!$("use-tag-blacklist").checked && "未应用黑名单"].filter(Boolean);
+  $("open-filter").classList.toggle("active",!!extra.length);
+  const input=$("minimum"), rating=Number(input.value);
+  if (!input.validity.valid) extra.unshift("最低评分请填 0 至 5，最多两位小数。");
+  else if (rating && site()==="nh_only") extra.unshift("N 站未匹配作品没有 E/EX 评分，清空最低评分后可查看。");
+  else if (rating!==Number(submittedFilters?.get("min_rating")||0)) {
+    extra.unshift(rating ? `E/EX 平均评分 ≥ ${rating} 分，隐藏无评分作品。点击「搜索」应用。` : "点击「搜索」取消评分限制。");
+  }
+  $("query-info").classList.toggle("error",!input.validity.valid);
   $("query-info").textContent=extra.join(" · ");
   $("query-info").hidden=!extra.length;
-  $("open-filter").classList.toggle("active",!!extra.length);
+}
+$("minimum").oninput=renderQueryInfo;
+function renderTags() {
+  document.querySelectorAll("[data-example]").forEach(b=>b.setAttribute("aria-pressed",String(tags.includes(b.dataset.example))));
+  renderQueryInfo();
   $("selected-tags").replaceChildren(...chips(tags, tag => {
     tags = tags.filter(value => value !== tag); renderTags(); window.collectorUI?.invalidatePreview();
   }));
@@ -283,7 +293,8 @@ function typedTag(raw){
 }
 function filters() {
   const params = new URLSearchParams();
-  if(site()!=="ex" || (!tags.length && !$("title-input").value.trim() && !$("tag-input").value.trim())) params.set("site",site());
+  const minimum=Number($("minimum").value);
+  if(site()!=="ex" || (!minimum && !tags.length && !$("title-input").value.trim() && !$("tag-input").value.trim())) params.set("site",site());
   for(const key of dualFields) if($(key).value && $(key).value!=="any") params.set(key,$(key).value);
   tags.forEach(tag => params.append("tag", tag));
   params.set("tag_mode", $("tag-mode").value);
@@ -294,7 +305,7 @@ function filters() {
   if (title) params.set("title", title);
   params.set("sort", $("sort").value);
   formCategory.write(params);
-  if($("minimum").value)params.set("min_rating",$("minimum").value);
+  if(minimum)params.set("min_rating",String(minimum));
   if ($("include-inactive").checked) params.set("include_inactive", "1");
   if ($("complete-only").checked) params.set("complete", "1");
   return params;
@@ -323,6 +334,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   if(window.catalogStopped){message("服务已停止，请双击启动搜索后刷新页面。");return;}
   if(window.catalogMaintenanceActive){message("正在切换作品目录，请维护完成后再搜索。");return;}
   if (fresh) {
+    if (!$("minimum").reportValidity()) return;
     const raw=$("tag-input").value.trim();
     if(raw){
       const match=typedTag(raw);
@@ -409,9 +421,13 @@ function renderResults() {
   const excludedCount=data.exclude_count;
   $("results-summary").textContent = `共 ${number(data.total)} 条匹配记录 · ${(data.elapsed_ms/1000).toFixed(2)} 秒 · ${data.include_inactive ? "包含历史及不可见记录" : "已排除移除、隐藏及旧版本"}${excludedCount?` · 排除 ${number(excludedCount)} 个标签`:""}`;
   if(submittedFilters?.has("complete"))$("results-summary").textContent+=" · 仅资料完整";
+  const minimum=submittedFilters.get("min_rating");
+  if(minimum)$("results-summary").textContent+=" · E/EX 平均评分 ≥ "+minimum+" 分";
   if (!data.total) {
     const empty = element("div", "empty-state");
-    empty.append(element("h3", "", "没有找到符合条件的作品"), element("p", "", "试着调整标签匹配方式、移除标题关键词，或包含历史记录后重新搜索。"));
+    empty.append(element("h3", "", "没有找到符合条件的作品"), element("p", "", minimum
+      ? "试着降低或清空最低评分后再搜索。没有 E/EX 平均评分的作品不会出现在筛选结果中。"
+      : "试着调整标签匹配方式、移除标题关键词，或包含历史记录后重新搜索。"));
     $("results").replaceChildren(empty);
     $("pagination").hidden = true;
     return;
@@ -534,6 +550,7 @@ async function libraryAction(payload,success="选择一项即可按原条件和�
   try{
     await writingHistory;
     if(payload.action==="save"){
+      if(!$("minimum").validity.valid)throw Error("最低评分请填 0 至 5，最多两位小数。请修正后再保存。");
       const params=filters(),raw=$("tag-input").value.trim(),exclude=$("exclude-tag-input").value.trim();
       if(raw){
         const tag=typedTag(raw);
@@ -639,7 +656,7 @@ async function restoreURL(restoreSaved = false) {
   $("use-tag-blacklist").checked=params.get("use_blacklist")!=="0";
   renderTags();
   document.dispatchEvent(new Event("catalog:filters-changed"));
-  if(tags.length||$("title-input").value||crossFilter(params)) await search(Number(params.get("page"))||1,true,false);
+  if(tags.length||$("title-input").value||params.has("min_rating")||crossFilter(params)) await search(Number(params.get("page"))||1,true,false);
   if(useSaved)restoreSearchDraft(saved.draft);
   const y=targetY??(useSaved?saved.scroll:null);
   if(y!=null&&!location.hash)requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(y)||0,behavior:"instant"})));
@@ -668,7 +685,7 @@ function previewCount(){
     if(match)params.append("tag",match);else params.set("title",raw);
   }
   const output=$("preview-total");
-  if(!params.has("title")&&!params.has("tag")&&!crossFilter(params)){output.textContent="请先选择标签或输入标题";return}
+  if(!params.has("title")&&!params.has("tag")&&!params.has("min_rating")&&!crossFilter(params)){output.textContent="请先选择标签、输入标题或设置最低评分";return}
   output.textContent="正在统计…";
   previewTimer=setTimeout(async()=>{
     const request=previewRequest=new AbortController();
@@ -696,6 +713,7 @@ filterDialog.id="filter-dialog";
 filterDialog.setAttribute("aria-label","高级筛选");
 advanced.before(filterDialog);filterDialog.append(advanced);
 $("open-filter").onclick=()=>{
+  if(!$("minimum").reportValidity())return;
   previousDraft={exclude:[...excludeTags],excludeSet,types:formCategory.selected(),
     fields:[...advanced.querySelectorAll("input[id],select")].map(i=>[i,i.type==="checkbox"?i.checked:i.value])};
   advanced.open=true;filterDialog.showModal();previewCount();

@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs
 from urllib.request import Request, urlopen
 import json
 import os
@@ -17,6 +18,7 @@ import dual_search
 import insights
 import nh_api
 import nh_catalog as nh
+import search_library
 from covers import CoverCache, CoverUnavailable, nh_thumbnail, normalize_nh_cover
 from cross_catalog import CrossIndex
 from maintenance import LibraryMaintenance
@@ -98,6 +100,38 @@ class DualTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.search(**bad)
         self.assertRaises(ValueError,self.catalog.collection_plan,dict(site=["all"],tag=["artist:blue"]))
+
+    def test_minimum_rating_survives_dual_tags_pages_and_record_merges(self):
+        # Only gid 1 / nid 71 is matched. The other native works have no E rating.
+        for site,expected in (("ex",2),("ex_only",1),("both",1),("all",2),("nh",1),("nh_only",0)):
+            self.assertEqual(self.search(site,min_rating="4.70")["total"],expected,site)
+        query = {"site":["all"],"tag":["language:chinese"],"sort":["favorites"],"limit":["1"]}
+        self.assertEqual(self.catalog.search(query)["total"],4)
+        query["min_rating"]=["4.70"]
+        self.assertEqual(self.catalog.preview_count(query),{"total":2})
+        first = self.catalog.search(query)
+        second = self.catalog.search({**query,"page":["2"]})
+        self.assertEqual((first["total"],first["pages"],first["favorite_coverage"]["known"]),(2,2,2))
+        self.assertEqual([p["items"][0]["gid"] for p in (first,second)], [1,3])
+        self.assertEqual(self.catalog.search({**query,"min_rating":["4.71"]})["total"],1)
+        self.assertEqual(self.catalog.search({**query,"min_rating":["0"]})["total"],4)
+        dual_search.mark(self.cross,[-72,-73],"planned",search=True)
+        records = {"source":["nhentai.net"],"min_rating":["4.60"],"sort":["nh_desc"]}
+        self.assertEqual([r["gid"] for r in self.catalog.recorded(records)["items"]],[1])
+        self.bind(3,73)
+        records["tag"]=["language:chinese"]
+        self.assertEqual([r["gid"] for r in self.catalog.recorded(records)["items"]],[3,1])
+        self.assertEqual(self.catalog.recorded({**records,"min_rating":["4.71"]})["total"],1)
+
+    def test_rating_only_search_library_round_trip(self):
+        for action,group in (("save","saved"),("remember","recent")):
+            book = search_library.manage(self.catalog,dict(action=action,name="评分",query="min_rating=4.75"))
+            entry = book[group][0]
+            self.assertIn("评分 ≥ 4.75",entry["summary"])
+            restored = parse_qs(search_library.manage(self.catalog,dict(action="apply",id=entry["id"]))["query"])
+            self.assertEqual(restored["min_rating"],["4.75"])
+            self.assertEqual(self.catalog.search(restored)["total"],1)
+            self.assertEqual(self.catalog.collection_plan(restored)[0]["min_rating"],["4.75"])
 
     def test_tags_title_exclusions_blacklist_and_counts(self):
         self.assertEqual(self.search("all",title="Harbor 01")["total"],2)

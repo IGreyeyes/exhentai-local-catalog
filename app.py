@@ -464,7 +464,7 @@ class Catalog:
             clauses.append(f"g.category IN ({placeholders})")
             params.extend(categories)
         if minimum_rating:
-            clauses.append("g.rating >= ?")
+            clauses.append("CAST(g.rating AS REAL) >= ?")
             params.append(minimum_rating)
         return " AND ".join(clauses) or "1", tuple(params)
 
@@ -484,8 +484,9 @@ class Catalog:
         title = query.get("title", [""])[0].strip()
         if len(tags) > 12 or len(title) > 200:
             raise ValueError("最多同时包含 12 个标签，标题关键词不超过 200 个字符。")
-        if not allow_empty and not tags and not title:
-            raise ValueError("请添加至少一个标签，或输入标题关键词。")
+        minimum = dual_search.minimum_rating(query)
+        if not allow_empty and not (tags or title or minimum):
+            raise ValueError("请添加标签、输入标题关键词或设置最低评分。")
         raw_use_blacklist = query.get("use_blacklist", ["1"])[0]
         if raw_use_blacklist not in {"0", "1"}:
             raise ValueError("黑名单开关值不正确。")
@@ -500,9 +501,6 @@ class Catalog:
         if len(raw_categories) > 12 or any(not isinstance(value, str) or len(value) > 40 for value in raw_categories):
             raise ValueError("无效的作品分类。")
         categories = tuple(sorted(set(value for value in raw_categories if value)))
-        minimum = float(query.get("min_rating", ["0"])[0])
-        if not 0 <= minimum <= 5:
-            raise ValueError("最低评分须在 0 到 5 之间。")
         return SearchSelection(tags, excluded, explicit_excluded, blacklist, title, include_inactive, categories, use_blacklist, tag_mode, minimum)
 
     def preview_count(self, query):
@@ -659,7 +657,7 @@ class Catalog:
         started=time.monotonic()
         use_cross = bool(self.cross and self.cross.state["ready"])
         selection=self.selection(
-            {key:query[key] for key in ("tag","exclude_tag","exclude_set","category","tag_mode") if key in query},
+            {key:query[key] for key in ("tag","exclude_tag","exclude_set","category","tag_mode","min_rating") if key in query},
             allow_empty=True,apply_blacklist=False,native=use_cross,
         )
         tags=selection.tags
@@ -729,7 +727,8 @@ class Catalog:
                 if extended and (tags or selection.categories or selection.excluded_tags):
                     where,values=dual_search.record_filter(self,db,selection)
                 else:
-                    where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,selection.tag_mode)
+                    where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,
+                                                   selection.tag_mode,selection.minimum_rating)
                 clauses=[where];params=list(values)
                 if text:
                     pattern="%"+like_literal(text)+"%"

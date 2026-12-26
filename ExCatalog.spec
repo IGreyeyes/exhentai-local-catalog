@@ -39,5 +39,6 @@ a = Analysis(
     noarchive=False,
 )
 pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ExCatalog", debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="ExCatalog", icon=str(project / "ExCatalog.ico"),
+          debug=False, bootloader_ignore_signals=False, strip=False, upx=False, console=False)
 coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="ExCatalog")

@@ -56,6 +56,40 @@ class RecordedWorksTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.catalog.preview_count({**query, "min_rating":["nan"]})
 
+    def test_rating_only_numeric_inclusive_and_saved_collection_scope(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE gallery SET rating=CASE gid WHEN 1 THEN '4.74' WHEN 2 THEN '4.75' "
+                       "WHEN 3 THEN '5' WHEN 4 THEN NULL ELSE 'N/A' END")
+        query = {"min_rating":["4.75"]}
+        self.assertEqual(self.catalog.preview_count(query), {"total":1})
+        self.assertEqual([w["gid"] for w in self.catalog.search(query)["items"]], [2])
+        plan, where, args = self.catalog.collection_plan({"site":["ex"], **query})
+        self.assertEqual(self.catalog.count(where, args), 1)
+        self.assertEqual(self.catalog.collection_plan(plan), (plan, where, args))
+        self.assertEqual(self.catalog.preview_count({"min_rating":["5"],"include_inactive":["1"]}), {"total":1})
+        self.assertNotIn("min_rating", self.catalog.collection_plan({"scope":["library"], **query})[0])
+        for value in ("", "0"):
+            self.assertEqual(self.query(min_rating=value)["total"], 5)
+            with self.assertRaises(ValueError):
+                self.catalog.collection_plan({"min_rating":[value]})
+        for value in ("-0.01","5.01","NaN","inf","bad"):
+            for action in (self.catalog.preview_count,self.catalog.search,self.catalog.recorded):
+                with self.subTest(value=value,action=action), self.assertRaisesRegex(ValueError, "最低评分"):
+                    action({"min_rating":[value]})
+
+    def test_record_rating_is_applied_before_counts_sort_and_prefetch(self):
+        with closing(RecordReader()) as reader:
+            def page(minimum, i):
+                return self.catalog.recorded({"min_rating":[minimum],"limit":["1"],"page":[str(i)]},reader)
+            self.assertEqual(page("",2)["items"][0]["gid"],99)  # missing gallery
+            first = page("4.90",1)
+            self.assertEqual((first["total"],first["pages"],first["summary"]["total"]), (2,2,5))
+            self.assertEqual(first["items"][0]["gid"],3)
+            self.assertEqual(page("4.90",2)["items"][0]["gid"],2)
+            self.assertEqual(page("5",2)["page"],1)
+            self.assertEqual(page("0",2)["items"][0]["gid"],99)
+        self.assertEqual(self.query(min_rating="4.90",tag=["language:english"],q="book")["total"],1)
+
     def test_mark_before_collection_is_not_a_favorite(self):
         store = self.catalog.favorites
         store.set_reading_state([5], "planned", from_catalog=True)

@@ -21,9 +21,20 @@ SORT = {
 RANGES = ("ex_min", "ex_max", "nh_min", "nh_max")
 
 
+def minimum_rating(query):
+    try:
+        value = float(query.get("min_rating", [""])[0] or 0)
+    except ValueError:
+        raise ValueError("最低评分请填写 0 到 5 之间的数字。") from None
+    if not 0 <= value <= 5:
+        raise ValueError("最低评分须在 0 到 5 之间。")
+    return value
+
+
 def changes_scope(query):
     return (query.get("site", ["ex"])[0] != "ex" or query.get("matching", ["any"])[0] != "any"
-            or any(k in query for k in RANGES) or query.get("complete",["0"])[0]!="0" or "site" in query and not ("tag" in query or "title" in query))
+            or any(k in query for k in RANGES) or query.get("complete",["0"])[0]!="0"
+            or "site" in query and not ("tag" in query or "title" in query or minimum_rating(query)))
 
 
 def uses_cross(query):

@@ -106,7 +106,7 @@
   function savedTask(){return Boolean(state?.job&&["paused","awaiting_next","completed_with_errors"].includes(state.job.state));}
   function queryScope(query){
     return JSON.stringify({tags:[...(query.tag||[])].sort(),excluded:query.exclude_set?.[0]||[...(query.exclude_tag||[])].sort(),
-      rating:query.min_rating?.[0]||"",mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
+      rating:Number(query.min_rating?.[0]||0),mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
   }
   function matchesSavedTask(){
     if(libraryMode())return state?.job?.collection_mode==="rating_full";
@@ -293,7 +293,7 @@
       if(continuing)ui("collection-scope").textContent="本次搜索与保存的任务范围相同，可在这里直接"+(operation==="resume"?"继续采集":"继续下一轮")+"。将沿用原任务的队列、顺序和轮次，预估并确认后开始。";
       else if(["paused","awaiting_next"].includes(job?.state))ui("collection-scope").textContent+="另有范围不同的未结束任务，请在进度区继续或结束原任务后再新建。";
     }else if(crossQuery && !savedTask()){
-      ui("collection-scope").textContent="当前为全库浏览或跨站筛选。新建任务请选择 E/EX，清除收藏数和匹配筛选后按标签或标题搜索。也可直接选择评分全库采集。";
+      ui("collection-scope").textContent="当前为全库浏览或跨站筛选。新建任务请选择 E/EX，清除收藏数、匹配和资料完整筛选后按标签、标题或最低评分搜索。也可直接选择评分全库采集。";
     }else ui("collection-scope").textContent=savedTask()?"已找到保存的采集任务。应用并验证源站设置后，可直接继续，无需重新搜索；继续时沿用原队列和轮次。":"先完成一次有匹配结果的搜索，再建立采集计划；也可选择「评分全库采集」，无需搜索即可按评分采集整个目录。";
   }
   function render(){

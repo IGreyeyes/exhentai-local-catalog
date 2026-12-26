@@ -247,6 +247,30 @@ def verify_desktop(report_path, fixture_root=None):
                 raise TimeoutError("WebView2 JavaScript verification timed out")
             return value[0]
 
+        def check_minimum_rating(page):
+            # Both pages contain the same single 4.00 fixture. Check a rating-only
+            # query above the boundary, at the boundary, and after clearing it.
+            for minimum, expected in (("4.01", 0), ("4", 1), ("", 1)):
+                result = promise("""new Promise(resolve=>{
+                    const field=document.querySelector('.rating-filter input');
+                    const list=document.querySelector('#results, #records-list');
+                    field.value=%s;
+                    field.dispatchEvent(new Event('input',{bubbles:true}));
+                    field.form.requestSubmit();
+                    let tries=0;
+                    const timer=setInterval(()=>{
+                        if(list.getAttribute('aria-busy')==='false'||++tries>100){
+                            clearInterval(timer);
+                            resolve({count:list.querySelectorAll('.saved-card').length,
+                                rating:new URLSearchParams(location.search).get('min_rating')||'',
+                                busy:list.getAttribute('aria-busy')});
+                        }
+                    },50);
+                })""" % json.dumps(minimum))
+                if result != {"count":expected, "rating":minimum, "busy":"false"}:
+                    raise AssertionError((minimum, result))
+            report["checks"].append("minimum rating, inclusive boundary and clearing in " + page)
+
         def capture_page(destination):
             from System import Action, Func, Object, String
             from System.Threading.Tasks import Task
@@ -367,6 +391,7 @@ def verify_desktop(report_path, fixture_root=None):
                         if actual_view != expected_search_view:
                             raise AssertionError({"expected_search":expected_search_view,"actual":actual_view})
                         report["initial_search_rendered_view"] = actual_view
+                        check_minimum_rating(page)
                         window.evaluate_js("document.querySelector('#sort').value='newest';document.querySelector('#tag-input').value='language:english';document.querySelector('#search-form').requestSubmit()")
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('#results .saved-card')&&document.querySelector('#results').getAttribute('aria-busy')==='false'){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Search results did not load'));}},50);})")
                         for mode in ("minimal", "thumbnails", "extended", "compact"):
@@ -391,6 +416,7 @@ def verify_desktop(report_path, fixture_root=None):
                         if actual_view != expected_view:
                             raise AssertionError({"expected":expected_view,"actual":actual_view})
                         report["initial_rendered_view"] = actual_view
+                        check_minimum_rating(page)
                         default_rating = window.evaluate_js("(document.querySelector('#records-list .saved-ratio')?.textContent??document.querySelector('.book-metrics .trending-up')?.parentElement.getAttribute('aria-label'))")
                         if default_rating != "收藏/评分 4.1（良好）":
                             raise AssertionError(default_rating)

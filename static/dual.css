@@ -42,6 +42,38 @@ html .source-bar {display:flex;align-items:center;justify-content:space-between;
 #site-note {font-size:13px;margin:-5px 0 14px;color:var(--muted)}
 body .finder .search-box {min-height:50px;border-radius:11px}
 body .finder .button {height:50px;border-radius:10px}
+.finder .rating-filter,.search-options .rating-filter {
+  display:flex;align-items:center;flex-wrap:nowrap;gap:7px;white-space:nowrap;
+  padding-left:12px;border:1px solid var(--edge);border-radius:10px;background:var(--paper);
+}
+.finder .rating-filter {min-height:50px;font-size:14px}
+.rating-filter .glyph {width:16px;height:16px;color:var(--accent)}
+#minimum,#record-minimum {
+  width:80px;min-height:34px;padding:6px 8px 6px 2px;border:none;box-shadow:none;background:transparent;
+  font-variant-numeric:tabular-nums;
+}
+.rating-filter input::-webkit-inner-spin-button {appearance:none}
+.rating-filter input::-webkit-calendar-picker-indicator {opacity:1;cursor:pointer}
+.rating-filter:has(input:valid:not(:placeholder-shown)) {border-color:var(--accent)}
+.rating-filter:focus-within {border-color:var(--red);box-shadow:0 0 0 3px var(--blush)}
+.rating-filter:has(input:invalid),#query-info.error {border-color:var(--accent);color:var(--accent)}
+@media(max-width:990px){
+  .finder {flex-wrap:wrap}
+  .finder .search-box {flex-basis:100%}
+  .finder .rating-filter {min-height:44px;flex:1;justify-content:center}
+}
+@media(max-width:640px){
+  .search-options .rating-filter {padding-left:0;border:0;background:none;box-shadow:none}
+  .search-options .rating-filter .glyph {display:none}
+  #record-minimum {
+    width:65%;min-height:var(--control);padding:7px 11px;border:1px solid var(--edge);background:var(--paper);
+  }
+  .search-options .rating-filter:focus-within #record-minimum {outline:2px solid var(--accent)}
+}
+@media(max-width:370px){
+  .finder .rating-filter {padding-left:6px;gap:4px;font-size:13px}
+  .finder .rating-filter .glyph {display:none}
+}
 body .quick-tags {margin-top:13px}
 body .quick-tags button {border-radius:20px;padding:0 12px}
 body .results-heading {margin-top:28px}

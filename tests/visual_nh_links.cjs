@@ -109,14 +109,68 @@ async function run(){
   }
   await choose("link-target","exhentai.org");
   assert.equal((await url(2)).hostname,"exhentai.org");
+  await page.locator(".nav-nh-collector").click();
+  await page.waitForSelector("#kind:enabled");
+  assert.equal(await find(".nav-nh-collector").getAttribute("aria-current"),"page");
+  assert.equal(await find("#total").innerText(),"3");
+  assert.equal(await find("#schedule").getAttribute("aria-pressed"),"false");
+  await find("#interval").fill("1");
+  await find("#batch").fill("2");
+  await find("#settings button[type=submit]").click();
+  await page.waitForFunction(()=>document.querySelector("#settings-note").textContent.includes("已保存"));
+  if(!exe){
+    await find("#start").click();
+    await find("#pause").click();
+    await page.waitForSelector("#resume:visible");
+    assert.equal(await find("#phase").innerText(),"已暂停");
+    await find("#end").click();
+    await find("#end-no").click();
+    assert.match(await find("#task-note").innerText(),/断点保留/);
+    await find("#resume").click();
+    await page.waitForSelector('#phase[data-phase="completed"]');
+    assert.equal(await find("#known").innerText(),"5");
+    assert.equal(await find("#unknown").innerText(),"1");
+    assert.equal(await find("#coverage").innerText(),"83.3%");
+    assert.match(await find("#settings-note").innerText(),/已保存/);
+    assert.equal(await page.locator("#recent tbody tr").count(),5);
+    assert((await page.locator("#recent tbody td:last-child").allTextContents()).includes("0"));
+    await page.screenshot({path:"build/v1.6.0-nh-collector.png",fullPage:true});
+    await find("#key").fill("test-denied");
+    await find("#settings button[type=submit]").click();
+    await find("#clear-key").waitFor();
+    await find("#start").click();
+    await page.waitForSelector('#phase[data-phase="failed"]');
+    assert.match(await find("#job-message").innerText(),/拒绝访问/);
+    await find("#clear-key").click();
+    await find("#resume").click();
+    await page.waitForSelector('#phase[data-phase="completed"]');
+    await find("#schedule").click();
+    await page.waitForSelector('#schedule[aria-pressed="true"]');
+    await page.waitForFunction(()=>document.querySelector("#job-name").textContent.includes("定时"));
+    await find("#schedule").click();
+    await page.waitForSelector('#schedule[aria-pressed="false"]');
+    await page.waitForSelector('#phase[data-phase="completed"]');
+    await page.getByRole("button",{name:"深色模式"}).click();
+  }
+  for (const w of [1280,1024,912,800,760,560,390,320]){
+    await page.setViewportSize({width:w,height:820});
+    const fits=await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1 &&
+      [...document.querySelectorAll("main section")].every(x=>x.scrollWidth<=x.clientWidth+1));
+    assert(fits,"collector overflow at "+w);
+    if(!exe&&w===390){
+      await page.evaluate(()=>window.scrollTo(0,0));
+      await page.waitForFunction(()=>scrollY===0);
+      await page.screenshot({path:"build/v1.6.0-nh-collector-mobile.png",fullPage:true});
+    }
+  }
   assert.deepEqual(errors,[]);
-  console.log("PASS",exe?"ZIP":"source + mock downloads","search, records, views, bindings, clicks, 320-1280");
+  console.log("PASS",exe?"ZIP":"source + simulated archive/API","search, records, views, bindings, clicks, N collector, 320-1280");
 }
 run().catch(async e=>{
   console.error(e);process.exitCode=1;
   if(page&&!page.isClosed()){
     console.error(await page.locator(".nh-panel,#nh-result,.nh-binding,.nh-tag").allTextContents());
-    await page.screenshot({path:"build/check159/nh-issue.png"});
+    await page.screenshot({path:"build/v1.6.0-nh-issue.png"});
   }
 }).finally(async()=>{
   if(browser)await browser.close();

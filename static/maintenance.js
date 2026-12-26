@@ -268,7 +268,11 @@
     if(restore){
       ui("restore-source").textContent=restore.source;
       ui("restore-favorites").textContent=number(restore.summary.favorites);ui("restore-reading").textContent=number(restore.summary.reading_states);ui("restore-jobs").textContent=number(restore.summary.jobs);
-      ui("restore-scope").textContent=restore.include_catalog?"恢复范围：收藏资料、采集进度、备份内词库和作品目录。":"恢复范围：收藏资料、采集进度和备份内词库。继续使用当前作品目录。";
+      ui("restore-scope").textContent=restore.include_catalog
+        ?"将恢复收藏资料、采集进度、备份内词库和作品目录。"+(restore.summary.nh_total!=null
+          ?"同时恢复 N 站目录（"+number(restore.summary.nh_total)+" 部）和任务进度。请先停止 N 站任务和定时采集。"
+          :"此备份不含 N 站目录，本机 N 站数据将保留。")
+        :"将恢复收藏资料、采集进度和备份内词库。继续使用当前作品目录和 N 站数据。";
     }
     const merged=state.kind==="favorites-import"&&state.phase==="completed";
     message(merged?"收藏数合并已完成":state.message,state.phase==="failed"||state.phase==="interrupted");

@@ -4,6 +4,16 @@ import sys
 from PyInstaller.utils.hooks import collect_data_files
 
 project = Path(SPECPATH)
+static_names = """
+    app.js changelog.css changelog.html changelog.js client-updates.css cloud-sync.js collector.js
+    contact.css contact.html cover-placeholder.svg cover-retry.js favicon.svg gallery-cards.js
+    icons.svg index.html maintenance.css maintenance.html maintenance.js network-settings.css network-settings.js
+    nh-collector.css nh-collector.html nh-collector.js nh-links.js platform.js qq-group-qr.png
+    readme/quick-start.png readme/search-guide.png records.css records.html records.js release-history.json
+    release-notes.js service.js shelf.css shelf.js style.css tag-exclusions.js tag-suggestions.js
+    tags.css tags.html tags.js workspace.css workspace.js
+""".split()
+static_data = [(str(project / "static" / name), (Path("static") / name).parent.as_posix()) for name in static_names]
 desktop_data = collect_data_files("webview", includes=["lib/**/*", "js/**/*"])
 license_data = []
 for package in ("pywebview", "pythonnet", "clr_loader", "cffi", "bottle", "proxy_tools", "typing_extensions", "pycparser", "pyinstaller", "PyNaCl"):
@@ -20,7 +30,7 @@ a = Analysis(
     [str(project / "desktop.py")],
     pathex=[str(project)],
     binaries=[],
-    datas=[(str(project / "static"), "static"), *desktop_data, *license_data],
+    datas=[*static_data, *desktop_data, *license_data],
     hiddenimports=["webview.platforms.winforms", "webview.platforms.edgechromium", "clr", "clr_loader", "pythonnet", "compression.zstd", "tkinter.filedialog"],
     hookspath=[],
     runtime_hooks=[],

@@ -35,6 +35,7 @@ from subscription import Subscription
 from sync_publisher import configured_publisher
 from network_settings import NetworkSettings
 import nh_catalog
+from nh_collector import NHCollector
 from release_history import ReleaseHistory
 from runtime_paths import library_lock, library_root, resource_root
 
@@ -840,6 +841,7 @@ class Server(ThreadingHTTPServer):
         project_root = catalog.path.parent.parent if catalog.path.parent.name=="data" else catalog.path.parent
         self.network = NetworkSettings(project_root)
         self.nh_index = nh_catalog.NHIndex(project_root / "data", self.network)
+        self.nh_collector = NHCollector(self.nh_index)
         self.release_history = ReleaseHistory(network=self.network)
         self.catalog_gate = threading.RLock()
         self.record_reader = RecordReader()
@@ -873,6 +875,8 @@ class Server(ThreadingHTTPServer):
         self.catalog_schedule_check = 0
 
     def service_actions(self):
+        if not self.maintenance.stopping and not self.maintenance.state.get("busy"):
+            self.nh_collector.tick()
         if time.monotonic() >= self.catalog_schedule_check:
             self.catalog_schedule_check = time.monotonic() + 30
             try:
@@ -906,13 +910,25 @@ class Server(ThreadingHTTPServer):
     @contextmanager
     def exclusive_maintenance(self):
         with self.catalog_gate:
+            restoring_nh = self.maintenance.state.get("kind") == "restore" and any(
+                item["name"] == "nh-catalog.sqlite3"
+                for item in (self.maintenance.engine.prepared_restore() or {}).get("files", []))
+            if restoring_nh and (self.nh_index.collecting or self.nh_index.state["busy"] or self.nh_collector.scheduled):
+                raise ValueError("请先暂停 N 站采集、关闭定时采集并等待目录任务结束。")
             self.record_reader.close()  # Release both files before Windows replaces them.
             self.collector.pause(cause="资料库维护，采集暂停")
             thread=self.collector.thread
             if thread and thread.is_alive():
                 thread.join(timeout=35)
                 if thread.is_alive():raise ValueError("采集请求尚未结束，请稍后重新应用更新。")
-            yield
+            try:
+                yield
+            finally:
+                if restoring_nh:
+                    with self.nh_index.lock:
+                        self.nh_index.refresh()
+                        self.nh_index.state.update(phase="idle", message="", done=0, months=0)
+                        self.nh_collector.api_key = ""
 
     def reload_catalog(self):
         self.record_reader.close()
@@ -947,6 +963,8 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self.shutdown,daemon=True).start()
 
     def server_close(self):
+        if hasattr(self, "nh_collector"):
+            self.nh_collector.close()
         if hasattr(self, "nh_index"):
             self.nh_index.close()
         if getattr(self, "publisher", None):
@@ -1043,6 +1061,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({**self.server.maintenance.status(), "cover_cache": self.server.cover_cache.stats()})
             elif request.path == "/api/nh/status":
                 self.reply(self.server.nh_index.status())
+            elif request.path == "/api/nh/collector":
+                self.reply(self.server.nh_collector.status())
             elif match := re.fullmatch(r"/api/cover/(\d{1,18})/status", request.path):
                 try:
                     with self.server.catalog_gate:
@@ -1090,6 +1110,9 @@ class Handler(BaseHTTPRequestHandler):
                 files["/platform.js"] = ("platform.js", "text/javascript")
                 files["/gallery-cards.js"] = ("gallery-cards.js", "text/javascript")
                 files["/nh-links.js"] = ("nh-links.js", "text/javascript")
+                files["/nh-collector"] = files["/nh-collector/"] = ("nh-collector.html", "text/html")
+                files["/nh-collector.js"] = ("nh-collector.js", "text/javascript")
+                files["/nh-collector.css"] = ("nh-collector.css", "text/css")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
                 files["/tag-exclusions.js"] = ("tag-exclusions.js", "text/javascript")
                 files["/tags"] = files["/tags/"] = ("tags.html", "text/html")
@@ -1168,7 +1191,23 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path in {"/api/nh/update", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
+            if self.path == "/api/nh/collector":
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping:
+                        raise ValueError("服务正在停止，请重新启动后再操作。")
+                    collector = self.server.nh_collector
+                    action = payload.pop("action", None)
+                    if action == "configure":
+                        result = collector.configure(payload)
+                    elif action == "schedule" and set(payload) == {"enabled"}:
+                        result = collector.schedule(payload["enabled"])
+                    elif action == "start" and set(payload) == {"kind"} and isinstance(payload["kind"], str):
+                        result = collector.start(payload["kind"])
+                    elif action in ("pause", "resume", "end") and not payload:
+                        result = {"pause": collector.pause, "resume": collector.start, "end": collector.end}[action]()
+                    else:
+                        raise ValueError("N 站采集操作或参数不正确。")
+            elif self.path in {"/api/nh/update", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:
                         raise ValueError("服务正在停止，请重新启动后再操作。")
@@ -1199,6 +1238,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("服务正在停止，请重新启动后再操作。")
                     if collector.thread and collector.thread.is_alive():
                         raise ValueError("请先暂停采集，等待当前请求结束后再修改代理设置。")
+                    if self.server.nh_index.collecting:
+                        raise ValueError("请先暂停 N 站采集，等待当前请求结束后再修改代理设置。")
                     result = self.server.network.save(payload)
                     collector.verified = False
                     collector.preview_data = None

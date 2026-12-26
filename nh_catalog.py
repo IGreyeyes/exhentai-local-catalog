@@ -1,4 +1,4 @@
-"""Optional local N gallery index. Only public GitHub CSV metadata is downloaded."""
+"""Optional N index shared by the GitHub archive importer and the API collector."""
 from contextlib import closing
 import csv
 import hashlib
@@ -24,6 +24,31 @@ MONTH = r"by_month/(\d{4}-(?:0[1-9]|1[012]))\.csv"
 FIELDS = ("ID", "EN_TITLE", "JP_TITLE", "PAGES", "LANGUAGE", "ARTIST", "GROUP_NAME")
 TARGETS = ("source", "exhentai.org", "e-hentai.org", "nhentai.net")
 MODES = ("auto", "search")
+ARCHIVE_VERSION = 2
+
+
+def prepare_tables(db):
+    """Keep the original eight-column works index usable by existing installations."""
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS works(id INTEGER PRIMARY KEY, title TEXT, jp TEXT, pages INTEGER,
+            lang TEXT, artist TEXT, circle TEXT, month TEXT);
+        CREATE TABLE IF NOT EXISTS imports(month TEXT PRIMARY KEY, blob TEXT, revision TEXT);
+        CREATE TABLE IF NOT EXISTS info(revision TEXT, total INTEGER, last TEXT);
+        CREATE INDEX IF NOT EXISTS by_month ON works(month);
+        CREATE TABLE IF NOT EXISTS nh_details(
+            id INTEGER PRIMARY KEY, english TEXT, japanese TEXT, tags TEXT, uploaded INTEGER,
+            favorites INTEGER, checked_at INTEGER, updated_at INTEGER, status TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS nh_checked ON nh_details(checked_at) WHERE checked_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS nh_missing_date ON nh_details(id)
+            WHERE uploaded IS NULL AND status='active';
+        CREATE TABLE IF NOT EXISTS nh_tags(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS nh_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """)
+
+
+def title_indexes(db):
+    db.execute("CREATE INDEX IF NOT EXISTS by_title ON works(title,pages)")
+    db.execute("CREATE INDEX IF NOT EXISTS by_jp ON works(jp,pages)")
 
 
 class Cancelled(Exception):
@@ -38,7 +63,7 @@ def names(value):
     return {normalize(s) for s in value.split(",")} - {"", "none", "n/a", "unknown"}
 
 
-def match(item, db):
+def match(item, db, *, with_status=False):
     """Only choose a unique, well-supported edition. Never substitute IDs between sites."""
     title, jp = normalize(item.get("title")), normalize(item.get("title_jpn"))
     pages = item.get("filecount")
@@ -49,8 +74,10 @@ def match(item, db):
         return {normalize(t[len(key)+1:]) for t in tags if t.startswith(key + ":")}
     language = parts("language") - {"translated", "rewrite"}
     artists, groups = parts("artist"), parts("group")
+    active = """AND NOT EXISTS (SELECT 1 FROM nh_details d
+        WHERE d.id=works.id AND d.status='unavailable')""" if with_status else ""
     rows = db.execute("""SELECT id, title, jp, lang, artist, circle FROM works
-        WHERE ((title=? AND title<>'') OR (jp=? AND jp<>'')) AND pages=? LIMIT 51""",
+        WHERE ((title=? AND title<>'') OR (jp=? AND jp<>'')) AND pages=? """ + active + " LIMIT 51",
         (title, jp, pages)).fetchall()
     if not rows:
         return {"reason": "标题和页数未匹配"}
@@ -146,8 +173,17 @@ def csv_rows(data, month, check):
         if None in row or None in row.values() or not re.fullmatch(r"[1-9]\d{0,11}", row["ID"]) or not row["PAGES"].isdigit():
             raise ValueError(f"{month} 第 {reader.line_num} 行格式异常。")
         count += 1
-        yield (int(row["ID"]), normalize(row["EN_TITLE"]), normalize(row["JP_TITLE"]),
-               int(row["PAGES"]), row["LANGUAGE"], row["ARTIST"], row["GROUP_NAME"], month)
+        nid = int(row["ID"])
+        work = (nid, normalize(row["EN_TITLE"]), normalize(row["JP_TITLE"]),
+                int(row["PAGES"]), row["LANGUAGE"], row["ARTIST"], row["GROUP_NAME"], month)
+        tags = {kind: [s.strip() for s in row.get(field, "").split(",") if s.strip()]
+                for kind, field in (("language", "LANGUAGE"), ("artist", "ARTIST"), ("group", "GROUP_NAME"),
+                                    ("parody", "PARODY"), ("character", "CHARACTER"), ("category", "CATEGORY"),
+                                    ("tag", "TAGS")) if row.get(field)}
+        stamp = row.get("UPLOAD_DATE", "").strip()
+        uploaded = int(stamp) if re.fullmatch(r"[1-9]\d{0,10}", stamp) else None
+        yield work, (nid, row["EN_TITLE"], row["JP_TITLE"],
+                     json.dumps(tags, ensure_ascii=False, separators=(",", ":")), uploaded)
     if not count:
         raise ValueError(f"{month} 月度文件没有作品。")
 
@@ -156,7 +192,16 @@ def metadata(path):
     with closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as db:
         db.execute("SELECT id,title,jp,pages,lang,artist,circle,month FROM works LIMIT 0")
         revision, count, last = db.execute("SELECT revision,total,last FROM info").fetchone()
-        return {"available": True, "revision": revision, "total": count, "last": last}
+        result = {"available": True, "revision": revision, "total": count, "last": last,
+                  "extended": db.execute("PRAGMA user_version").fetchone()[0] >= ARCHIVE_VERSION,
+                  "known": 0, "checked_at": None, "missing_dates": 0, "has_details": False}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nh_details'").fetchone():
+            result["has_details"] = True
+            result["known"] = db.execute("SELECT count(*) FROM nh_details WHERE checked_at IS NOT NULL").fetchone()[0]
+            result["checked_at"] = db.execute("SELECT max(checked_at) FROM nh_details WHERE checked_at IS NOT NULL").fetchone()[0]
+            result["missing_dates"] = db.execute(
+                "SELECT count(*) FROM nh_details WHERE uploaded IS NULL AND status='active'").fetchone()[0]
+        return result
 
 
 class NHIndex:
@@ -167,6 +212,7 @@ class NHIndex:
         self.cancel = threading.Event()
         self.thread = None
         self.closed = False
+        self.collecting = False
         self.state = {"busy": False, "phase": "idle", "message": "", "done": 0, "months": 0}
         self.refresh()
 
@@ -180,16 +226,17 @@ class NHIndex:
 
     def status(self):
         with self.lock:
-            return {**self.info, **self.state}
+            return {**self.info, **self.state, "collecting": self.collecting,
+                    "available": bool(self.info.get("total"))}
 
     def resolve(self, items, store):
         with self.lock:
-            if not self.info["available"] or not items:
+            if not self.info.get("total") or not items:
                 return
             try:
                 with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)) as db, store.connection() as saved:
                     for item in items:
-                        link = match(item, db)
+                        link = match(item, db, with_status=self.info["has_details"])
                         row = saved.execute("SELECT value FROM app_settings WHERE key=?", (f"nh_link:{item['gid']}",)).fetchone()
                         if row and re.fullmatch(r"\d{1,12}", row[0]):
                             link["override"] = int(row[0])
@@ -203,6 +250,8 @@ class NHIndex:
         with self.lock:
             if self.closed or self.state["busy"]:
                 raise ValueError("服务正在关闭或已有 N 站目录任务运行。")
+            if self.collecting:
+                raise ValueError("请先暂停 N 站采集，等当前请求结束后再更新历史目录。")
             self.cancel.clear()
             self.state.update(busy=True, phase="running", message="正在读取 GitHub 月份清单…", done=0, months=0)
             self.thread = threading.Thread(target=self._run, name="nh-catalog", daemon=True)
@@ -258,25 +307,29 @@ class NHIndex:
     def _build(self, revision, months, stage):
         self._progress("正在准备 N 站目录…", months=len(months))
         with closing(sqlite3.connect(stage.as_uri(), timeout=5, uri=True)) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS works(id INTEGER PRIMARY KEY, title TEXT, jp TEXT, pages INTEGER,
-                    lang TEXT, artist TEXT, circle TEXT, month TEXT);
-                CREATE TABLE IF NOT EXISTS imports(month TEXT PRIMARY KEY, blob TEXT, revision TEXT);
-                CREATE TABLE IF NOT EXISTS info(revision TEXT, total INTEGER, last TEXT);
-                CREATE INDEX IF NOT EXISTS by_month ON works(month);
-            """)
+            prepare_tables(db)
             if self.info["available"]:
                 db.execute("ATTACH DATABASE ? AS old", (self.path.as_uri()+"?mode=ro",))
+            # A partial file from the old importer lacks original titles, tags and dates.
+            if db.execute("PRAGMA user_version").fetchone()[0] < ARCHIVE_VERSION or db.execute(
+                    "SELECT 1 FROM info LIMIT 1").fetchone():
+                with db:
+                    for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state"):
+                        db.execute("DELETE FROM " + table)
+                    db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
+            def remove_month(month):
+                db.execute("DELETE FROM nh_details WHERE id IN (SELECT id FROM works WHERE month=?)", (month,))
+                db.execute("DELETE FROM works WHERE month=?", (month,))
+                db.execute("DELETE FROM imports WHERE month=?", (month,))
             with db:
                 for month in cached.keys() - months.keys():
-                    db.execute("DELETE FROM works WHERE month=?", (month,))
-                    db.execute("DELETE FROM imports WHERE month=?", (month,))
+                    remove_month(month)
             for step, (month, blob) in enumerate(months.items()):
                 self._progress(f"正在处理 {month} 的作品…", done=step)
                 if month in cached and (cached[month][1] == revision or blob and cached[month][0] == blob):
                     continue
-                reuse = self.info["available"] and blob and db.execute(
+                reuse = self.info.get("extended") and blob and db.execute(
                     "SELECT 1 FROM old.imports WHERE month=? AND blob=?", (month, blob)).fetchone()
                 if not reuse:
                     data = self._fetch(f"{RAW}/{revision}/by_month/{month}.csv", 96 << 20)
@@ -287,17 +340,35 @@ class NHIndex:
                     blob = digest.hexdigest()
                 with db:
                     if month in cached:
-                        db.execute("DELETE FROM works WHERE month=?", (month,))
+                        remove_month(month)
                     if reuse:
                         db.execute("INSERT INTO works SELECT * FROM old.works WHERE month=?", (month,))
+                        db.execute("""INSERT INTO nh_details SELECT d.* FROM old.works w
+                            JOIN old.nh_details d ON d.id=w.id WHERE w.month=?""", (month,))
                     else:
-                        db.executemany("INSERT INTO works VALUES(?,?,?,?,?,?,?,?)", csv_rows(data, month, self._check))
+                        rows = list(csv_rows(data, month, self._check))
+                        db.executemany("INSERT INTO works VALUES(?,?,?,?,?,?,?,?)", (w for w, _ in rows))
+                        db.executemany("""INSERT INTO nh_details(id,english,japanese,tags,uploaded,status)
+                            VALUES(?,?,?,?,?,'archive')""", (d for _, d in rows))
                     db.execute("INSERT OR REPLACE INTO imports VALUES(?,?,?)", (month,blob,revision))
             self._progress("正在建立标题索引并检查目录…", done=len(months))
             db.set_progress_handler(lambda: int(self.cancel.is_set()), 20000)
             with db:
-                db.execute("CREATE INDEX IF NOT EXISTS by_title ON works(title,pages)")
-                db.execute("CREATE INDEX IF NOT EXISTS by_jp ON works(jp,pages)")
+                if self.info.get("has_details"):
+                    # The archive can be months behind the API. Keep every live observation,
+                    # even for a changed or removed CSV month, and fill any missing dates.
+                    db.execute("""INSERT OR REPLACE INTO works
+                        SELECT w.id,w.title,w.jp,w.pages,w.lang,w.artist,w.circle,coalesce(a.month,'')
+                        FROM old.nh_details d JOIN old.works w ON w.id=d.id
+                        LEFT JOIN works a ON a.id=d.id WHERE d.status<>'archive'""")
+                    db.execute("""INSERT OR REPLACE INTO nh_details
+                        SELECT d.id,d.english,d.japanese,d.tags,coalesce(d.uploaded,a.uploaded),
+                               d.favorites,d.checked_at,d.updated_at,d.status
+                        FROM old.nh_details d LEFT JOIN nh_details a ON a.id=d.id
+                        WHERE d.status<>'archive'""")
+                    db.execute("INSERT INTO nh_tags SELECT * FROM old.nh_tags")
+                    db.execute("INSERT INTO nh_state SELECT * FROM old.nh_state")
+                title_indexes(db)
                 total = db.execute("SELECT count(*) FROM works").fetchone()[0]
                 db.execute("DELETE FROM info")
                 db.execute("INSERT INTO info VALUES(?,?,?)", (revision,total,max(months)))
@@ -308,8 +379,8 @@ class NHIndex:
         try:
             revision, months = read_manifest(self._fetch)
             self._check()
-            if revision == self.info.get("revision"):
-                message = "N 站目录已是当前公开版本。"
+            if revision == self.info.get("revision") and self.info.get("extended"):
+                message = "N 站历史目录已是当前公开版本。"
             else:
                 stage = self.path.with_suffix(".partial")
                 self._build(revision, months, stage)
@@ -318,7 +389,7 @@ class NHIndex:
                     self._check()
                     stage.replace(self.path)
                     self.info = info
-                message = f"已更新 N 站目录，共 {info['total']:,} 条。返回列表即可按页匹配。"
+                message = "已更新 N 站历史目录。返回列表即可按页匹配。"
             phase = "success"
         except Exception as exc:
             phase = "failed"

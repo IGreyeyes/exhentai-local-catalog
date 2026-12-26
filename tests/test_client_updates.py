@@ -313,6 +313,7 @@ class ClientUpdateTests(unittest.TestCase):
         (target / "ExCatalog.exe").write_bytes(b"old-exe")
         (target / "data").mkdir()
         (target / "data" / "favorites.sqlite3").write_bytes(b"private-records")
+        (target / "data" / "nh-catalog.sqlite3").write_bytes(b"nh-checkpoint")
         (target / "README.md").write_bytes(b"old-readme")
         return target
 
@@ -322,6 +323,7 @@ class ClientUpdateTests(unittest.TestCase):
         backup = self.root / "previous-program"
         updates.replace_program(payload, target, backup)
         self.assertEqual((target / "data" / "favorites.sqlite3").read_bytes(), b"private-records")
+        self.assertEqual((target / "data" / "nh-catalog.sqlite3").read_bytes(), b"nh-checkpoint")
         self.assertEqual((target / "ExCatalog.exe").read_bytes(), b"new-exe")
         self.assertEqual((backup / "ExCatalog.exe").read_bytes(), b"old-exe")
 
@@ -335,6 +337,7 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertEqual((target / "_internal" / "python314.dll").read_bytes(), b"old-runtime")
         self.assertEqual((target / "README.md").read_bytes(), b"old-readme")
         self.assertEqual((target / "data" / "favorites.sqlite3").read_bytes(), b"private-records")
+        self.assertEqual((target / "data" / "nh-catalog.sqlite3").read_bytes(), b"nh-checkpoint")
 
     def download(self, raw, checksum=None):
         program = self.installed_fixture()

@@ -156,7 +156,7 @@
           <p id="backup-count" class="field-hint">正在统计备份数量…</p>
           <div class="maintenance-row"><label class="checkbox"><input id="backup-full" type="checkbox">同时备份作品目录 <span id="backup-catalog-size"></span></label><button class="button primary" id="maintenance-backup" disabled>立即备份</button></div>
           <label class="checkbox automatic-backup"><input id="backup-automatic" type="checkbox">采集任务完成后，自动备份到上述位置</label>
-          <p class="field-hint">自动备份默认关闭，只备份收藏资料与词库。完整备份还包含作品目录；封面缓存和 Cookie 不包含在备份中。</p>
+          <p class="field-hint">自动备份默认关闭，只备份收藏资料与词库。完整备份还包含作品目录和已安装的 N 站目录、收藏数与采集进度。封面缓存、Cookie 和 API Key 不随备份保存。</p>
           <div class="maintenance-list-heading"><h3>这个位置的最近备份</h3><span>显示最近 10 份，旧备份会保留</span></div>
           <div id="backup-list" class="backup-list"><p class="backup-empty">正在读取备份…</p></div>
         </section>
@@ -321,7 +321,7 @@
               <button id="nh-cancel" class="button secondary" type="button" hidden>取消</button></div>
             </div>
             <p id="nh-summary" class="field-hint">正在检查本地目录…</p>
-            <p class="field-hint">仅从 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive">GitHub 公开月度目录 ↗</a> 下载作品信息，无需 Cookie，建议预留 1 GB 空间。下载后可选「优先直达」或「始终搜索」。未收录或版本不确定时按标题搜索。</p>
+            <p class="field-hint">从 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive">GitHub 公开月度目录 ↗</a> 下载历史资料，无需 Cookie，建议预留 2 GB 空间。更新会保留已采集的数据。要补齐近期作品和收藏数，请前往 <a href="/nh-collector">N 站采集</a>。</p>
             <progress id="nh-progress" hidden aria-label="N 站目录更新进度"></progress>
             <p id="nh-result" role="status" aria-live="polite"></p>
           </section>

@@ -19,6 +19,7 @@ import time
 
 from initialize_catalog import initialize
 import catalog_download
+import nh_catalog
 from prepare_database import prepare, inspect_database
 from favorites import FavoriteStore
 from favorite_transfer import MAX_FILE_BYTES, ZIP_SIGNATURE, export_transfer, merge_transfer, preview_transfer
@@ -147,7 +148,8 @@ def recover_import(catalog_path):
     return "上次目录切换已恢复。" if journal["state"]!="committed" else "上次目录更新已完成。"
 
 
-RESTORE_FILES = {"favorites.sqlite3", "catalog.sqlite3", "catalog_info.json", "tag-translations.json", "tag-translations-info.json"}
+RESTORE_FILES = {"favorites.sqlite3", "catalog.sqlite3", "nh-catalog.sqlite3", "catalog_info.json",
+                 "tag-translations.json", "tag-translations-info.json"}
 
 
 def recover_restore(catalog_path):
@@ -344,7 +346,9 @@ class LibraryMaintenance:
         temporary.mkdir()
         files = []
         sources = [(self.data/"favorites.sqlite3","data/favorites.sqlite3")]
-        if include_catalog:sources.insert(0,(self.catalog_path,"data/catalog.sqlite3"))
+        if include_catalog:
+            sources.insert(0,(self.catalog_path,"data/catalog.sqlite3"))
+            sources.append((self.data/"nh-catalog.sqlite3", "data/nh-catalog.sqlite3"))
         required_space = sum(path.stat().st_size for path,_ in sources if path.exists())+100*1024**2
         if shutil.disk_usage(self.backups).free<required_space:
             raise ValueError("磁盘剩余空间不足，暂时无法创建这份备份。")
@@ -464,7 +468,7 @@ class LibraryMaintenance:
         names=["favorites.sqlite3","tag-translations.json","tag-translations-info.json"]
         if include_catalog:
             if "data/catalog.sqlite3" not in verified:raise ValueError("完整备份缺少作品目录。")
-            names += ["catalog.sqlite3","catalog_info.json"]
+            names += ["catalog.sqlite3","catalog_info.json","nh-catalog.sqlite3"]
         required = sum(verified["data/"+name].stat().st_size for name in names if "data/"+name in verified)
         if shutil.disk_usage(self.data).free<required+100*1024**2:raise ValueError("磁盘空间不足，无法准备备份导入。")
         identifier=secrets.token_hex(12)
@@ -492,6 +496,11 @@ class LibraryMaintenance:
         checkpoint(favorites)
         if include_catalog:
             inspect_database(incoming/"catalog.sqlite3")
+            if (incoming/"nh-catalog.sqlite3").exists():
+                try:
+                    summary["nh_total"] = nh_catalog.metadata(incoming/"nh-catalog.sqlite3")["total"]
+                except (OSError, TypeError, ValueError, sqlite3.Error):
+                    raise ValueError("备份中的 N 站目录结构不正确。") from None
             if not (incoming/"catalog_info.json").exists():
                 with closing(sqlite3.connect(incoming/"catalog.sqlite3")) as db:
                     info={"gallery_count":db.execute("SELECT COUNT(*) FROM gallery").fetchone()[0],"tag_count":db.execute("SELECT COUNT(*) FROM tag").fetchone()[0],"latest_posted":db.execute("SELECT MAX(posted) FROM gallery").fetchone()[0]}
@@ -718,6 +727,8 @@ finally:
         with self.lock:
             try:catalog_size=self.engine.catalog_path.stat().st_size
             except FileNotFoundError:catalog_size=0
+            try:catalog_size += (self.engine.data/"nh-catalog.sqlite3").stat().st_size
+            except OSError:pass
             return {**self.state,"online_catalog":self.online_catalog,"catalog_schedule_error":self.schedule_error,
                     "settings":dict(self.settings),"recent_tasks":list(self.history),"catalog_tasks":list(self.catalog_history),
                     "catalog_info":read_json(self.engine.data/"catalog_info.json",{}),"backup_directory":str(self.engine.backups),"default_backup_directory":str(self.engine.root/"backups"),"archive_path":str(self.engine.root/"e-hentai.db.zstd"),"archive_exists":(self.engine.root/"e-hentai.db.zstd").is_file(),"catalog_size":catalog_size,"prepared":self.engine.prepared(),"prepared_restore":self.engine.prepared_restore(),**self.engine.backup_inventory(),"translations":self.engine.translation_status(),"prepared_favorites":self.engine.prepared_favorites(),**self.engine.collector_identity_status()}

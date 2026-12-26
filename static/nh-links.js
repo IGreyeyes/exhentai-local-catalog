@@ -32,18 +32,18 @@
     let timer, serial = 0;
     function display(state) {
       summary.textContent = state.available
-        ? "已下载 " + state.total.toLocaleString("zh-CN") + " 条 · 最新文件 " + state.last + " · 公开目录可能滞后或缺少部分作品"
+        ? "本地共 " + state.total.toLocaleString("zh-CN") + " 条 · " + (state.last ? "历史文件至 " + state.last : "尚未导入历史文件") + " · 已有收藏数 " + state.known.toLocaleString("zh-CN") + " 条"
         : "未安装可用目录 · 选择 N 站后点击标题将打开搜索结果";
-      update.disabled = state.busy;
+      update.disabled = state.busy || state.collecting;
       update.textContent = state.busy ? "正在处理…" : state.available ? "检查并更新 N 站目录" : "下载 N 站目录";
       cancel.hidden = !state.busy;
       cancel.disabled = state.phase === "cancelling";
       progress.hidden = !state.busy;
       if (state.months) { progress.max = state.months; progress.value = state.done; }
       else progress.removeAttribute("value");
-      result.textContent = (state.busy && state.months ? state.done + " / " + state.months + " 个月 · " : "") + state.message;
+      result.textContent = state.collecting ? "正在采集 N 站数据，暂停后可更新历史目录。" : (state.busy && state.months ? state.done + " / " + state.months + " 个月 · " : "") + state.message;
       result.classList.toggle("error", state.phase === "failed");
-      if (state.busy) timer = setTimeout(() => run("status"), 900);
+      if (state.busy || state.collecting) timer = setTimeout(() => run("status"), state.busy ? 900 : 3000);
     }
     async function run(action) {
       const key = ++serial;
@@ -94,18 +94,19 @@
     clearTimeout(timer);
     if (target.value !== "nhentai.net") return;
     if (document.hidden || document.querySelector("dialog[open]")) {
-      if (catalog.busy) timer = setTimeout(checkDirectory, 2500);
+      if (catalog.busy || catalog.collecting) timer = setTimeout(checkDirectory, 2500);
       return;
     }
     try {
       const r = await fetch("/api/nh/status", {signal:AbortSignal.timeout(8000)});
       if (!r.ok) throw Error();
       const state = await r.json();
-      const changed = state.revision !== catalog.revision;
+      const changed = state.revision !== catalog.revision || state.available !== catalog.available ||
+        (!state.collecting && (state.total !== catalog.total || catalog.collecting));
       updatePanel(state);
       if (changed) refreshPage();
     } catch {
-      if (catalog.busy) timer = setTimeout(checkDirectory, 4000);
+      if (catalog.busy || catalog.collecting) timer = setTimeout(checkDirectory, 4000);
     }
   }
 
@@ -115,6 +116,7 @@
     catalog = state || {};
     const active = target.value === "nhentai.net";
     if (active && catalog.busy) timer = setTimeout(checkDirectory, 2500);
+    else if (active && catalog.collecting) timer = setTimeout(checkDirectory, 15000);
     mode.parentElement.hidden = !active || !catalog.available;
     directory.hidden = !active;
     info.textContent = !active ? "" : !catalog.available

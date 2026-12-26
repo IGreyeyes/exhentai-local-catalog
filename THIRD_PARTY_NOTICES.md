@@ -16,6 +16,8 @@
 
 本地基础作品目录来自用户下载的 [URenko/e-hentai-db](https://github.com/URenko/e-hentai-db/releases/tag/nightly)。它与标签译文库是两个独立数据来源。
 
+可选的 N 站历史资料来自 [van-geaux/nh-metadata-archive](https://github.com/van-geaux/nh-metadata-archive)，新增作品、标签及收藏数来自 [N 站 API v2](https://nhentai.net/api/v2/docs)。用户主动下载或开启采集后才会请求这些数据。客户端程序包和 E/EX 订阅均不包含 N 站目录、图片或访问密钥。
+
 ## 桌面版运行组件
 
 Windows 桌面版额外包含 Python 运行环境、[pywebview](https://github.com/r0x0r/pywebview)（BSD 3-Clause）、[Python.NET](https://github.com/pythonnet/pythonnet)（MIT）及其运行依赖。使用 PyInstaller 构建，适用其允许分发打包程序的许可例外。随发行包附带的许可文本位于 `_internal/licenses`。

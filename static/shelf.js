@@ -49,6 +49,14 @@
     browse.href=location.href;
   }
   links[0].after(browse);
+  const nCollector=make("a","nav-item nav-nh-collector","N 站采集");
+  nCollector.href="/nh-collector";
+  nCollector.prepend(icon("layers"));
+  if(document.body.classList.contains("nh-collector-page")){
+    nCollector.classList.add("selected");
+    nCollector.setAttribute("aria-current","page");
+  }
+  links[2].after(nCollector);
   sidebar.querySelector(".nav-caption").textContent="资料库";
   const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};
@@ -84,7 +92,7 @@
   }
   function progress(job,label){
     const line=make("div","rail-line");
-    line.append(icon("cloud-download"),"采集进度",make("small","",job?label:"空闲"));
+    line.append(icon("cloud-download"),"E/EX 采集",make("small","",job?label:"空闲"));
     railStatus.replaceChildren(line);
     if(job?.total){
       const meter=make("progress"),summary=make("div","rail-line");

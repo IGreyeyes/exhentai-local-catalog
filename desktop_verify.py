@@ -250,7 +250,9 @@ def verify_desktop(report_path, fixture_root=None):
                 report["renderer"] = window.gui.renderer
                 if report["renderer"] != "edgechromium":
                     raise AssertionError("Embedded renderer is not WebView2")
-                for page, selector in (("/", "#search-form"), ("/tags", "#tag-list"), ("/records", "#records-list"), ("/contact", "#contact-qq-qr"), ("/maintenance", "#favorites-export")):
+                for page, selector in (("/", "#search-form"), ("/tags", "#tag-list"), ("/records", "#records-list"),
+                                       ("/nh-collector", "#task-title"), ("/contact", "#contact-qq-qr"),
+                                       ("/maintenance", "#favorites-export")):
                     stage("loading " + page)
                     if page != "/":
                         window.events.loaded.clear()
@@ -261,6 +263,22 @@ def verify_desktop(report_path, fixture_root=None):
                     if not state["content"] or state["bridge"] != "function" or state["platform"] != "function":
                         raise AssertionError(state)
                     report["checks"].append({"page": page, **state})
+                    if page == "/nh-collector":
+                        collector = promise("""new Promise((resolve,reject)=>{
+                            let tries=0;
+                            const timer=setInterval(()=>{
+                                const kind=document.querySelector('#kind');
+                                if(!kind.disabled){
+                                    clearInterval(timer);
+                                    resolve({selected:document.querySelector('.nav-nh-collector').getAttribute('aria-current'),
+                                        scheduled:document.querySelector('#schedule').getAttribute('aria-pressed'),
+                                        mode:kind.value,overflow:document.documentElement.scrollWidth>innerWidth+1});
+                                }else if(++tries>100){clearInterval(timer);reject(new Error('N collector did not load'));}
+                            },50);
+                        })""")
+                        if collector != {"selected":"page", "scheduled":"false", "mode":"incremental", "overflow":False}:
+                            raise AssertionError(collector)
+                        report["checks"].append("N collector disabled by default in packaged WebView2")
                     if page == "/tags":
                         promise("""new Promise((resolve,reject)=>{
                             let tries=0;

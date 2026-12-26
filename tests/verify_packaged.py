@@ -115,10 +115,18 @@ def verify(program_directory=None):
             encrypted = (root / "data" / "network-settings.ehproxy").read_bytes()
             if b"test-packaged-proxy-password" in encrypted or b"test-packaged-proxy-user" in encrypted:
                 raise AssertionError("Packaged proxy preferences were not encrypted")
-            for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js", "tags.js", "tags.css"):
+            for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js",
+                          "tags.js", "tags.css", "nh-collector", "nh-collector.css", "nh-collector.js"):
                 with opener.open(base + "/" + asset, timeout=10) as response:
                     if response.status != 200 or not response.read():
                         raise AssertionError(f"Packaged asset missing: {asset}")
+            nh = get("/api/nh/collector")
+            if nh["job"] or nh["scheduled"] or nh["busy"] or nh["has_key"]:
+                raise AssertionError("N tasks must not start on a new client")
+            post("/api/nh/collector", {"action":"configure", "interval":7, "batch":60}, token)
+            if get("/api/nh/collector")["interval"] != 7:
+                raise AssertionError("N collection settings were not applied")
+            report["nh_collector"] = "packaged assets, idle status and collector settings"
             suggestions = {"show_prefix": False, "hidden_namespaces": ["language"]}
             post("/api/preferences", {"tag_suggestions": suggestions}, token)
             if get("/api/preferences")["tag_suggestions"] != suggestions:

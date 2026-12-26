@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>N 站采集 · EX资料库</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/client-updates.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/shelf.css">
+  <link rel="stylesheet" href="/nh-collector.css">
+  <script src="/workspace.js" defer></script>
+  <script src="/shelf.js" defer></script>
+  <script src="/nh-collector.js" defer></script>
+</head>
+<body class="nh-collector-page">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
+      <div class="nav-caption">资料库</div>
+      <a class="nav-item" href="/"><span></span>标签搜索</a>
+      <a class="nav-item" href="/records"><span></span>已记录</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>收藏数采集</a>
+      <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
+      <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
+      <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
+      <a class="nav-item nav-contact" href="/contact"><span></span>联系我们</a>
+    </aside>
+    <main id="main-content" tabindex="-1">
+      <header class="topbar"><span><strong>N 站采集</strong></span><div class="topbar-actions"></div></header>
+      <div class="main-content n-board">
+        <p id="connection" role="status">正在读取 N 站采集状态…</p>
+        <section class="n-overview" aria-labelledby="overview-title">
+          <div class="n-head">
+            <div>
+              <h1 id="overview-title">N 站作品目录</h1>
+              <p id="archive-summary">仅采集作品信息和收藏数，不下载图片。</p>
+            </div>
+            <div class="n-actions">
+              <button class="button secondary" id="archive" disabled><span data-symbol="archive"></span><span id="archive-label">导入历史目录</span></button>
+              <button class="button secondary" id="cancel-archive" hidden>取消导入</button>
+            </div>
+          </div>
+          <progress id="archive-progress" aria-label="历史目录导入进度" hidden></progress>
+          <p class="n-note" id="archive-note" role="status"></p>
+          <dl class="n-metrics">
+            <div><dt>已收录作品</dt><dd id="total">—</dd></div>
+            <div><dt>已有收藏数</dt><dd id="known">—</dd></div>
+            <div><dt>收藏数未知</dt><dd id="unknown">—</dd></div>
+            <div class="n-coverage">
+              <dt>收藏数覆盖率</dt><dd id="coverage">—</dd>
+              <progress id="coverage-bar" max="100" value="0" aria-label="收藏数覆盖率"></progress>
+            </div>
+          </dl>
+        </section>
+        <div class="n-grid">
+          <div class="n-column">
+            <section class="n-box" aria-labelledby="task-title">
+              <div class="n-head">
+                <h2 id="task-title"><span data-symbol="cloud-download"></span>采集任务</h2>
+                <span class="n-badge" id="phase">待连接</span>
+              </div>
+              <div id="new-task">
+                <div class="n-start">
+                  <select id="kind" aria-label="任务类型" disabled>
+                    <option value="incremental">增量更新</option>
+                    <option value="history">历史补全</option>
+                    <option value="week">刷新近 7 天</option>
+                    <option value="month">刷新近 30 天</option>
+                    <option value="dates">补齐上传时间</option>
+                  </select>
+                  <button class="button primary" id="start" disabled><span data-symbol="play"></span>开始采集</button>
+                </div>
+                <p id="kind-hint" class="n-help"></p>
+              </div>
+              <div id="job" hidden>
+                <div class="n-head"><strong id="job-name"></strong><span id="page-count"></span></div>
+                <progress id="progress" aria-label="本次任务进度"></progress>
+                <div id="job-stats"></div>
+                <p id="job-message" role="status"></p>
+                <div class="n-actions">
+                  <button class="button secondary" id="pause" hidden><span data-symbol="pause"></span>暂停采集</button>
+                  <button class="button primary" id="resume" hidden><span data-symbol="play"></span>继续采集</button>
+                  <button class="button secondary" id="end" hidden>结束任务</button>
+                </div>
+                <div id="end-confirm" hidden>
+                  <p class="n-help">结束后会放弃本次断点，已入库的作品和收藏数会保留。</p>
+                  <div class="n-actions">
+                    <button id="end-yes" class="button secondary">确认结束</button>
+                    <button id="end-no" class="button secondary">取消</button>
+                  </div>
+                </div>
+              </div>
+              <p class="n-note" id="task-note" role="status"></p>
+            </section>
+            <section class="n-box" aria-labelledby="recent-title">
+              <div class="n-head">
+                <h2 id="recent-title"><span data-symbol="history"></span>最近采集</h2>
+                <small id="last-checked"></small>
+              </div>
+              <div id="recent-empty">采集后，这里会显示最近写入的作品和收藏数。</div>
+              <table id="recent" hidden>
+                <thead><tr><th scope="col">编号</th><th scope="col">作品标题</th><th scope="col">收藏数</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </section>
+          </div>
+          <div class="n-column">
+            <section class="n-box" aria-labelledby="schedule-title">
+              <div class="n-head">
+                <h2 id="schedule-title"><span data-symbol="clock-3"></span>定时采集</h2>
+                <button class="button secondary" id="schedule" disabled aria-pressed="false">开启定时采集</button>
+              </div>
+              <dl class="n-plan">
+                <div><dt>增量更新</dt><dd>每 6 小时</dd></div>
+                <div><dt>刷新近 7 天</dt><dd>每天</dd></div>
+                <div><dt>刷新近 30 天</dt><dd>每周</dd></div>
+                <div><dt>历史补全</dt><dd id="batch-label">每 6 小时分批执行</dd></div>
+              </dl>
+              <p class="n-help" id="next-run"></p>
+              <p class="n-note" id="schedule-note" role="status"></p>
+            </section>
+            <section class="n-box" aria-labelledby="settings-title">
+              <div class="n-head">
+                <h2 id="settings-title"><span data-symbol="settings-2"></span>访问设置</h2>
+                <a href="/maintenance#network-section">网络代理</a>
+              </div>
+              <form id="settings" autocomplete="off">
+                <fieldset id="options" disabled>
+                  <div class="n-fields">
+                    <label>请求间隔（秒）<input type="number" id="interval" min="1" max="300" step="1" required></label>
+                    <label>定时补全每批（页）<input type="number" id="batch" min="1" max="1000" step="1" required></label>
+                  </div>
+                  <label for="key">N 站 API Key <span id="key-status"></span></label>
+                  <input type="password" id="key" placeholder="可留空尝试匿名访问" maxlength="512" autocomplete="new-password" spellcheck="false">
+                  <p class="n-help">仅在当前服务内存中使用。若匿名访问被拒绝，请填写自己的 API Key。无需 E/EX Cookie。</p>
+                  <div class="n-actions">
+                    <button class="button secondary" type="submit">保存设置</button>
+                    <button id="clear-key" type="button" hidden>清除密钥</button>
+                  </div>
+                </fieldset>
+              </form>
+              <p class="n-note" id="settings-note" role="status"></p>
+            </section>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script src="/release-notes.js"></script>
+  <script src="/platform.js"></script>
+</body>
+</html>

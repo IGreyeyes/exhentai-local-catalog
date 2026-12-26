@@ -15,7 +15,7 @@
     try {
       r = await fetch("/api/nh/" + action, {
         method:"POST", headers:{"Content-Type":"application/json","X-Catalog-Token":token},
-        body:JSON.stringify(body), signal:AbortSignal.timeout(15000)
+        body:JSON.stringify(body), signal:AbortSignal.timeout(action==="thumbnail"?28000:15000)
       });
       result = await r.json();
     } catch {
@@ -176,6 +176,12 @@
   }
 
   function destination(item, source) {
+    if(item.gid<0 && item.nid){
+      if(target?.value==="nhentai.net" && mode?.value==="search"){
+        return {href:searchURL(item),label:"N 站 · 搜索",hint:"始终搜索",searchOnly:true};
+      }
+      return {href:"https://nhentai.net/g/"+item.nid+"/",label:"N 站 · 直达",hint:"N 站编号 "+item.nid};
+    }
     if (!target || target.value !== "nhentai.net") {
       if (source && ["e-hentai.org","exhentai.org"].includes(target?.value)) {
         const url = new URL(source);
@@ -197,11 +203,55 @@
   }
 
   function decorate(card, item, dest, detail) {
-    if (!dest.label) return;
+    if(detail && item.nid && item.native && (!item.native.has_cover || item.display_site!=="nh")){
+      const area=make("div","single-cover"),btn=make("button","button secondary",
+        item.native.has_cover?"查看 N 站封面":"获取这部作品的 N 站封面");
+      const result=make("span","nh-feedback");
+      btn.type="button";result.setAttribute("role","status");
+      const nid=item.nid;
+      btn.onclick=async()=>{
+        btn.disabled=true;
+        result.classList.remove("error");
+        result.textContent="正在读取 N 站缩略图…";
+        try{
+          if(!item.native.has_cover)await post("thumbnail",{id:nid});
+          item.native.has_cover=true;
+          const url="/api/nh/cover/"+nid;
+          const image=new Image();
+          image.src=url;
+          await image.decode();
+          const reply=await fetch(url+"/status",{cache:"no-store",signal:AbortSignal.timeout(8000)});
+          if(!reply.ok)throw Error("封面结果暂时无法确认，请稍后重试。");
+          const status=await reply.json();
+          if(status.status!=="ok")throw Error(status.blocked?"图片服务器要求等待，请稍后重试。":"图片下载失败，请检查网络代理后重试。");
+          if(!area.isConnected)return;
+          const cover=area.closest(".detail-intro")?.querySelector(".saved-cover");
+          cover?.querySelector("img")?.replaceWith(image);
+          cover?.querySelector(".cover-test-link")?.remove();
+          if(item.display_site==="nh"){
+            item.cover_path=url;
+            for(const img of document.querySelectorAll('.saved-card[data-gid="'+item.gid+'"] .saved-cover img')){
+              img.dataset.coverPath=url;img.src=url;
+            }
+          }
+          result.textContent="N 站封面已载入。";
+          btn.hidden=true;
+        }catch(e){
+          result.textContent=e instanceof TypeError||e.name==="TimeoutError"?"连接中断，结果暂时无法确认。":
+            e.name==="EncodingError"?"缩略图无法显示，请检查网络后重试。":e.message;
+          result.classList.add("error");
+        }finally{btn.disabled=false}
+      };
+      area.append(btn,result);card.querySelector(".saved-content").append(area);
+    }
+    if (detail && item.gid>0 && catalog.available && item.nh && !dest.search) {
+      dest={...dest,search:searchURL(item)};
+    }
+    if (!dest.label && !dest.search) return;
     const tag = make("span", "nh-tag", dest.label);
     tag.title = dest.hint;
     tag.classList.toggle("direct", !dest.searchOnly);
-    (card.querySelector(".book-metrics") || card.querySelector(".saved-card-head")).append(tag);
+    if(dest.label && item.gid>0) (card.querySelector(".book-metrics") || card.querySelector(".saved-card-head")).append(tag);
     if (!detail || !catalog.available || !item.nh || !dest.search) return;
     const box = make("div", "nh-binding");
     const note = make("span", "nh-match");
@@ -235,15 +285,15 @@
       status.classList.remove("error");
       status.textContent = "正在保存…";
       try {
-        await post("bind", {gid:item.gid,id});
+        const saved = await post("bind", {gid:item.gid,id});
         if (id === null) delete entry.override;
         else entry.override = id;
         show();
         // Keep the open drawer and the original list card in sync without losing the current selection.
-        const next = destination(item);
+        const next = destination(item,item.source_url);
         for (const el of document.querySelectorAll('[data-nh-gid="'+item.gid+'"]')) {
-          el.href = next.href;
-          el.title = el.textContent + " · " + next.hint;
+          if(next.href) el.href = next.href;
+          el.title = el.textContent + (next.hint ? " · " + next.hint : "");
           const badge = el.closest(".saved-card,.detail-intro")?.querySelector(".nh-tag");
           if (badge) {
             badge.textContent = next.label;
@@ -251,7 +301,35 @@
             badge.classList.toggle("direct",!next.searchOnly);
           }
         }
-        status.textContent = id === null ? "已恢复自动匹配。" : id ? "已保存绑定。" : "已取消直达，此作品将按标题搜索。";
+        const dialog=box.closest("dialog");
+        const refresh=()=>{
+          refreshPage?.();
+          document.dispatchEvent(new Event("catalog:binding"));
+        };
+        if(dialog?.open){
+          if(!dialog.dataset.refreshOnClose){
+            dialog.dataset.refreshOnClose="1";
+            dialog.addEventListener("close",()=>{
+              delete dialog.dataset.refreshOnClose;
+              refresh();
+            },{once:true});
+          }
+          const trend=dialog.querySelector(".inline-trend");
+          if(trend)window.catalogTrends.inline(trend,item);
+          if(saved.summary){
+            const count=dialog.querySelector(".saved-count"),current=count?.querySelector(".native-value");
+            if(saved.summary.nid){
+              const reading=current||make("span","native-value");
+              reading.textContent="N 站收藏 "+(saved.summary.favorites?.toLocaleString()??"—");
+              reading.title="N 站 #"+saved.summary.nid;
+              if(!current)count?.append(reading);
+            }else current?.remove();
+            const direct=dialog.querySelector('.saved-footer-actions a[href^="https://nhentai.net/g/"]');
+            if(direct)direct.remove();
+            dialog.querySelector(".single-cover")?.remove();
+          }
+        }else refresh();
+        status.textContent = saved.notice || (id === null ? "已恢复自动匹配。" : id ? "已保存绑定。" : "已取消直达，此作品将按标题搜索。");
       } catch (e) {
         status.textContent = e.message;
         status.classList.add("error");
@@ -268,7 +346,9 @@
     };
     block.onclick = () => change(0);
     reset.onclick = () => change(null);
-    box.append(note, search, input, save, block, reset, status);
+    const review=make("a","","查看候选");
+    review.href="/matches?gid="+item.gid;
+    box.append(note, search, review, input, save, block, reset, status);
     show();
     card.querySelector(".saved-content").append(box);
   }

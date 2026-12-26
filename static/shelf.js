@@ -42,6 +42,15 @@
   const links=[...sidebar.querySelectorAll(".nav-item")];
   const glyphs=["search","library-big","cloud-download","database","globe","history","circle-help"];
   links.forEach((a,i)=>a.querySelector("span")?.replaceWith(icon(glyphs[i])));
+  function pageLink(href,glyph,label,cls=""){
+    const link=make("a","nav-item "+cls,label);
+    link.href=href;
+    link.prepend(icon(glyph));
+    if(location.pathname.replace(/\/$/,"")===href){
+      link.classList.add("selected");link.setAttribute("aria-current","page");
+    }
+    return link;
+  }
   const browse=make("a","nav-item tag-browser-link","全部标签");
   browse.href="/tags";browse.prepend(icon("tags"));
   if(document.body.classList.contains("tags-page")){
@@ -57,7 +66,11 @@
     nCollector.setAttribute("aria-current","page");
   }
   links[2].after(nCollector);
-  sidebar.querySelector(".nav-caption").textContent="资料库";
+  sidebar.querySelector(".nav-caption").textContent="作品浏览";
+  links[1].after(pageLink("/ranking","chart-no-axes-column","热门排行"),
+    pageLink("/trends","trending-up","收藏数趋势"));
+  nCollector.after(pageLink("/matches","folder-sync","跨站匹配"),
+    pageLink("/maintenance#cloud-sync-section","cloud","在线同步","nav-sync"));
   const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};
   const reading=make("div","rail-states");
@@ -71,7 +84,31 @@
   const recordsLink=sidebar.querySelector('a[href="/records"]');
   recordsLink?.append(make("small"));
   const maintenance=sidebar.querySelector('a[href="/maintenance"]');
-  maintenance.before(reading,make("div","nav-caption tools-caption","工具"));
+  links[2].before(reading,make("div","nav-caption tools-caption","数据管理"));
+  links[4].before(make("div","nav-caption tools-caption","系统与帮助"));
+  maintenance.href="/maintenance#backup-section";
+  if(document.body.classList.contains("maintenance-page")){
+    const sync=sidebar.querySelector(".nav-sync");
+    function selectedTool(){
+      const online=location.hash==="#cloud-sync-section" || !location.hash;
+      sync.classList.toggle("selected",online);
+      if(online){
+        sync.setAttribute("aria-current","page");
+        maintenance.classList.remove("selected");maintenance.removeAttribute("aria-current");
+      }else {
+        sync.removeAttribute("aria-current");
+        const active=location.hash!=="#network-section"&&!document.querySelector("#network-section:not([hidden])");
+        maintenance.classList.toggle("selected",active);
+        if(active)maintenance.setAttribute("aria-current","page");else maintenance.removeAttribute("aria-current");
+      }
+    }
+    selectedTool();
+    addEventListener("hashchange",selectedTool);
+    addEventListener("popstate",selectedTool);
+    document.addEventListener("click",e=>{
+      if(e.target.closest('a[href*="#"],a[href="/maintenance"]'))queueMicrotask(selectedTool);
+    });
+  }
   sidebar.querySelector(".nav-caption-secondary")?.remove();
   const railStatus=make("a","rail-status");
   railStatus.href="/#collector-panel";
@@ -151,7 +188,7 @@
     hideNav();
     const active=location.hash==="#collector-panel";
     document.body.classList.toggle("collecting-page",active);
-    topbar.querySelector("strong").textContent=active?"收藏数采集":"标签搜索";
+    topbar.querySelector("strong").textContent=active?"E/EX 采集":"综合搜索";
     for(const a of links.slice(0,3)){
       const current=active?a.classList.contains("nav-collector"):a.getAttribute("href")==="/";
       a.classList.toggle("selected",current);
@@ -276,6 +313,11 @@
     const footer=works.querySelector(".saved-card-footer");
     intro.append(cover,info);
     details.body.replaceChildren(intro,count,make("h3","","阅读状态"),states,status,tags,footer);
+    if(window.catalogTrends && item.metadata_available){
+      const pane=make("section","inline-trend");
+      tags.before(pane);
+      window.catalogTrends.inline(pane,item);
+    }
     if(!details.panel.open)details.panel.showModal();
     details.panel.scrollTop=0;
   }
@@ -324,6 +366,17 @@
     const indicator=metrics.lastChild, rating=card.querySelector(".saved-ratio");
     indicator.setAttribute("aria-label",rating.textContent);
     indicator.title=rating.textContent+" · "+rating.title;
+    if(item.match_mode || item.nid){
+      const counts=make("div","station-counts");
+      if(item.gid>0) counts.append(make("b","ex-count","E/EX "+(item.favorite_count?.toLocaleString()??"—")));
+      if(item.nid) counts.append(make("b","nh-count","N "+(item.nh_favorites?.toLocaleString()??"—")));
+      metrics.children[1].remove();
+      if(item.gid<0)metrics.replaceChildren();
+      metrics.prepend(counts);
+      if(item.gid<0)metrics.append(make("span","native-id","N #"+item.nid));
+      const label=item.gid<0?"N 站":item.nid?(item.match_mode==="manual"?"手动绑定":"双站"):item.match_mode==="pending"?"待确认":"E/EX";
+      cover.append(make("span","station-badge "+(item.nid?"paired":""),label));
+    }
     const toggle=tool("chevron-down","展开完整标题",()=>{
       const expanded=title.classList.toggle("expanded");
       toggle.setAttribute("aria-expanded",String(expanded));
@@ -340,5 +393,12 @@
     if(help)card.append(help);
     mark(card,item,options.recordBusy);
   }
-  window.shelf={decorate,mark,progress,counts,viewFeedback};
+  function rate(job,requests){
+    const n=job?.per_hour;
+    const eta=job?.eta;
+    const remaining=eta==null?"":eta<60?"约 "+eta+" 秒":eta<3600?"约 "+Math.ceil(eta/60)+" 分钟":
+      "约 "+Math.floor(eta/3600)+" 小时 "+Math.ceil(eta%3600/60)+" 分钟";
+    return ["本次请求 "+Number(requests||0).toLocaleString()+" 次",n?n.toLocaleString()+" 部/小时":"速度统计中",remaining && "剩余 "+remaining].filter(Boolean).join(" · ");
+  }
+  window.shelf={decorate,mark,progress,counts,viewFeedback,rate};
 })();

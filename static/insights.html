@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>双站资料库 · ExCatalog</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/client-updates.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/shelf.css">
+  <link rel="stylesheet" href="/insights.css">
+  <script src="/workspace.js" defer></script>
+  <script src="/shelf.js" defer></script>
+  <script src="/trends.js" defer></script>
+  <link rel="stylesheet" href="/dual.css">
+  <script src="/insights.js" defer></script>
+</head>
+<body class="insights-page">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
+      <div class="nav-caption">资料库</div>
+      <a class="nav-item" href="/"><span></span>综合搜索</a>
+      <a class="nav-item" href="/records"><span></span>已记录</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>E/EX 采集</a>
+      <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
+      <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
+      <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
+      <a class="nav-item nav-contact" href="/contact"><span></span>联系我们</a>
+    </aside>
+    <main id="main-content" tabindex="-1">
+      <header class="topbar"><span><strong id="page-title">资料库</strong></span><div class="topbar-actions"></div></header>
+      <div class="main-content insight-content">
+        <section id="ranking-view" hidden>
+          <nav class="rank-tabs" aria-label="选择排行榜">
+            <button data-board="popular" data-site="ex" aria-pressed="true">E/EX 收藏榜</button>
+            <button data-board="popular" data-site="nh">N 站收藏榜</button>
+            <button data-board="combined">双站热门</button>
+            <button data-board="growth">增长榜</button>
+            <button data-board="new">新作热门</button>
+          </nav>
+          <div class="insight-toolbar">
+            <h1 id="board-title">E/EX 收藏榜</h1>
+            <div class="insight-actions">
+              <label id="rank-site-wrap" hidden>站点<select id="rank-site"><option value="ex">E/EX</option><option value="nh">N 站</option></select></label>
+              <label id="rank-days-wrap" hidden>周期<select id="rank-days"><option value="1">24 小时</option><option value="7" selected>7 天</option><option value="30">30 天</option></select></label>
+              <label>显示<select id="rank-limit"><option value="10">前 10 部</option><option value="30" selected>前 30 部</option><option value="100">前 100 部</option></select></label>
+              <button id="refresh-ranking" class="button secondary"><i data-symbol="refresh-cw"></i>刷新</button>
+            </div>
+          </div>
+          <p class="insight-help" id="rank-method"></p>
+          <p class="result-note" role="status" id="rank-note"></p>
+          <div id="rank-list"></div>
+        </section>
+        <section id="trend-view" hidden>
+          <div class="insight-toolbar">
+            <h1>按作品查看</h1>
+            <form class="insight-actions" id="trend-form">
+              <label>站点<select id="trend-site"><option value="gid">E/EX</option><option value="nid">N 站</option></select></label>
+              <label class="id-label"><input id="trend-id" required pattern="[1-9][0-9]{0,14}" inputmode="numeric" placeholder="作品编号" aria-label="作品编号"></label>
+              <label>区间<select id="trend-days"><option value="1">24 小时</option><option value="7">7 天</option><option value="30" selected>30 天</option><option value="90">90 天</option><option value="365">一年</option></select></label>
+              <button class="button primary" id="view-trend">查看趋势</button>
+            </form>
+          </div>
+          <p class="result-note" id="trend-note" role="status">输入编号查询，或选择下方有读数的作品。</p>
+          <article class="chart-card" id="chart-card" hidden><h2 id="trend-title"></h2><div id="chart"></div></article>
+          <div class="insight-toolbar"><h2>最近获得读数的作品</h2>
+            <select id="recent-site" aria-label="最近读数站点"><option value="ex">E/EX</option><option value="nh">N 站</option></select>
+          </div>
+          <div id="recent-readings"></div>
+        </section>
+        <section id="matches-view" hidden>
+          <div class="match-overview">
+            <div class="insight-toolbar">
+              <h1>匹配概况</h1>
+              <div class="insight-actions">
+                <button id="update-index" class="button primary"><i data-symbol="refresh-cw"></i>更新匹配</button>
+                <button id="rebuild-index" class="button secondary">重建索引</button>
+                <button id="stop-index" class="button secondary" hidden>取消更新</button>
+              </div>
+            </div>
+            <div class="index-metrics" id="index-metrics"></div>
+            <progress id="index-bar" aria-label="索引进度" hidden></progress>
+            <p class="result-note" id="index-live" role="status"></p>
+            <p class="result-note" id="index-note" role="status"></p>
+          </div>
+          <div class="insight-toolbar">
+            <h2>核对版本</h2>
+            <form id="match-form" class="insight-actions">
+              <select id="match-kind" aria-label="匹配状态"><option value="pending">待确认</option><option value="auto">自动匹配</option><option value="manual">手动绑定</option><option value="blocked">仅搜索</option><option value="all">全部 E/EX 作品</option></select>
+              <input type="search" id="match-q" aria-label="E/EX 编号或标题" maxlength="200" placeholder="E/EX 编号或标题">
+              <button class="button secondary" id="match-search">查找</button>
+            </form>
+          </div>
+          <p class="insight-help">按标题、页数、语言和作者核对同一版本。手动绑定优先于自动匹配。选「仅搜索」可阻止错误合并。</p>
+          <p class="result-note" id="match-note" role="status"></p>
+          <div id="match-items"></div>
+          <nav id="match-pages" class="insight-actions" aria-label="匹配列表翻页" hidden>
+            <button class="button secondary" id="match-prev">上一页</button><span id="match-page"></span><button class="button secondary" id="match-next">下一页</button>
+          </nav>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="/release-notes.js"></script>
+  <script src="/platform.js"></script>
+</body>
+</html>

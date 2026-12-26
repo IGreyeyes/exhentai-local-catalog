@@ -200,9 +200,29 @@ def verify_desktop(report_path, fixture_root=None):
             initialize(database)
         (data / "tag-translations.json").write_text(json.dumps({"data":[{"namespace":"language","data":{"english":{"name":"英语"}}}]}), encoding="utf-8")
         before = hashlib.sha256(database.read_bytes()).hexdigest()
+        import nh_catalog
+        with closing(sqlite3.connect(data / "nh-catalog.sqlite3")) as native, native:
+            nh_catalog.prepare_tables(native)
+            nh_catalog.title_indexes(native)
+            native.execute("INSERT OR IGNORE INTO works VALUES(21,'desktop verification','',10,'english','','','')")
+            native.execute("DELETE FROM info")
+            native.execute("INSERT INTO info VALUES('',1,'')")
+            stamp = int(time.time())
+            for offset, count in ((86400,12),(0,19)):
+                native.execute("""INSERT OR REPLACE INTO nh_details
+                    VALUES(21,'Desktop verification','','{}',?, ?, ?, ?, 'active')""",
+                    (stamp-172800, count, stamp-offset, stamp-offset))
         session = DesktopSession(root)
         url = session.start(lambda message: None)
         session.server.catalog.favorites.save(1, 123, "exhentai.org", 30)
+        nh_catalog.bind(session.server.catalog,dict(gid=1,id=21))
+        cross = session.server.cross
+        cross.tick()
+        if cross.thread:
+            cross.thread.join(10)
+        cross.override_changed()
+        if not cross.state["ready"] or cross.state["manual"] != 1:
+            raise AssertionError("Packaged cross-catalog index unavailable")
         api = DesktopApi(session)
         startup_requests=[]
         def mock_release(request,timeout):
@@ -251,7 +271,9 @@ def verify_desktop(report_path, fixture_root=None):
                 if report["renderer"] != "edgechromium":
                     raise AssertionError("Embedded renderer is not WebView2")
                 for page, selector in (("/", "#search-form"), ("/tags", "#tag-list"), ("/records", "#records-list"),
-                                       ("/nh-collector", "#task-title"), ("/contact", "#contact-qq-qr"),
+                                       ("/nh-collector", "#task-title"), ("/matches", "#match-kind"),
+                                       ("/ranking?board=combined", "#rank-list"), ("/trends?nid=21", "#chart"),
+                                       ("/contact", "#contact-qq-qr"),
                                        ("/maintenance", "#favorites-export")):
                     stage("loading " + page)
                     if page != "/":
@@ -263,6 +285,14 @@ def verify_desktop(report_path, fixture_root=None):
                     if not state["content"] or state["bridge"] != "function" or state["platform"] != "function":
                         raise AssertionError(state)
                     report["checks"].append({"page": page, **state})
+                    if page in ("/matches","/ranking?board=combined","/trends?nid=21"):
+                        target = {"/matches":"#index-metrics strong", "/ranking?board=combined":".rank-score",
+                                  "/trends?nid=21":"#chart .plot.nh"}[page]
+                        promise("new Promise((resolve,reject)=>{let tries=0;const t=setInterval(()=>{if(document.querySelector("+
+                                json.dumps(target)+")){clearInterval(t);resolve(true)}else if(++tries>150){clearInterval(t);reject(new Error('Missing dual view'))}},50)})")
+                        if window.evaluate_js("document.documentElement.scrollWidth>innerWidth+1"):
+                            raise AssertionError("Unexpected dual view overflow")
+                        report["checks"].append("Dual catalog UI loaded " + page)
                     if page == "/nh-collector":
                         collector = promise("""new Promise((resolve,reject)=>{
                             let tries=0;
@@ -348,6 +378,13 @@ def verify_desktop(report_path, fixture_root=None):
                         if preference["search_view"] != "compact" or (preference["records_view"] or "thumbnails") != expected_view:
                             raise AssertionError(preference)
                         report["checks"].append("all four search views render in actual packaged WebView2; search preference saves independently")
+                        window.evaluate_js("document.querySelector('input[name=site][value=nh]').click()")
+                        promise("""new Promise((resolve,reject)=>{let tries=0;const t=setInterval(()=>{
+                            if(location.search.includes('site=nh') && document.querySelector('.native-value')?.textContent.includes('19')){
+                                clearInterval(t);resolve(true);
+                            }else if(++tries>150){clearInterval(t);reject(new Error('N search failed'))}
+                        },50)})""")
+                        report["checks"].append("Native search and both counts in actual packaged WebView2")
                     if page == "/records":
                         promise("new Promise((resolve,reject)=>{let tries=0;const timer=setInterval(()=>{if(document.querySelector('.saved-card')){clearInterval(timer);resolve(true);}else if(++tries>100){clearInterval(timer);reject(new Error('Records did not load'));}},50);})")
                         actual_view = window.evaluate_js("document.querySelector('#record-view').value")

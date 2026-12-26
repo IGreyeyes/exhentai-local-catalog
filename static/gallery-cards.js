@@ -3,7 +3,7 @@
   const number=value=>Number(value||0).toLocaleString("zh-CN");
   const categories={Doujinshi:"同人志",Manga:"漫画","Artist CG":"画师 CG","Game CG":"游戏 CG","Image Set":"图片集","Non-H":"非成人内容",Western:"欧美作品",Cosplay:"角色扮演","Asian Porn":"亚洲写真",Misc:"其他",private:"私有记录"};
   const categoryStyles={Doujinshi:"doujinshi",Manga:"manga","Artist CG":"artist-cg","Game CG":"game-cg","Image Set":"image-set","Non-H":"non-h",Western:"western",Cosplay:"cosplay","Asian Porn":"asian-porn",Misc:"misc"};
-  const sources={"exhentai.org":"ExHentai","e-hentai.org":"E-Hentai"};
+  const sources={"nhentai.net":"N 站","exhentai.org":"ExHentai","e-hentai.org":"E-Hentai"};
   const stateNames={none:"未分类",planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   function node(tag,className,text){const result=document.createElement(tag);if(className)result.className=className;if(text!==undefined)result.textContent=text;return result;}
   function stateIcon(state){
@@ -26,7 +26,7 @@
     controls.querySelectorAll("[data-reading-state]").forEach(button=>{
       const value=button.dataset.readingState,pressed=state===value;
       const action=pressed?`取消${stateNames[value]}，恢复未分类`:`标记为${stateNames[value]}`;
-      button.setAttribute("aria-pressed",String(pressed));button.setAttribute("aria-label",`作品 ID ${item.gid}：${action}`);button.title=action;
+      button.setAttribute("aria-pressed",String(pressed));button.setAttribute("aria-label",`作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid}：${action}`);button.title=action;
     });
   }
   function dateParts(timestamp){
@@ -95,12 +95,20 @@
       return section;
     }
     function recordCard(item){
+      const native=item.display_site==="nh";
+      const identifier=item.gid<0?"N "+item.nid:"ID "+item.gid;
       const failed=item.collection_status==="failed",hasCount=item.favorite_count!=null;
       const card=node("article",`saved-card${failed?" failed":""}${options.selected?.has(item.gid)?" selected":""}`);card.dataset.gid=item.gid;const content=node("div","saved-content");
       if(["extended","thumbnails"].includes(view)){
         const cover=node("div","saved-cover"),image=node("img"),help=node("a","cover-test-link","测试封面连接 →");
         help.href=`/maintenance?cover_gid=${item.gid}#network-section`;help.hidden=true;
-        help.title="封面暂不可用，打开网络代理页测试这张图片";help.setAttribute("aria-label",`测试作品 ID ${item.gid} 的封面连接`);
+        help.title="封面暂不可用，打开网络代理页测试这张图片";help.setAttribute("aria-label",`测试作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid} 的封面连接`);
+        if(native){
+          help.href=item.cover_path?"/maintenance#network-section":"/nh-collector";
+          help.textContent=item.cover_path?"检查图片连接":"暂无缩略图";
+          help.title=item.cover_path?"检查网络代理":"目录中没有缩略图路径，可在 N 站采集时补充。";
+          help.setAttribute("aria-label",help.title);
+        }
         image.alt="";image.loading="lazy";image.decoding="async";image.width=176;image.height=235;
         if(item.cover_path)image.dataset.coverPath=item.cover_path;
         image.onload=async()=>{
@@ -108,7 +116,7 @@
           if(loaded.endsWith("/cover-placeholder.svg")){help.hidden=false;return;}
           if(!image.isConnected)return;
           try{
-            const response=await fetch(`/api/cover/${item.gid}/status`,{cache:"no-store",signal:AbortSignal.timeout(10000)});
+            const response=await fetch(native?"/api/nh/cover/"+item.nid+"/status":"/api/cover/"+item.gid+"/status",{cache:"no-store",signal:AbortSignal.timeout(10000)});
             if(!response.ok)throw new Error();
             const status=await response.json();
             if(image.src===loaded)help.hidden=status.status==="ok";
@@ -121,19 +129,20 @@
       }
       const head=node("div","saved-card-head");
       if(options.onSelect){
-        const choose=node("input","record-select");choose.type="checkbox";choose.checked=Boolean(options.selected?.has(item.gid));choose.setAttribute("aria-label",`选择作品 ID ${item.gid}`);choose.onchange=()=>options.onSelect(item,choose.checked);head.append(choose);
+        const choose=node("input","record-select");choose.type="checkbox";choose.checked=Boolean(options.selected?.has(item.gid));choose.setAttribute("aria-label",`选择作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid}`);choose.onchange=()=>options.onSelect(item,choose.checked);head.append(choose);
       }
       head.append(node("span",`category-badge gallery-category category-${categoryStyles[item.category]||"misc"}`,item.metadata_available?(categories[item.category]||item.category||"未分类"):"目录信息缺失"));
-      head.append(node("span",`collection-badge ${failed?"failed":hasCount?"success":"unknown"}`,failed?(hasCount?"刷新失败":"抓取失败"):(hasCount?"采集成功":"尚未采集")));
+      if(item.nid) head.append(node("span","dual-label",item.gid<0?"N 站":item.match_mode==="manual"?"手动绑定":"双站收录"));
+      if(item.gid>0)head.append(node("span",`collection-badge ${failed?"failed":hasCount?"success":"unknown"}`,failed?(hasCount?"刷新失败":"抓取失败"):(hasCount?"采集成功":"尚未采集")));
       if(item.replaced)head.append(node("span","record-state","旧版本"));
       if(item.removed||item.expunged)head.append(node("span","record-state","已移除 / 隐藏"));
       if(options.recordControls)head.append(stateBadge(item));
       if(options.recordControls&&item.opened_count)head.append(node("span","opened-badge",`已点开 ${number(item.opened_count)} 次`));
       else if(options.recordControls)head.append(node("span","opened-badge","从未点开"));
-      head.append(node("span","saved-id",`ID ${item.gid}`));content.append(head);
+      head.append(node("span","saved-id",identifier));content.append(head);
       const link=sourceURL(item.source_url),dest=window.nhLinks.destination(item,link);
-      const title=node(dest.href?"a":"span","saved-title",item.title||item.title_jpn||`作品 ID ${item.gid}`);
-      const captured=dateParts(item.recorded_at||item.checked_at);title.title=`${title.textContent}\nID ${item.gid} · ${sources[item.source]||"来源未知"}\n记录于 ${captured.date} ${captured.time}`;
+      const title=node(dest.href?"a":"span","saved-title",item.title||item.title_jpn||`作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid}`);
+      const captured=dateParts(item.recorded_at||item.checked_at);title.title=`${title.textContent}\n${identifier} · ${sources[item.source]||"来源未知"}\n记录于 ${captured.date} ${captured.time}`;
       if(dest.hint)title.title+="\n"+dest.hint;
       if(dest.href){
         title.href=dest.href;title.target="_blank";title.rel="noopener noreferrer";
@@ -179,21 +188,42 @@
       if(ratingInfo?.state==="insufficient")count.append(node("span","saved-rating-sample",`评分人数 ${number(item.rating_count)} / 20`));
       if(options.recordControls){
         const controls=node("div","saved-state-control saved-reading-controls"),quick=node("div","saved-state-shortcuts");
-        quick.setAttribute("role","group");quick.setAttribute("aria-label",`作品 ID ${item.gid} 的快捷标记`);
+        quick.setAttribute("role","group");quick.setAttribute("aria-label",`作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid} 的快捷标记`);
         for(const state of ["watched","ignored"]){
           const button=node("button",`reading-shortcut shortcut-${state}`);button.type="button";button.dataset.readingState=state;
           button.append(stateIcon(state),node("span","",stateNames[state]));
           button.onclick=()=>options.onState([item.gid],item.reading_state===state?"none":state);quick.append(button);
         }
-        const stateControl=node("label","saved-state-more"),stateSelect=node("select");stateSelect.setAttribute("aria-label",`作品 ID ${item.gid} 的阅读状态`);
+        const stateControl=node("label","saved-state-more"),stateSelect=node("select");stateSelect.setAttribute("aria-label",`作品 ${item.gid<0?"N "+item.nid:"ID "+item.gid} 的阅读状态`);
         for(const [value,label] of Object.entries(stateNames)){const option=node("option","",label);option.value=value;option.selected=value===item.reading_state;stateSelect.append(option);}
         stateSelect.onchange=()=>options.onState([item.gid],stateSelect.value);stateControl.append(node("span","","更多状态"),stateSelect);controls.append(quick,stateControl);count.append(controls);
       }
+      if(item.nid){
+        const nh=node("span","native-value","N 站收藏 "+(item.nh_favorites==null?"—":number(item.nh_favorites)));
+        nh.title=item.native?.checked_at?"读数时间 "+new Date(item.native.checked_at*1000).toLocaleString():"暂无收藏数读数";
+        if(item.gid<0){
+          count.querySelector("strong").textContent=item.nh_favorites==null?"—":number(item.nh_favorites);
+          count.querySelector("strong").nextElementSibling.textContent="N 站收藏数";
+          count.querySelector(".saved-ratio").hidden=true;
+          count.title=nh.title;
+        }else{
+          count.querySelector("strong").nextElementSibling.textContent="E/EX 收藏数";
+          count.querySelector("strong").nextElementSibling.after(nh);
+        }
+      }
       card.append(count);
       const footer=node("div","saved-card-footer"),saved=dateParts(item.recorded_at||item.checked_at),stamp=node("div","",item.recorded_at||item.checked_at?`${failed?"失败记录于":"采集于"} ${saved.date} ${saved.time}`:"尚无收藏数采集记录");
+      if(item.collection_status==="marked") stamp.textContent="标记于 "+saved.date+" "+saved.time;
       if(item.source)stamp.append(node("span","saved-source",sources[item.source]||"来源未知"));footer.append(stamp);
       const actions=node("div","saved-footer-actions");
       if(link){const open=node("a","","查看源站 ↗");open.href=link;open.target="_blank";open.rel="noopener noreferrer";trackLink(open,item);actions.append(open);}footer.append(actions);
+      if(item.nid){
+        const direct=node("a","","N 站 #"+item.nid+" ↗");
+        direct.href="https://nhentai.net/g/"+item.nid+"/";direct.target="_blank";direct.rel="noopener noreferrer";
+        if(options.onOpen)direct.onclick=()=>options.onOpen(item);
+        actions.append(direct);
+        if(!actions.parentNode)footer.append(actions);
+      }
       card.append(footer);if(options.recordControls)updateRecord(card,item,options.recordBusy);
       if(!options.detail)window.shelf?.decorate(card,item,options);
       window.nhLinks.decorate(card,item,dest,options.detail);

@@ -498,7 +498,13 @@ class LibraryMaintenance:
             inspect_database(incoming/"catalog.sqlite3")
             if (incoming/"nh-catalog.sqlite3").exists():
                 try:
-                    summary["nh_total"] = nh_catalog.metadata(incoming/"nh-catalog.sqlite3")["total"]
+                    native = incoming/"nh-catalog.sqlite3"
+                    summary["nh_total"] = nh_catalog.metadata(native)["total"]
+                    # A restored backup can have the same origin and older change
+                    # sequence numbers. Never reuse a later derived index with it.
+                    with closing(sqlite3.connect(native)) as db, db:
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE name='nh_generation'").fetchone():
+                            db.execute("UPDATE nh_generation SET value=hex(randomblob(16))")
                 except (OSError, TypeError, ValueError, sqlite3.Error):
                     raise ValueError("备份中的 N 站目录结构不正确。") from None
             if not (incoming/"catalog_info.json").exists():

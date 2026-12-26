@@ -20,6 +20,7 @@ import math
 import re
 import secrets
 import sqlite3
+import observations
 import threading
 import time
 
@@ -465,6 +466,7 @@ class FavoriteStore:
                 CREATE INDEX IF NOT EXISTS record_status_state_gid ON record_status(state,gid DESC);
                 CREATE INDEX IF NOT EXISTS record_status_opened_gid ON record_status(last_opened_at DESC,gid DESC);
             """)
+            observations.install(db)
             columns = {row[1] for row in db.execute("PRAGMA table_info(favorites)")}
             for column in ("collector_id", "collector_name"):
                 if column not in columns:
@@ -759,6 +761,11 @@ class Collector:
         self.verification_issues = {}
         self.last_request = 0.0
         self.response_times = deque(maxlen=20)
+        self.session_requests = 0
+        self.session_saved = 0
+        self.session_started = None
+        self.session_elapsed = None
+        self.session_job = None
         self.preview_data = None
         self.cooldown_until = 0
         self.cooldown_probe_after = 0
@@ -809,6 +816,12 @@ class Collector:
     def status(self):
         with self.lock:
             job = self.store.latest()
+            if job and job["id"] == self.session_job:
+                elapsed = (self.session_elapsed if self.session_elapsed is not None
+                           else max(0,time.monotonic()-self.session_started))
+                rate = self.session_saved / elapsed if elapsed >= 1 and self.session_saved else None
+                job.update(session_requests=self.session_requests, per_hour=round(rate*3600) if rate else None,
+                           eta=round(job["pending"]/rate) if rate and job["state"]=="running" else None)
             settings = self.settings or (job.get("selection",{}) if job else {})
             issue = self.verification_issues[next(reversed(self.verification_issues))] if self.verification_issues else None
             schedule = self.schedule if job and job["state"] == "running" else None
@@ -1559,6 +1572,10 @@ class Collector:
         recovery_attempts = 0
         recovery_wait = None
         checking_recovery = False
+        self.session_requests = self.session_saved = 0
+        self.session_started = time.monotonic()
+        self.session_elapsed = None
+        self.session_job = job_id
         try:
             with self.lock:
                 if self.interrupt.is_set():
@@ -1614,6 +1631,7 @@ class Collector:
                 try:
                     phase = "读取网页"
                     trace = {}
+                    self.session_requests += 1
                     count = self._fetch(settings, row["gid"], row["token"], trace)
                     phase = "保存收藏数"
                     with self.lock if checking_recovery else nullcontext():
@@ -1627,6 +1645,7 @@ class Collector:
                                 message = "限流后的单条验证成功，已自动继续原采集队列。"
                                 db.execute("UPDATE jobs SET message=? WHERE id=?", (message, job_id))
                         saved += 1
+                        self.session_saved = saved
                         if resumed:
                             self.diagnostics.record("限流恢复", "自动验证成功，继续原队列", job=job_id,
                                                     attempt=recovery_attempts, **trace)
@@ -1704,6 +1723,7 @@ class Collector:
                 logging.getLogger(__name__).error("Collector pause state could not be saved: type=%s sqlite=%s", kind, code or "none")
         finally:
             with self.lock:
+                self.session_elapsed = time.monotonic() - self.session_started
                 self.schedule = None
 
     def close(self):

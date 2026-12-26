@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import ipaddress
+import sync_channels
 import math
 import re
 import sqlite3
@@ -109,7 +110,7 @@ class Distribution:
                 request.end_headers()
                 request.wfile.write(body)
                 return
-            meta = next((m for m in owner.data["history"][:1]+owner.data["deltas"]
+            meta = next((m for m in sync_channels.packages(owner.data)
                          if request.path=="/packs/"+m["sha256"]),None)
             if not meta:
                 return request.reject(404)
@@ -120,11 +121,17 @@ class Distribution:
                 return request.reject(416)
             offset = int(match[1])
             midnight = now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
-            if self.month + size-offset > cfg["budget"]*10**9:
+            monthly = cfg["budget"]*10**9 - self.month
+            daily = cfg["daily"]*10**6 - self.totals[client]
+            resumable = meta.get("channel") and request.headers.get("Range")
+            if monthly <= 0 or (not resumable and monthly < size-offset):
                 reset = (now.replace(day=1)+timedelta(days=32)).replace(day=1,hour=0,minute=0,second=0)
                 return request.reject(429,math.ceil((reset-now).total_seconds()))
-            if self.totals[client] + size-offset > cfg["daily"]*10**6:
+            if daily <= 0 or (not resumable and daily < size-offset):
                 return request.reject(429,math.ceil((midnight-now).total_seconds()))
+            # A full N archive may be larger than a day's allowance. Send
+            # only the authorized range, so tomorrow's request can resume.
+            end = min(size,offset+daily,offset+monthly)
             # Give a waiting incremental download first chance at the next free slot.
             if self.active[client] >= cfg["per_ip"]:
                 return request.reject(429,1)
@@ -141,18 +148,20 @@ class Distribution:
         try:
             with stream:
                 stream.seek(offset)
-                request.send_response(206 if offset else 200)
-                request.send_header("Content-Length",str(size-offset))
+                partial = offset or end<size
+                request.send_response(206 if partial else 200)
+                request.send_header("Content-Length",str(end-offset))
                 request.send_header("Accept-Ranges","bytes")
                 request.send_header("Cache-Control","no-store")
-                if offset:
-                    request.send_header("Content-Range",f"bytes {offset}-{size-1}/{size}")
+                if partial:
+                    request.send_header("Content-Range",f"bytes {offset}-{end-1}/{size}")
                 request.end_headers()
                 hit = 1
-                while data := stream.read(8192):
+                while data := stream.read(min(8192,end-stream.tell())):
                     with owner.lock:
                         cfg = owner.data["config"]
-                        if not cfg["enabled"] or owner.stop.is_set():
+                        if (not cfg["enabled"] or owner.stop.is_set()
+                                or meta.get("channel") and not sync_channels.visible(cfg,meta["channel"])):
                             return
                         self._rollover()
                         if self.totals[client]+len(data)>cfg["daily"]*10**6 or self.month+len(data)>cfg["budget"]*10**9:
@@ -161,7 +170,10 @@ class Distribution:
                     if owner.stop.wait(len(data)/rate):
                         return
                     with owner.lock:
-                        if not owner.data["config"]["enabled"]:
+                        cfg = owner.data["config"]
+                        if (not cfg["enabled"] or self.totals[client]+len(data)>cfg["daily"]*10**6
+                                or self.month+len(data)>cfg["budget"]*10**9
+                                or meta.get("channel") and not sync_channels.visible(cfg,meta["channel"])):
                             return
                         self._record(client,len(data),hit)
                         hit = 0

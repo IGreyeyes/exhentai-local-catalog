@@ -37,7 +37,8 @@
     ui("sync-unsaved").hidden=!dirty;
     for (const el of clientForm.elements) el.disabled=blocked;
     ui("cloud-sync-endpoint").disabled=blocked || ui("sync-custom-address").hidden;
-    ui("sync-check").disabled=ui("cloud-sync-now").disabled=blocked || dirty;
+    const off=!clientState.ex_enabled&&!clientState.nh_enabled;
+    ui("sync-check").disabled=ui("cloud-sync-now").disabled=blocked || dirty || off;
     ui("sync-pause").disabled=ui("sync-cancel").disabled=saving;
   }
   function editing() {
@@ -47,24 +48,41 @@
   clientForm.oninput=editing;
   ui("sync-official").onclick=()=>{selectSource(true);editing();};
   ui("sync-custom").onclick=()=>{selectSource(false);editing();ui("cloud-sync-endpoint").focus();};
+  const partNames={ex_history:"E/EX 历史",nh_catalog:"N 站目录",nh_counts:"N 站收藏数",nh_matches:"自动匹配",nh_history:"N 站历史"};
+  function components(area,parts,local,preview){
+    const box=ui(area),rows=[];
+    for(const [key,name] of Object.entries(partNames)){
+      const part=parts?.[key],saved=local?.[key];
+      if(!part&&!saved&&!preview?.[key]) continue;
+      const row=document.createElement("div"),label=document.createElement("strong"),value=document.createElement("span");
+      label.textContent=name;
+      const next=preview?.[key];
+      value.textContent=[saved?"本地 #"+saved.version:"",part?"发布 #"+part.version+" · "+num(part.records)+" 条":"",
+        part?.size?(part.delta?"增量 ":"完整 ")+bytes(part.size):part?.bytes?bytes(part.bytes):"",
+        next?"待发布 "+num(next.records)+" 条 · 完整包 "+bytes(next.bytes):""].filter(Boolean).join(" · ");
+      row.append(label,value);rows.push(row);
+    }
+    box.replaceChildren(...rows);box.hidden=!rows.length;
+  }
   function renderClient(s) {
     const {local,remote}=s;
     const official=s.official ?? !s.endpoint;
-    const current={...s,official,endpoint:official?"":s.endpoint};
+    const current={ex_enabled:true,nh_enabled:false,...s,official,endpoint:official?"":s.endpoint};
     // A status poll must never discard a draft or silently change its source.
     if (!clientState || saving || !modified()) {
       selectSource(official);
       fill(clientForm,current);
     }
     clientState=current;
-    const source=official?"官方订阅":"自定义订阅";
-    text("sync-version",source+(remote ? " #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" : ""));
+    const source=!current.ex_enabled&&!current.nh_enabled?"两站订阅均已关闭":official?"官方订阅":"自定义订阅";
+    components("feed-parts",remote?.channels,s.components);
+    text("sync-version",source+(remote && current.ex_enabled ? " #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" : ""));
     text("sync-size",remote ? stamp(remote.time)+(remote.size ? " · "+(remote.delta?"增量包 ":"完整包 ")+bytes(remote.size) : "") :
       official && s.official_cached ? "已缓存官方订阅配置" : "");
     const notice=[s.cache_fallback && official ? "官方配置暂时无法更新，沿用本地缓存。" : "",remote?.notice].filter(Boolean).join(" ");
     ui("sync-notice").hidden=!notice;
     text("sync-notice",notice);
-    text("cloud-sync-last",local.time ? "上次同步成功 #"+local.version+" · "+stamp(local.time)+" · 新增 "+num(local.added)+
+    text("cloud-sync-last",!current.ex_enabled?(s.components?.nh_catalog?"N 站目录已同步 · "+stamp(s.components.nh_catalog.time):"尚未同步 N 站目录"):local.time ? "上次同步成功 #"+local.version+" · "+stamp(local.time)+" · 新增 "+num(local.added)+
       " · 更新 "+num(local.updated)+" · 补充失败记录 "+num(local.failed)+" · 跳过 "+num(local.skipped) : "尚未完成同步");
     const paused=s.phase==="paused", canStop=s.running && s.phase!=="committing";
     ui("sync-meter").hidden=!(s.running || paused || s.phase==="done");
@@ -91,6 +109,7 @@
   function renderAdmin(s) {
     const current=s.history[0], u=s.usage, c=s.config;
     if (!initialized) fill(ui("publish-options"), c);
+    components("public-parts",s.channels,null,s.preview?.channels);
     text("publish-version",(c.enabled?"开放下载":"已关闭下载")+" · "+(current?"#"+current.version+" · "+num(current.successes)+" 条成功 · "+num(current.failures)+" 条失败":"尚未发布"));
     text("publish-bandwidth",u.active+" / "+c.slots+" 个下载 · "+(u.speed*8/1e6).toFixed(2)+" / "+c.mbps+" Mbps");
     text("publish-traffic","今日 "+u.hits+" 次请求 · "+bytes(u.day)+" · 本月 "+(u.month/1e9).toFixed(2)+" / "+c.budget+" GB"+
@@ -153,6 +172,9 @@
   }
   async function action(name,payload={}) {
     if (saving) return;
+    if (name==="settings" && admin && payload.share_nh && !confirm("确认已核实再分发权限，并允许公开下载 N 站元数据和自动匹配？")){
+      text("sync-action","已取消，未保存发布设置。");return;
+    }
     if (!admin && (name==="now" || name==="check") && modified()) return clientControls();
     generation++;
     saving=true;
@@ -161,7 +183,8 @@
     try {
       const s=await api((admin?"publish/":"cloud-sync/")+name,payload);
       render(s);
-      text("sync-action",name==="settings"?(admin?"发布设置已保存。":clientState.official?"已保存，使用官方订阅。":"已保存，使用自定义订阅。"):"");
+      text("sync-action",name==="settings"?(admin?"发布设置已保存。":!clientState.ex_enabled&&!clientState.nh_enabled?
+        "两站订阅已关闭，资料和同步进度已保留。":clientState.official?"已保存，使用官方订阅。":"已保存，使用自定义订阅。"):"");
     } catch(error) {
       text("sync-action",error.confirmed?error.message:"操作结果暂无法确认，请核对状态。");
     } finally {
@@ -176,7 +199,7 @@
       ui("cloud-sync-endpoint").focus();
       return text("sync-action","请填写自定义订阅地址，或选择官方订阅。");
     }
-    if (!admin && data.automatic && !data.check) return text("sync-action","自动下载需要开启自动检查。");
+    if (!admin && (data.ex_enabled||data.nh_enabled) && data.automatic && !data.check) return text("sync-action","自动下载需要开启自动检查。");
     action("settings",data);
   };
   for (const [id,name] of Object.entries({"sync-check":"check","cloud-sync-now":"now","sync-pause":"pause","sync-cancel":"cancel",

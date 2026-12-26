@@ -11,6 +11,71 @@ let searchView="thumbnails";
 const formCategory=window.galleryCards.categoryFilter($("category"),"作品分类");
 const searchCategory=window.galleryCards.categoryFilter($("search-category"));
 const tagLabels = new Map();
+const dualFields = ["ex_min","ex_max","nh_min","nh_max","matching"];
+const site = () => $("search-form").elements.site.value;
+const chooseSite = value => {
+  const input = [...$("search-form").elements.site].find(el => el.value === value);
+  (input || $("search-form").elements.site[0]).checked = true;
+  siteNote();
+};
+const changesScope = params => params.has("site") || dualFields.some(k=>params.has(k));
+const crossFilter = params => changesScope(params) ||
+  ["nh_favorites","nh_favorites_asc","nh_posted","ex_posted","favorites_asc"].includes(params.get("sort"));
+let indexInfo = {};
+document.addEventListener("catalog:binding",dashboard);
+function siteNote() {
+  const hint = $("site-note");
+  const active = site() !== "ex";
+  hint.hidden = !active;
+  hint.replaceChildren();
+  if (!active) return;
+  if (!indexInfo.ready) {
+    const link = element("a","",indexInfo.nh_total ? "查看索引进度" : "准备 N 站目录");
+    link.href = indexInfo.nh_total ? "/matches" : "/nh-collector";
+    hint.append(indexInfo.nh_total ? "跨站索引正在准备中。 " : "本机尚无可检索的 N 站目录。 ",link);
+  } else hint.textContent = ({
+    all:"可靠匹配的同一版本合并展示，其余作品分别保留。",
+    both:"仅显示自动确认或手动绑定的同一版本。",
+    nh:"使用 N 站原标题、标签和封面。未匹配的作品也能标记阅读状态。",
+    ex_only:"尚未找到对应的 N 站版本，不代表 N 站没有收录。",
+    nh_only:"尚未找到对应的 E/EX 版本，不代表 E/EX 没有收录。"
+  })[site()];
+}
+function readDual(params) {
+  chooseSite(params.get("site") || "ex");
+  for (const k of dualFields) $(k).value = params.get(k) || (k==="matching" ? "any" : "");
+}
+async function dashboard() {
+  try {
+    const r = await fetch("/api/cross/status");
+    if (!r.ok) throw Error();
+    const s = indexInfo = await r.json();
+    $("index-state").textContent = s.busy ? "正在建索引 · 查看进度" :
+      s.ready ? "已匹配 " + number(s.matched) + " 部 ↗" : "查看跨站匹配 ↗";
+    for (const key of ["ex","nh"]) {
+      const total = s[key+"_total"], known = s[key+"_known"], updated = s[key+"_updated"];
+      $(key+"-size").textContent = total ? number(total)+" 部" : "尚未安装";
+      const pct = total ? Math.min(100,100*known/total) : 0;
+      $(key+"-coverage").textContent = total ? "已知收藏数 "+number(known)+" 部 · "+pct.toFixed(1)+"%" : "可从历史目录、采集或订阅开始";
+      $(key+"-meter").value = pct;
+      $(key+"-last").textContent = updated ? "最近读数 "+date(updated) : "进入采集管理";
+    }
+    $("matched-size").textContent = s.ready ? number(s.matched)+" 部" : s.busy ? "正在核对" : "尚未就绪";
+    $("pair-summary").textContent = s.ready ? "自动 "+number(s.automatic)+" · 手动 "+number(s.manual)+" · 待确认 "+number(s.pending) : s.message;
+    $("pair-meter").value = s.nh ? 100*s.matched/s.nh : 0;
+    $("pair-last").textContent = s.nh ? "N 站匹配率 "+(100*s.matched/s.nh).toFixed(1)+"%" : "管理跨站对应关系";
+    siteNote();
+    if (s.busy || s.nh_total && s.phase==="idle") setTimeout(dashboard,2500);
+  } catch {
+    $("index-state").textContent = "暂时无法读取匹配状态 · 查看详情";
+    $("pair-summary").textContent = "无法确认，请刷新后重试。";
+  }
+}
+$("site-filter").addEventListener("change",()=>{
+  siteNote(); hideSuggestions(); suggestions=[]; renderTags();
+  window.collectorUI?.invalidatePreview();
+  if (submittedFilters || tags.length || $("title-input").value || $("tag-input").value) search(1,true);
+});
 
 function rememberLabels(labels = {}) {
   Object.entries(labels).forEach(([key, value]) => tagLabels.set(key, value));
@@ -79,6 +144,11 @@ function renderTags() {
     excludeSet && bulk.label(excludeSet),
     ...(excludeTags.length > 12 ? ["排除 " + number(excludeTags.length) + " 个标签"] : excludeTags.map(t=>"排除："+tagName(t))),
     $("minimum").value && "评分 ≥ "+$("minimum").value,
+    ...["ex","nh"].map(prefix=>{
+      const low = $(prefix+"_min").value, high = $(prefix+"_max").value;
+      return (low || high) && (prefix==="ex"?"E/EX":"N 站")+" 收藏 "+(low||"0")+"–"+(high||"不限");
+    }),
+    $("matching").value!=="any" && $("matching").selectedOptions[0]?.textContent,
     $("include-inactive").checked && "含历史版本",!$("use-tag-blacklist").checked && "未应用黑名单"].filter(Boolean);
   $("query-info").textContent=extra.join(" · ");
   $("query-info").hidden=!extra.length;
@@ -123,7 +193,7 @@ async function suggest(kind) {
   const request = new AbortController();
   suggestionRequest = request;
   try {
-    const response = await fetch(window.tagSuggestions.url(query), {signal:request.signal});
+    const response = await fetch(window.tagSuggestions.url(query)+"&site="+site(), {signal:request.signal});
     if (!response.ok) throw new Error("标签建议读取失败");
     const data = await response.json();
     if (request.signal.aborted || query !== $(config.input).value.trim()) return;
@@ -212,6 +282,8 @@ function typedTag(raw){
 }
 function filters() {
   const params = new URLSearchParams();
+  if(site()!=="ex" || (!tags.length && !$("title-input").value.trim() && !$("tag-input").value.trim())) params.set("site",site());
+  for(const key of dualFields) if($(key).value && $(key).value!=="any") params.set(key,$(key).value);
   tags.forEach(tag => params.append("tag", tag));
   params.set("tag_mode", $("tag-mode").value);
   if (excludeSet) params.set("exclude_set", excludeSet);
@@ -261,7 +333,6 @@ async function search(page = 1, fresh = true, updateHistory = true) {
       }
     }
     if ($("exclude-tag-input").value.trim()) addTag($("exclude-tag-input").value,"exclude");
-    if (!tags.length && !$("title-input").value.trim()) { message("请添加至少一个标签，或输入标题关键词。"); $("tag-input").focus(); return; }
     if($("exclude-tag-input").value.trim())return;
     searchCategory.set(formCategory.selected());
     submittedFilters = filters();
@@ -274,6 +345,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   const params = new URLSearchParams(submittedFilters);
   params.set("page", String(page));
   message(); hideSuggestions(); setBusy(true);
+  $("start-dashboard").hidden=true;
   $("pagination").hidden = true;
   $("results-heading").textContent="搜索结果";
   $("results-summary").textContent = "正在检索全部匹配记录…";
@@ -326,6 +398,8 @@ function renderResults() {
     $("favorite-coverage").hidden=false;
     $("favorite-coverage").textContent=`收藏数已获取 ${number(coverage.known)} / ${number(coverage.total)} 条 · 最近 ${coverage.fresh_days} 天采集 ${number(coverage.fresh)} 条。`+(coverage.complete?"已覆盖本次搜索的全部匹配记录。":"收藏排名仅覆盖已采集部分，未知值排在最后。");
     $("favorite-coverage").textContent+=` 收藏/评分可评级 ${number(data.favorite_rating_ratio_coverage.known)} / ${number(data.total)} 条（至少 20 人评分）。`;
+    if (coverage.nh_known!=null) $("favorite-coverage").textContent =
+      "已知收藏数 · E/EX "+number(coverage.known)+" 部 · N 站 "+number(coverage.nh_known)+" 部。未知值排在最后，收藏数 0 参与排序。";
   }
   window.collectorUI?.updateControls();
   const excludedCount=data.exclude_count;
@@ -393,6 +467,7 @@ function resetForm() {
   $("search-form").reset();$("sort").value="newest";formCategory.set([]);searchCategory.set([]);renderTags();hideSuggestions();message();
   $("results").replaceChildren();
   $("results-heading").textContent="资料库概况";
+  $("start-dashboard").hidden=false; readDual(new URLSearchParams());
   $("results-summary").textContent="";
   $("pagination").hidden=true;setBusy(false);
   $("favorite-coverage").hidden=true;
@@ -409,7 +484,7 @@ function saveSearchSession() {
     tags, excludeTags, excludeSet, categories:formCategory.selected(),
     title:$("title-input").value, tagInput:$("tag-input").value, excludeInput:$("exclude-tag-input").value,
     minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
-    blacklist:$("use-tag-blacklist").checked, advanced:false,
+    blacklist:$("use-tag-blacklist").checked, advanced:false, dual:filters().toString(),
   };
   try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY})); }
   catch (error) { /* Searching remains available when session storage is disabled. */ }
@@ -418,6 +493,7 @@ function restoreSearchDraft(draft) {
   if (!draft || !Array.isArray(draft.tags) || !Array.isArray(draft.excludeTags)) return;
   tags=draft.tags.slice(0,12);excludeTags=draft.excludeTags;excludeSet=draft.excludeSet || "";
   formCategory.set(draft.categories||[]);
+  readDual(new URLSearchParams(draft.dual||""));
   for (const [id,key] of [["minimum","minimum"],["title-input","title"],["tag-input","tagInput"],["exclude-tag-input","excludeInput"],["tag-mode","tagMode"],["sort","sort"]]) {
     if (typeof draft[key] === "string") $(id).value=draft[key];
   }
@@ -440,6 +516,7 @@ async function restoreURL(restoreSaved = false) {
   const useSaved = saved && searchQueryKey(location.search) === searchQueryKey(saved.query);
   resetForm();
   const params=new URLSearchParams(location.search);
+  readDual(params);
   tags=params.getAll("tag").slice(0,12);excludeTags=params.getAll("exclude_tag");excludeSet=params.get("exclude_set") || "";renderTags();
   loadLabels([...tags,...excludeTags]);
   $("minimum").value=params.get("min_rating")||"";
@@ -453,7 +530,7 @@ async function restoreURL(restoreSaved = false) {
   $("use-tag-blacklist").checked=params.get("use_blacklist")!=="0";
   renderTags();
   document.dispatchEvent(new Event("catalog:filters-changed"));
-  if(tags.length||$("title-input").value) await search(Number(params.get("page"))||1,true,false);
+  if(tags.length||$("title-input").value||crossFilter(params)) await search(Number(params.get("page"))||1,true,false);
   if (useSaved) {
     restoreSearchDraft(saved.draft);
     requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(saved.scroll)||0,behavior:"instant"})));
@@ -483,7 +560,7 @@ function previewCount(){
     if(match)params.append("tag",match);else params.set("title",raw);
   }
   const output=$("preview-total");
-  if(!params.has("title")&&!params.has("tag")){output.textContent="请先选择标签或输入标题";return}
+  if(!params.has("title")&&!params.has("tag")&&!crossFilter(params)){output.textContent="请先选择标签或输入标题";return}
   output.textContent="正在统计…";
   previewTimer=setTimeout(async()=>{
     const request=previewRequest=new AbortController();
@@ -529,6 +606,7 @@ async function start() {
     const data=await response.json(),preferences=await preferencesResponse.json();
     window.galleryCards.renderRatingGuide(data.favorite_rating_system);
     catalogActionToken=data.action_token||"";
+    dashboard();
     window.nhLinks.setup(data.nh_catalog,preferences.title_links,catalogActionToken,renderResults,
       ()=>{if(responseData)search(responseData.page,false,false);});
     window.tagSuggestions.setup(data,preferences);

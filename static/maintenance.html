@@ -19,6 +19,7 @@
   <script src="/workspace.js" defer></script>
   <link rel="stylesheet" href="/shelf.css">
   <script src="/shelf.js" defer></script>
+  <link rel="stylesheet" href="/dual.css">
 </head>
 <body class="maintenance-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -26,9 +27,9 @@
     <aside class="sidebar">
       <a class="brand" href="/" aria-label="EX资料库首页"><span class="brand-icon" aria-hidden="true">Ex</span><span>EX资料库<small>LOCAL CATALOG</small></span></a>
       <div class="nav-caption">工作区</div>
-      <a class="nav-item" href="/"><span aria-hidden="true">⌕</span> 标签搜索</a>
+      <a class="nav-item" href="/"><span aria-hidden="true">⌕</span> 综合搜索</a>
       <a class="nav-item" href="/records"><span aria-hidden="true">✓</span> 已记录</a>
-      <a class="nav-item nav-collector" href="/#collector-panel"><span aria-hidden="true">⇩</span> 收藏数采集</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span aria-hidden="true">⇩</span> E/EX 采集</a>
       <a class="nav-item selected" href="/maintenance" aria-current="page"><span aria-hidden="true">⚙</span> 资料库维护</a>
       <a class="nav-item nav-network" href="/maintenance#network-section"><span aria-hidden="true">⇆</span> 网络代理</a>
       <div class="nav-caption nav-caption-secondary">帮助与版本</div>
@@ -66,7 +67,13 @@
               <button class="button secondary" id="sync-cancel" hidden>取消同步</button>
             </div>
             <p class="field-hint" id="cloud-sync-last"></p>
+            <div class="feed-parts" id="feed-parts"></div>
             <form id="sync-options" novalidate>
+              <fieldset class="feed-select"><legend>订阅内容</legend>
+                <label class="checkbox"><input name="ex_enabled" type="checkbox">E/EX 收藏数与可用历史</label>
+                <label class="checkbox"><input name="nh_enabled" type="checkbox">N 站目录、收藏数、自动匹配与可用历史</label>
+                <p>首次同步下载完整包，后续优先增量。两站都不勾选时停止检查，保留已下载的资料、手动绑定和阅读记录。</p>
+              </fieldset>
               <div class="sync-source" role="group" aria-label="订阅来源">
                 <button id="sync-official" type="button" aria-pressed="true">官方订阅</button>
                 <button id="sync-custom" type="button" aria-pressed="false" aria-controls="sync-custom-address">自定义</button>
@@ -91,7 +98,13 @@
               <button class="button secondary" id="publish-preview-button">刷新待发布统计</button>
               <a class="button secondary" id="publish-import" href="#favorites-section">上传本地数据</a>
             </div>
+            <div class="feed-parts" id="public-parts"></div>
             <form id="publish-options">
+              <fieldset class="feed-select"><legend>可选分发内容</legend>
+                <label class="checkbox"><input name="share_history" type="checkbox">发布已选站点近 93 天的收藏数读数</label>
+                <label class="checkbox"><input name="share_nh" type="checkbox">我已确认数据再分发权限，允许发布 N 站目录、收藏数和自动匹配</label>
+                <p>默认关闭。请先核实上游许可并预览包体积，确保每日下载限额足够。图片、个人绑定、访问凭据和阅读记录不会发布。</p>
+              </fieldset>
               <div class="maintenance-row">
                 <label class="checkbox"><input name="enabled" type="checkbox">开放公共下载</label>
                 <label class="checkbox"><input name="automatic" type="checkbox">每日自动发布</label>
@@ -321,7 +334,7 @@
               <button id="nh-cancel" class="button secondary" type="button" hidden>取消</button></div>
             </div>
             <p id="nh-summary" class="field-hint">正在检查本地目录…</p>
-            <p class="field-hint">从 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive">GitHub 公开月度目录 ↗</a> 下载历史资料，无需 Cookie，建议预留 2 GB 空间。更新会保留已采集的数据。要补齐近期作品和收藏数，请前往 <a href="/nh-collector">N 站采集</a>。</p>
+            <p class="field-hint">从 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive">GitHub 公开月度目录 ↗</a> 下载历史资料，无需 Cookie，请为目录、索引及更新预留数 GB 空间。更新会保留已采集的数据。要补齐近期作品和收藏数，请前往 <a href="/nh-collector">N 站采集</a>。</p>
             <progress id="nh-progress" hidden aria-label="N 站目录更新进度"></progress>
             <p id="nh-result" role="status" aria-live="polite"></p>
           </section>
@@ -343,6 +356,7 @@
           <a class="button secondary" href="/maintenance?test=cover#network-section">测试封面连接</a>
           <p id="cover-retry-feedback" class="field-hint cover-retry-feedback" role="status" hidden></p>
           <p class="field-hint">网络失败后等待 1 分钟，再次加载时重试；网络恢复后也可主动重试，已下载封面保留。服务器限流时仍需等待冷却。封面使用「网络代理」页的设置，不携带登录 Cookie，也不包含在资料备份中。</p>
+          <p class="field-hint" id="nh-cache-info"></p>
         </section>
         </div>
         </div>

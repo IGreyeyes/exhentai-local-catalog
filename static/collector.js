@@ -202,7 +202,8 @@
   function updateControls(){
     const job=state?.job;
     const searching=ui("results").getAttribute("aria-busy")==="true";
-    const hasSearch=Boolean(responseData?.total&&submittedFilters&&!searching);
+    const crossQuery=submittedFilters&&changesScope(submittedFilters);
+    const hasSearch=Boolean(responseData?.total&&submittedFilters&&!searching&&!crossQuery);
     const fullLibrary=libraryMode(),hasScope=fullLibrary||hasSearch;
     const busy=actionBusy||verificationUnconfirmed||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
     const cooling=Boolean(state?.cooldown_until>Date.now()/1000),autoRecovering=automaticRecoveryActive();
@@ -291,6 +292,8 @@
       ui("collection-scope").textContent=`新计划候选范围：最近一次搜索的全部 ${number(responseData.total)} 条匹配记录${names?" · "+names:""}${title?" · 标题："+title:""}${submittedFilters.has("min_rating")?" · 评分 ≥ "+submittedFilters.get("min_rating"):""}。`+(batchMode?`${roundMode?"每轮":"每批"}最多抓取 ${number(batchSize())} 条。`:"全量模式处理所有待采集作品。")+"修改筛选条件后，请先重新搜索。";
       if(continuing)ui("collection-scope").textContent="本次搜索与保存的任务范围相同，可在这里直接"+(operation==="resume"?"继续采集":"继续下一轮")+"。将沿用原任务的队列、顺序和轮次，预估并确认后开始。";
       else if(["paused","awaiting_next"].includes(job?.state))ui("collection-scope").textContent+="另有范围不同的未结束任务，请在进度区继续或结束原任务后再新建。";
+    }else if(crossQuery && !savedTask()){
+      ui("collection-scope").textContent="当前为全库浏览或跨站筛选。新建任务请选择 E/EX，清除收藏数和匹配筛选后按标签或标题搜索。也可直接选择评分全库采集。";
     }else ui("collection-scope").textContent=savedTask()?"已找到保存的采集任务。应用并验证源站设置后，可直接继续，无需重新搜索；继续时沿用原队列和轮次。":"先完成一次有匹配结果的搜索，再建立采集计划；也可选择「评分全库采集」，无需搜索即可按评分采集整个目录。";
   }
   function render(){
@@ -340,6 +343,9 @@
       ui("collector-active-title").textContent=rounds?"本轮进度":batched?"本批进度":"整体进度";
       const percent=active.total?Math.floor(handled*100/active.total):(job.state==="completed"?100:0);
       ui("collector-active-percent").textContent=number(handled)+" / "+number(active.total)+"  ·  "+percent+"%";
+      const runRate=ui("ex-run-rate");
+      runRate.hidden=job.session_requests==null;
+      runRate.textContent=window.shelf?.rate(job,job.session_requests)||"";
       const byRating=job.collection_mode==="rating_full", reused=job.reused_failures||0;
       const counts=[[rounds?"本轮总量":batched?"本批总量":"计划总量",active.total],["复用缓存",active.cached],
         ["成功",active.succeeded], [byRating?"本次失败":"失败",byRating?active.failed-reused:active.failed]];

@@ -1,5 +1,8 @@
 """Read-only client. No upload identity or legacy endpoint is used."""
 import hashlib
+from contextlib import closing
+import sqlite3
+import sync_channels
 import json
 import os
 import random
@@ -16,7 +19,7 @@ from network_settings import NoTestRedirect
 from sync_pack import digest, verify
 from sync_merge import setting, save, apply_packs
 
-DEFAULTS = dict(endpoint="", check=True, automatic=False, failures=True)
+DEFAULTS = dict(endpoint="", check=True, automatic=False, failures=True, ex_enabled=True, nh_enabled=False)
 OFFICIAL_FILE = "ExCatalog-Subscription.txt"
 OFFICIAL_BASE = f"https://github.com/{REPOSITORY}/releases"
 OFFICIAL_KEY_HASH = "433853b45b38e16d4cf339b5dc5920730ec5f3838721442f0ce28cc42d0df9e6"
@@ -98,7 +101,8 @@ def plan(info, version):
 
 
 class Subscription:
-    def __init__(self, store, gate, busy, network=None, start=True):
+    def __init__(self, store, gate, busy, network=None, start=True, *, index=None):
+        self.index = index
         self.store, self.gate, self.busy, self.network = store, gate, busy, network
         self.lock = threading.RLock()
         self.interrupt, self.stop = threading.Event(), threading.Event()
@@ -112,7 +116,8 @@ class Subscription:
 
     def reload(self):
         with self.store().connection() as db, self.lock:
-            self.config = setting(db, "config", self.default)
+            self.config = {**self.default, **setting(db, "config", {})}
+            self.extra = setting(db, "extra", {})
             self.cursor = setting(db, "cursor", {})
             self.cached = setting(db, "official", {})
             self.state.update(remote=None, message="", phase="idle", cache_fallback=False)
@@ -121,9 +126,10 @@ class Subscription:
     def _schedule(self):
         while not self.stop.wait(2):
             with self.lock:
-                if time.monotonic() >= self.due and not self.state["running"] and not self.busy():
+                if time.monotonic() >= self.due and not self.state["running"] and not self._blocked():
                     self.due = time.monotonic() + random.randrange(72000, 86400)
-                    if self.config["check"] and self.state["phase"] != "paused":
+                    if (self.config["check"] and (self.config["ex_enabled"] or self.config["nh_enabled"])
+                            and self.state["phase"] != "paused"):
                         try:
                             self.trigger("auto")
                         except ValueError:
@@ -131,10 +137,17 @@ class Subscription:
 
     def status(self):
         with self.lock:
-            return {**self.state, **self.config, "local":self.cursor,
+            return {**self.state, **self.config, "local":self.cursor, "components":self.extra,
                     "official":not self.config["endpoint"], "official_cached":bool(self.cached)}
 
+    def _blocked(self):
+        if self.busy():
+            return True
+        n = self.index
+        return bool(n and self.config["nh_enabled"] and (n.state["busy"] or n.collecting or n.verifying or n.indexing))
+
     def configure(self, data):
+        data = {"ex_enabled":True,"nh_enabled":False,**data}
         if set(data) != set(DEFAULTS) or any(type(data[k]) is not type(v) for k,v in DEFAULTS.items()):
             raise ValueError("订阅设置不正确。")
         data["endpoint"] = data["endpoint"].strip()
@@ -146,7 +159,9 @@ class Subscription:
             with self.store().connection() as db:
                 save(db, "config", data)
             self.config = data
-            self.state.update(remote=None, phase="idle", message="同步设置已保存。", cache_fallback=False)
+            message = ("同步设置已保存。" if data["ex_enabled"] or data["nh_enabled"]
+                       else "两站订阅已关闭。已下载的资料和同步进度保留。")
+            self.state.update(remote=None, phase="idle", message=message, cache_fallback=False)
             self.due = time.monotonic() + random.randrange(72000, 86400)
             return self.status()
 
@@ -159,7 +174,9 @@ class Subscription:
                 self.interrupt.set()
                 self.state.update(message="正在取消…" if self.cancel else "正在暂停…")
                 return self.status()
-            if self.state["running"] or self.busy():
+            if not self.config["ex_enabled"] and not self.config["nh_enabled"]:
+                raise ValueError("两站订阅均已关闭，请先勾选要同步的站点并保存。")
+            if self.state["running"] or self._blocked():
                 raise ValueError("请先等待同步、采集或资料库维护完成。")
             self.interrupt.clear()
             self.cancel = False
@@ -172,13 +189,13 @@ class Subscription:
         with self.lock:
             if self.interrupt.is_set() or self.stop.is_set():
                 raise Interrupted
-            if self.busy():
+            if self._blocked():
                 raise ValueError("资料库正在采集或维护，请结束后继续同步。")
             self.state.update(phase=phase, message=message, done=done, total=total, speed=speed)
 
     def _open(self, url, offset=0):
         proxy = self.network.handler() if self.network else ProxyHandler({})
-        headers = {"Range":f"bytes={offset}-"} if offset else {}
+        headers = {"Range":f"bytes={offset}-"} if offset or "/packs/" in url else {}
         return build_opener(proxy, NoTestRedirect()).open(Request(url, headers=headers),timeout=20)
 
     def _resolve(self, config, action):
@@ -204,6 +221,7 @@ class Subscription:
 
     def _fetch(self, url, meta, path, prior, total):
         size, sha = meta["bytes"], meta["sha256"]
+        label = sync_channels.LABELS.get(meta.get("channel"),"E/EX 收藏数")
         offset = path.stat().st_size if path.exists() else 0
         if offset > size:
             path.unlink()
@@ -212,24 +230,31 @@ class Subscription:
         failures = 0
         while offset < size:
             try:
-                self._progress("download","正在下载", prior+offset,total)
+                self._progress("download","正在下载"+label+"…", prior+offset,total)
                 with self._open(url+"/packs/"+sha,offset) as response:
+                    end = size
                     if response.status == 200:
                         offset = 0
-                    elif response.status != 206 or response.headers.get("Content-Range") != f"bytes {offset}-{size-1}/{size}":
+                    elif response.status == 206:
+                        parts = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",response.headers.get("Content-Range",""))
+                        if (not parts or int(parts[1])!=offset or int(parts[3])!=size
+                                or not offset <= int(parts[2]) < size):
+                            raise ValueError("服务器返回的断点位置不正确。")
+                        end = int(parts[2])+1
+                    else:
                         raise ValueError("服务器返回的断点位置不正确。")
-                    if response.headers.get("Content-Length") != str(size-offset):
+                    if response.headers.get("Content-Length") != str(end-offset):
                         raise ValueError("下载大小与发布清单不一致。")
                     start, initial = time.monotonic(), offset
                     with path.open("ab" if offset else "wb") as stream:
-                        while offset < size:
-                            data = response.read(min(16384, size-offset))
+                        while offset < end:
+                            data = response.read(min(16384, end-offset))
                             if not data:
                                 raise ConnectionError
                             stream.write(data)
                             offset += len(data)
                             rate = int((offset-initial)/max(.05,time.monotonic()-start))
-                            self._progress("download","正在下载",prior+offset,total,rate)
+                            self._progress("download","正在下载"+label+"…",prior+offset,total,rate)
             except HTTPError as error:
                 error.close()
                 delay = int(error.headers.get("Retry-After","5"))
@@ -265,22 +290,48 @@ class Subscription:
                 version = 0
             with self._open(url+"/manifest") as response:
                 info = verify(json.loads(response.read(256*1024)),key)
-            packages = plan(info,version)
+            packages = [dict(m,channel="ex") for m in plan(info,version)] if config["ex_enabled"] else []
+            components = info.get("channels",{})
+            states = self.extra
+            planned = {}
+            n_path = self.index.path if self.index else self.store().path.with_name("nh-catalog.sqlite3")
+            n_cursor = {}
+            if config["nh_enabled"] and n_path.exists():
+                with closing(sqlite3.connect(n_path.as_uri()+"?mode=ro",uri=True)) as db:
+                    row = db.execute("SELECT value FROM nh_state WHERE key='subscription'").fetchone()
+                    if row:
+                        n_cursor = json.loads(row[0])
+            missing = config["nh_enabled"] and not {"nh_catalog","nh_counts","nh_matches"}.issubset(components)
+            if missing and not config["ex_enabled"]:
+                raise ValueError("该订阅尚未提供 N 站目录和收藏数。")
+            for name in sync_channels.LABELS:
+                native = name.startswith("nh_")
+                if name not in components or (native and (missing or not config["nh_enabled"])) or (not native and not config["ex_enabled"]):
+                    continue
+                state = states.get(name,{})
+                start = state.get("version",0) if state.get("source")==source else 0
+                if native and state != n_cursor.get(name):
+                    start = 0
+                part = plan(components[name],start)
+                planned[name] = dict(version=components[name]["full"]["version"],size=sum(p["bytes"] for p in part),
+                                     delta=bool(part and part[0]["base"]),records=components[name]["full"]["records"])
+                packages.extend(dict(m,channel=name) for m in part)
+            warning = " 该订阅尚未提供 N 站数据，本次仅检查 E/EX。" if missing else ""
             # Trust a new location only after it serves a correctly signed manifest.
             if self.pending_endpoint:
                 self._progress("checking", "已验证官方订阅清单。")
                 with self.gate, self.store().connection() as db:
-                    if setting(db, "config", self.default) != config:
+                    if {**self.default,**setting(db, "config", {})} != config:
                         raise ValueError("订阅已变化，请重新检查。")
                     cache = dict(endpoint=self.pending_endpoint, time=int(time.time()))
                     save(db, "official", cache)
                 self.cached = cache
             total = sum(p["bytes"] for p in packages)
             with self.lock:
-                self.state["remote"] = dict(**info["full"], size=total, notice=info["notice"],
-                                            delta=bool(packages and packages[0]["base"]))
+                self.state["remote"] = dict(**info["full"], size=total, notice=info["notice"]+warning,
+                    channels=planned, nh_missing=missing, delta=bool(packages and all(m["base"] for m in packages)))
             if not packages:
-                self._progress("current","已是最新版本。")
+                self._progress("current","已是最新版本。"+warning)
                 return
             if action == "check" or action == "auto" and not config["automatic"]:
                 self._progress("ready","发现新数据，等待确认下载。")
@@ -289,23 +340,72 @@ class Subscription:
             cache.mkdir(exist_ok=True)
             received = 0
             for meta in packages:
-                if not re.fullmatch("[0-9a-f]{64}",meta["sha256"]) or not 0 < meta["bytes"] <= 256*1024**2:
+                max_size = (256 if meta["channel"]=="ex" else 1024)*1024**2
+                if (not re.fullmatch("[0-9a-f]{64}",meta["sha256"]) or not 0 < meta["bytes"] <= max_size or
+                        not 0 <= meta["records"] <= sync_channels.MAX_ROWS):
                     raise ValueError("同步包标识或大小不正确。")
                 path = cache/(meta["sha256"]+".part")
                 files.append((path,meta))
                 self._fetch(url,meta,path,received,total)
                 received += meta["bytes"]
             self._progress("merge","正在准备合并…")
-            with self.gate, self.store().connection() as db:
-                if setting(db, "config",self.default) != config:
-                    raise ValueError("订阅已变化，请重新检查。")
-                result = apply_packs(db, files, source, previous, config["failures"],
-                    lambda n, size:self._progress("merge","正在合并",n,size))
-                self._progress("committing","正在提交资料库…")
+            standard = [(path,m) for path,m in files if m["channel"]=="ex"]
+            extra = [(path,m) for path,m in files if m["channel"]!="ex"]
+            n_changed = any(m["channel"].startswith("nh_") for _,m in extra)
+            result = previous
+            updated = dict(states)
+            with self.gate:
+                self._progress("merge","正在检查本地资料…")
+                if n_changed and self.index:
+                    with self.index.lock:
+                        if self.index.collecting or self.index.state["busy"] or self.index.verifying:
+                            raise ValueError("N 站资料正在更新，请稍后继续同步。")
+                        if n_path.exists() and not self.index.info["available"]:
+                            raise ValueError("N 站目录不可用，请先检查或恢复目录。")
+                        self.index.syncing = True
+                created = n_changed and not n_path.exists()
+                committed = False
+                try:
+                    with self.store().connection() as db:
+                        if n_changed:
+                            sync_channels.attach(db,n_path)
+                        if ({**self.default, **setting(db,"config",{})} != config or
+                                setting(db,"extra",{}) != states):
+                            raise ValueError("订阅已变化，请重新检查。")
+                        if standard:
+                            result = apply_packs(db,standard,source,previous,config["failures"],
+                                lambda n,size:self._progress("merge","正在合并 E/EX 收藏数…",n,size))
+                        else:
+                            db.execute("BEGIN IMMEDIATE")
+                        if extra:
+                            versions = {}
+                            sync_channels.apply(db,extra,versions,lambda name,n,size:
+                                self._progress("merge","正在合并"+sync_channels.LABELS[name]+"…",n,size))
+                            for name, revision in versions.items():
+                                updated[name] = dict(source=source,version=revision,time=int(time.time()))
+                                if name.startswith("nh_"):
+                                    n_cursor[name] = updated[name]
+                            save(db,"extra",updated)
+                            if n_changed:
+                                db.execute("INSERT OR REPLACE INTO nh.nh_state VALUES('subscription',?)",
+                                           (json.dumps(n_cursor),))
+                        self._progress("committing","正在提交资料库…")
+                    committed = True
+                finally:
+                    if created and not committed:
+                        n_path.unlink(missing_ok=True)
+                    if n_changed and self.index:
+                        with self.index.lock:
+                            self.index.syncing = False
+                            if committed:
+                                self.index.refresh()
+                                self.index.on_change()
             with self.lock:
-                self.cursor = result
+                self.cursor, self.extra = result, updated
                 self.state["remote"]["size"] = 0
-                self.state.update(phase="done",message="同步成功。",done=1,total=1)
+                for part in planned.values():
+                    part["size"] = 0
+                self.state.update(phase="done",message="同步成功。"+warning,done=1,total=1)
         except Interrupted:
             with self.lock:
                 self.state.update(phase="cancelled" if self.cancel else "paused",
@@ -317,6 +417,8 @@ class Subscription:
                    429:"服务器繁忙或已达下载限额。",503:"公共下载暂不可用。"}.get(error.code,"下载服务返回错误。")
             if delay.isdecimal():
                 msg += f" 可在 {delay} 秒后重试。"
+            if any(path.exists() and path.stat().st_size for path,_ in files):
+                msg += " 已保留下载进度，可继续同步。"
             self.state.update(phase="error",message=msg)
         except Exception as error:
             message = str(error) if type(error) is ValueError else "连接或资料写入失败，请检查网络、磁盘空间和订阅地址。"

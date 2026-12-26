@@ -8,6 +8,7 @@ static_names = """
     app.js changelog.css changelog.html changelog.js client-updates.css cloud-sync.js collector.js
     contact.css contact.html cover-placeholder.svg cover-retry.js favicon.svg gallery-cards.js
     icons.svg index.html maintenance.css maintenance.html maintenance.js network-settings.css network-settings.js
+    dual.css insights.css insights.html insights.js trends.js
     nh-collector.css nh-collector.html nh-collector.js nh-links.js platform.js qq-group-qr.png
     readme/quick-start.png readme/search-guide.png records.css records.html records.js release-history.json
     release-notes.js service.js shelf.css shelf.js style.css tag-exclusions.js tag-suggestions.js

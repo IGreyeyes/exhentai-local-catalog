@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -26,7 +26,7 @@ from prepare_database import DEFAULT_DATABASE, inspect_database
 from translations import SEARCH_ALIASES, Translations
 from favorites import Collector, FavoriteStore, JOIN_FAVORITES, JOIN_RATINGS, gallery_url
 from maintenance import LibraryMaintenance, MaintenanceManager, recover_import
-from covers import CoverCache, CoverUnavailable, download_public_cover, normalize_cover_url
+from covers import CoverCache, CoverUnavailable, download_public_cover, normalize_cover_url, normalize_nh_cover
 from client_version import APP_VERSION
 from credentials import export_credentials, import_credentials
 from favorite_transfer import JSON_SUFFIX, MAX_FILE_BYTES, ZIP_SIGNATURE, ZIP_SUFFIX
@@ -35,6 +35,9 @@ from subscription import Subscription
 from sync_publisher import configured_publisher
 from network_settings import NetworkSettings
 import nh_catalog
+import dual_search
+import insights
+from cross_catalog import CrossIndex
 from nh_collector import NHCollector
 from release_history import ReleaseHistory
 from runtime_paths import library_lock, library_root, resource_root
@@ -58,6 +61,8 @@ SORTS = {
     "favorites_per_rating": "favorite_rating_ratio DESC, g.gid DESC",
 }
 RECORD_SORTS = {
+    "nh_desc":"nd.favorites DESC,f.gid DESC",
+    "nh_asc":"nd.favorites ASC NULLS LAST,f.gid DESC",
     "recorded_desc":"f.recorded_at DESC, f.gid DESC",
     "recorded_asc":"f.recorded_at ASC, f.gid ASC",
     "favorites_desc":"(f.favorite_count IS NULL) ASC,f.favorite_count DESC, f.gid DESC",
@@ -186,6 +191,7 @@ class Catalog:
         self._exclusion_sets = OrderedDict()
         self.translations = Translations(translations_path or self.path.with_name("tag-translations.json"), self.available_tags)
         self._tag_orders = None
+        self.cross = None
 
     @contextmanager
     def connection(self, reader=None):
@@ -209,9 +215,15 @@ class Catalog:
                 db.set_progress_handler(None, 0)
                 db.rollback()  # Never pin a WAL snapshot between pages.
 
+    def namespaces(self, native=False):
+        values = {} if native else dict(self.translations.tag_namespaces)
+        if self.cross and self.cross.state["ready"]:
+            values.update(self.cross.namespaces)
+        return values
+
     def status(self):
         return {**self.info, "app_id": APP_ID, "has_favorites": True, "ready": True,
-                "translations": self.translations.status(), "tag_namespaces": self.translations.tag_namespaces,
+                "translations": self.translations.status(), "tag_namespaces": self.namespaces(),
                 "favorite_rating_system": FAVORITE_RATING_SYSTEM}
 
     def cover_source(self, gid):
@@ -253,7 +265,7 @@ class Catalog:
     def tag_labels(self, tags):
         if len(tags) > 24 or any(len(tag) > 200 for tag in tags):
             raise ValueError("标签数量或长度超出限制。")
-        return {"labels": self.translations.labels(tags)}
+        return {"labels": dual_search.labels(self,tags)}
 
     def _matching_tags(self, query):
         order = query.get("sort", ["popular"])[0]
@@ -262,13 +274,18 @@ class Catalog:
         term = query.get("q", [""])[0].strip().casefold().replace("：", ":")
         if order not in {"popular", "az"} or (initial and not re.fullmatch("[a-z#]", initial)):
             raise ValueError("请选择有效的标签排序方式和首字母。")
-        if namespace and namespace not in self.translations.tag_namespaces:
+        native = query.get("tag_site",["ex"])[0]=="nh"
+        if native and (not self.cross or not self.cross.state["ready"]):
+            raise ValueError("N 站索引尚未就绪，请先在跨站匹配中查看进度。")
+        if namespace and namespace not in (self.cross.namespaces if native else self.translations.tag_namespaces):
             raise ValueError("标签类别不存在，请重置筛选。")
         if len(term) > 200:
             raise ValueError("标签关键词不能超过 200 个字符。")
         # Built on first visit under catalog_gate. A catalog swap creates a new
         # Catalog, while translation changes need no recount or reordering.
-        if self._tag_orders is None:
+        if native:
+            orders = self.cross.tag_orders()
+        elif self._tag_orders is None:
             rows = []
             with self.connection() as db:
                 counts = dict(db.execute("SELECT tid, COUNT(DISTINCT gid) FROM gid_tid GROUP BY tid"))
@@ -279,7 +296,7 @@ class Catalog:
             rows.sort(key=lambda row: (row[2], row[0]))
             self._tag_orders = {"az": rows, "popular": sorted(rows, key=lambda row: -row[3])}
 
-        rows = self._tag_orders[order]
+        rows = (orders if native else self._tag_orders)[order]
         if namespace:
             rows = [row for row in rows if row[1] == namespace]
         if initial == "#":
@@ -287,7 +304,7 @@ class Catalog:
         elif initial:
             rows = [row for row in rows if row[2].startswith(initial)]
         if term:
-            names = self.translations.catalog_names
+            names = self.cross.tag_names if native else self.translations.catalog_names
             prefix, sep, keyword = term.partition(":")
             if sep:
                 prefix = ALIASES.get(prefix, self.translations.namespace_keys.get(prefix, prefix))
@@ -304,31 +321,36 @@ class Catalog:
         except ValueError:
             raise ValueError("页码和每页标签数必须是整数。") from None
         rows = self._matching_tags(query)
+        native = query.get("tag_site",["ex"])[0]=="nh"
+        names = self.cross.tag_names if native else self.translations.names
         blocked = self.exclusion_set(query.get("exclude_set", [""])[0])
         pages = max(1, math.ceil(len(rows) / limit))
         page = min(page, pages)
         items = []
         for tag, ns, _, count in rows[(page - 1) * limit:page * limit]:
             index = bisect_left(blocked, tag)
-            items.append({"tag": tag, "namespace": ns, "name": self.translations.names.get(tag, ""),
+            items.append({"tag": tag, "namespace": ns, "name": names.get(tag, ""),
                           "count": count, "excluded": index < len(blocked) and blocked[index] == tag})
         return {"items": items, "total": len(rows), "page": page, "pages": pages, "limit": limit,
-                "namespaces": self.translations.tag_namespaces}
+                "namespaces": self.cross.namespaces if native else self.translations.tag_namespaces}
 
-    def _resolve_tags(self, values):
+    def _resolve_tags(self, values, *, native=False):
+        extra = self.cross.tags if native and self.cross else ()
         if not isinstance(values, (list, tuple)) or any(not isinstance(tag, str) for tag in values):
             raise ValueError("请提供有效的标签列表。")
         result = set()
         for value in values:
             if not value.strip():
                 continue
-            if value in self.available_tags:
+            if value in self.available_tags or value in extra:
                 result.add(value)
                 continue
             if len(value) > 200:
                 raise ValueError("标签不能超过 200 个字符。")
             tag = self.translations.resolve(normalized_tag(value))
-            if tag not in self.available_tags:
+            if tag not in self.available_tags and dual_search.native_name(tag) in extra:
+                tag = dual_search.native_name(tag)
+            if tag not in self.available_tags and tag not in extra:
                 raise ValueError(f"数据库中没有这个标签：{tag}。请从标签建议中选择完整名称。")
             result.add(tag)
         return result
@@ -347,22 +369,22 @@ class Catalog:
         if not isinstance(visible, list) or len(visible) > 120 or any(not isinstance(tag, str) for tag in visible):
             raise ValueError("标签页内容无效，请重新加载。")
         selected = set(self.exclusion_set(payload.get("base", "")))
-        selected.update(self._resolve_tags(payload.get("add", [])))
+        selected.update(self._resolve_tags(payload.get("add", []), native=True))
         skipped = 0
         if "all" in payload:
             filters = payload["all"]
             if not isinstance(filters, dict) or any(
-                    key not in {"sort", "namespace", "initial", "q"} or not isinstance(value, str)
+                    key not in {"sort", "namespace", "initial", "q", "tag_site"} or not isinstance(value, str)
                     for key, value in filters.items()):
                 raise ValueError("全选条件无效，请重新筛选。")
             matches = self._matching_tags({key: [value] for key, value in filters.items()})
-            keep = self._resolve_tags(payload.get("keep", []))
+            keep = self._resolve_tags(payload.get("keep", []), native=True)
             for tag, *_ in matches:
                 if tag in keep:
                     skipped += 1
                 else:
                     selected.add(tag)
-        selected.difference_update(self._resolve_tags(payload.get("remove", [])))
+        selected.difference_update(self._resolve_tags(payload.get("remove", []), native=True))
         tags = tuple(sorted(selected))
         key = ""
         if not inline_exclusions(tags):
@@ -384,7 +406,7 @@ class Catalog:
         key = query.get("exclude_set", [""])[0]
         extra = selection.explicit_excluded_tags
         if key:
-            extra = sorted(self._resolve_tags(query["exclude_tag"]).difference(self.exclusion_set(key))) if query.get("exclude_tag") else ()
+            extra = sorted(self._resolve_tags(query["exclude_tag"], native=True).difference(self.exclusion_set(key))) if query.get("exclude_tag") else ()
         blocked = selection.excluded_tags
         scope = ""
         if not inline_exclusions(blocked):
@@ -417,7 +439,7 @@ class Catalog:
                 clauses.append("EXISTS (SELECT 1 FROM gid_tid AS gt WHERE gt.gid = g.gid AND gt.tid = ?)")
                 params.append(tid)
         if excluded_tags:
-            excluded_ids = [self.tag_ids[name] for name in excluded_tags]
+            excluded_ids = [self.tag_ids[name] for name in excluded_tags if name in self.tag_ids]
             # Probe the few tags on each gallery, not every excluded ID for each gallery.
             # Unary + keeps SQLite on the gid prefix of the (gid,tid) index.
             clauses.append("NOT EXISTS (SELECT 1 FROM gid_tid AS excluded WHERE excluded.gid=g.gid "
@@ -442,12 +464,12 @@ class Catalog:
         with self.connection() as db:
             return db.execute("SELECT COUNT(*) FROM gallery AS g WHERE " + where, params).fetchone()[0]
 
-    def selection(self, query, allow_empty=False, apply_blacklist=True):
+    def selection(self, query, allow_empty=False, apply_blacklist=True, native=False):
         tag_mode = query.get("tag_mode", ["and"])[0]
         if tag_mode not in {"and", "or"}:
             raise ValueError("标签匹配方式请选择 AND（全部满足）或 OR（任意满足）。")
-        tags = tuple(sorted(self._resolve_tags(query.get("tag", []))))
-        explicit = self._resolve_tags(query.get("exclude_tag", []))
+        tags = tuple(sorted(self._resolve_tags(query.get("tag", []), native=native)))
+        explicit = self._resolve_tags(query.get("exclude_tag", []), native=native)
         group = self.exclusion_set(query.get("exclude_set", [""])[0])
         explicit_excluded = tuple(sorted(explicit.union(group))) if explicit else group
         title = query.get("title", [""])[0].strip()
@@ -459,7 +481,7 @@ class Catalog:
         if raw_use_blacklist not in {"0", "1"}:
             raise ValueError("黑名单开关值不正确。")
         use_blacklist = apply_blacklist and raw_use_blacklist == "1"
-        blacklist = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags) if use_blacklist else ()
+        blacklist = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags or native and self.cross and tag in self.cross.tags) if use_blacklist else ()
         excluded = tuple(sorted(set(blacklist).union(explicit_excluded))) if blacklist else explicit_excluded
         conflict = sorted(set(tags).intersection(excluded))
         if conflict:
@@ -475,6 +497,8 @@ class Catalog:
         return SearchSelection(tags, excluded, explicit_excluded, blacklist, title, include_inactive, categories, use_blacklist, tag_mode, minimum)
 
     def preview_count(self, query):
+        if self.cross and dual_search.uses_cross(query):
+            return dual_search.search(self.cross, query, count_only=True)
         selection = self.selection(query)
         if not self.slots.acquire(timeout=2):
             raise TimeoutError("正在处理其他查询，请稍后重试。")
@@ -497,14 +521,14 @@ class Catalog:
                 if (isinstance(saved, dict) and isinstance(saved.get("show_prefix"), bool)
                         and isinstance(saved.get("hidden_namespaces"), list)):
                     return {"show_prefix": saved["show_prefix"], "hidden_namespaces": [
-                        key for key in self.translations.tag_namespaces if key in saved["hidden_namespaces"]
+                        key for key in self.namespaces() if key in saved["hidden_namespaces"]
                     ]}
             except ValueError:
                 pass
         return {"show_prefix": True, "hidden_namespaces": []}
 
     def preferences(self):
-        tags = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags)
+        tags = tuple(tag for tag in self.favorites.get_tag_blacklist() if tag in self.available_tags or self.cross and tag in self.cross.tags)
         return {"tag_blacklist": list(tags), "tag_labels": self.translations.labels(tags),
                 "tag_suggestions": self.tag_suggestion_preferences(),
                 "records_view": self.favorites.get_record_view(), "search_view": self.favorites.get_search_view()}
@@ -515,7 +539,7 @@ class Catalog:
             if set(payload) != {"tag_suggestions"} or not isinstance(settings, dict) or not isinstance(settings.get("show_prefix"), bool):
                 raise ValueError("请单独提交有效的标签候选设置。")
             hidden = settings.get("hidden_namespaces")
-            if not isinstance(hidden, list) or any(not isinstance(key, str) or key not in self.translations.tag_namespaces for key in hidden):
+            if not isinstance(hidden, list) or any(not isinstance(key, str) or key not in self.namespaces() for key in hidden):
                 raise ValueError("标签类别无效，请刷新页面后重试。")
             saved = {"show_prefix": settings["show_prefix"], "hidden_namespaces": list(dict.fromkeys(hidden))}
             with self.favorites.connection() as db:
@@ -529,7 +553,7 @@ class Catalog:
             values = list(self.exclusion_set(payload["exclude_set"])) + values
         if any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in values):
             raise ValueError("黑名单标签格式不正确。")
-        tags = tuple(sorted(self._resolve_tags(values)))
+        tags = tuple(sorted(self._resolve_tags(values, native=True)))
         if len(tags) > 200:
             raise ValueError("持久黑名单最多保存 200 项，本次临时排除不受影响。")
         self.favorites.set_tag_blacklist(tags)
@@ -537,7 +561,7 @@ class Catalog:
         return {"tag_blacklist": list(tags), "tag_labels": self.translations.labels(tags)}
 
     @staticmethod
-    def _record_summary(db, now, reader):
+    def _record_summary(db, now, reader, marks_table="collected.record_status"):
         # The seven-day counter can change even without a database write.
         if reader and reader.summary:
             start, expires, summary, saved = reader.summary
@@ -557,7 +581,7 @@ class Catalog:
             LEFT JOIN collected.favorites AS f ON f.gid=e.gid
             LEFT JOIN gallery AS g ON g.gid=e.gid
         """).fetchone()
-        marks = db.execute("""
+        marks = db.execute(f"""
             SELECT COUNT(*) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL) AS extra,
                    COUNT(*) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL AND g.gid IS NULL) AS missing,
                    MAX(r.state_updated_at) FILTER (WHERE f.gid IS NULL AND e.gid IS NULL) AS marked_at,
@@ -566,12 +590,16 @@ class Catalog:
                    COUNT(*) FILTER (WHERE r.state='reading') AS reading,
                    COUNT(*) FILTER (WHERE r.state='watched') AS watched,
                    COUNT(*) FILTER (WHERE r.state='ignored') AS ignored
-            FROM collected.record_status AS r
+            FROM {marks_table} AS r
             LEFT JOIN collected.favorites AS f ON f.gid=r.gid
             LEFT JOIN collected.collection_failures AS e ON e.gid=r.gid
             LEFT JOIN gallery AS g ON g.gid=r.gid
             WHERE r.state!='none' OR f.gid IS NOT NULL OR e.gid IS NOT NULL
         """).fetchone()
+        missing_native = 0
+        if marks_table == "live_marks":
+            missing_native = db.execute("""SELECT count(*) FROM live_marks r JOIN nh.works w ON w.id=-r.gid
+                WHERE r.gid<0 AND r.state!='none'""").fetchone()[0]
         week = 7 * 86400
         recent, oldest = db.execute(
             "SELECT COUNT(*),MIN(checked_at) FROM collected.favorites WHERE checked_at>=?", (now-week,)
@@ -586,7 +614,7 @@ class Catalog:
         states["none"] = total - sum(states.values())
         summary = {
             "total": total, "recent_7_days": recent, "last_checked_at": checked,
-            "missing_metadata": missing + failed_missing + marks["missing"],
+            "missing_metadata": missing + failed_missing + marks["missing"] - missing_native,
             "opened": marks["opened"], "states": states,
             "successful": saved + failed_only - failed, "failed": failed,
             "last_recorded_at": max((stamp for stamp in (success_at, failed_at, marks["marked_at"])
@@ -597,7 +625,7 @@ class Catalog:
         return summary, saved
 
     @staticmethod
-    def _favorite_page_ids(db, sort, limit, offset, saved):
+    def _favorite_page_ids(db, sort, limit, offset, saved, marks_table="collected.record_status"):
         # Counts surviving a failed refresh still belong in the ranked portion.
         direction = "DESC" if sort == "favorites_desc" else "ASC"
         ids = []
@@ -606,11 +634,11 @@ class Catalog:
                 f"SELECT gid FROM collected.favorites ORDER BY favorite_count {direction},gid DESC LIMIT ? OFFSET ?",
                 (limit, offset))]
         if len(ids) < limit:
-            ids.extend(row[0] for row in db.execute("""
+            ids.extend(row[0] for row in db.execute(f"""
                 SELECT e.gid FROM collected.collection_failures AS e
                 WHERE NOT EXISTS (SELECT 1 FROM collected.favorites AS f WHERE f.gid=e.gid)
                 UNION ALL
-                SELECT r.gid FROM collected.record_status AS r WHERE r.state!='none'
+                SELECT r.gid FROM {marks_table} AS r WHERE r.state!='none'
                     AND NOT EXISTS (SELECT 1 FROM collected.favorites AS f WHERE f.gid=r.gid)
                     AND NOT EXISTS (SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=r.gid)
                 ORDER BY gid DESC LIMIT ? OFFSET ?
@@ -620,9 +648,10 @@ class Catalog:
     def recorded(self, query, reader=None):
         """List one record per collected work, retaining failures and earlier successful counts."""
         started=time.monotonic()
+        use_cross = bool(self.cross and self.cross.state["ready"])
         selection=self.selection(
             {key:query[key] for key in ("tag","exclude_tag","exclude_set","category","tag_mode") if key in query},
-            allow_empty=True,apply_blacklist=False,
+            allow_empty=True,apply_blacklist=False,native=use_cross,
         )
         tags=selection.tags
         text=query.get("q",[""])[0].strip()
@@ -636,11 +665,13 @@ class Catalog:
         job_id=int(job_text) if job_text else None
         sort=query.get("sort",["favorites_desc"])[0]
         if len(text)>200:raise ValueError("搜索关键词最多 200 个字符。")
-        if source not in {"","exhentai.org","e-hentai.org"}:raise ValueError("请选择有效的采集来源。")
+        if source not in {"","exhentai.org","e-hentai.org","nhentai.net"}:raise ValueError("请选择有效的采集来源。")
         if age not in {"all","7d","30d","90d","older30"}:raise ValueError("请选择有效的记录时间范围。")
         if reading_state not in {"all","none","planned","reading","watched","ignored"}:raise ValueError("请选择有效的阅读状态。")
         if opened not in {"all","yes","no"}:raise ValueError("请选择有效的点开状态。")
         if collection not in {"all","success","failed"}:raise ValueError("请选择有效的采集状态。")
+        if (sort in {"nh_desc","nh_asc"} or source=="nhentai.net") and not use_cross:
+            raise ValueError("请先准备 N 站目录和跨站索引。")
         if sort not in RECORD_SORTS:raise ValueError("请选择有效的记录排序方式。")
         try:
             page=max(1,int(query.get("page",["1"])[0]))
@@ -649,12 +680,26 @@ class Catalog:
         if not self.slots.acquire(timeout=2):raise TimeoutError("正在处理其他查询，请稍后重试。")
         now=int(time.time())
         try:
-            with self.connection(reader) as db:
-                db.execute("BEGIN")
+            native_marks = False
+            if use_cross:
+                with self.favorites.connection() as prefs:
+                    native_marks = bool(prefs.execute("SELECT 1 FROM record_status WHERE gid<0 LIMIT 1").fetchone())
+            extended = use_cross and (native_marks or sort in ("nh_desc","nh_asc") or source=="nhentai.net"
+                                      or any(t not in self.tag_ids for t in (*tags,*selection.excluded_tags)))
+            if extended:
+                reader = None
+            context = self.cross.connection(temp=True) if extended else self.connection(reader)
+            with context as db:
+                if not extended:
+                    db.execute("BEGIN")
                 if reader:
                     reader.refresh(db)
-                summary, saved = self._record_summary(db, now, reader)
-                records_cte="""WITH recorded AS (
+                marks_table = "collected.record_status"
+                if native_marks:
+                    dual_search.prepare_marks(db)
+                    marks_table = "live_marks"
+                summary, saved = self._record_summary(db, now, reader, marks_table)
+                records_cte=f"""WITH recorded AS (
                     SELECT f.gid,f.favorite_count,f.checked_at,f.source AS last_success_source,f.collector_id,f.collector_name,
                            COALESCE(e.source,f.source) AS source,COALESCE(e.failed_at,f.checked_at) AS recorded_at,
                            CASE WHEN e.gid IS NULL THEN 'success' ELSE 'failed' END AS collection_status,
@@ -664,13 +709,20 @@ class Catalog:
                     SELECT e.gid,NULL,NULL,NULL,'','',e.source,e.failed_at,'failed',e.failed_at,e.error,e.attempts,e.job_id,e.token
                     FROM collected.collection_failures AS e WHERE NOT EXISTS(SELECT 1 FROM collected.favorites AS f WHERE f.gid=e.gid)
                     UNION ALL
-                    SELECT r.gid,NULL,NULL,NULL,'','','exhentai.org',r.state_updated_at,'marked',NULL,NULL,NULL,NULL,NULL
-                    FROM collected.record_status AS r WHERE r.state!='none'
+                    SELECT r.gid,NULL,NULL,NULL,'','',CASE WHEN r.gid<0 THEN 'nhentai.net' ELSE 'exhentai.org' END,
+                        r.state_updated_at,'marked',NULL,NULL,NULL,NULL,NULL
+                    FROM {marks_table} AS r WHERE r.state!='none'
                         AND NOT EXISTS(SELECT 1 FROM collected.favorites AS f WHERE f.gid=r.gid)
                         AND NOT EXISTS(SELECT 1 FROM collected.collection_failures AS e WHERE e.gid=r.gid)
                 ) """
-                joined=" FROM recorded AS f LEFT JOIN collected.record_status AS rs ON rs.gid=f.gid LEFT JOIN gallery AS g ON g.gid=f.gid "
-                where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,selection.tag_mode)
+                joined=f" FROM recorded AS f LEFT JOIN {marks_table} AS rs ON rs.gid=f.gid LEFT JOIN gallery AS g ON g.gid=f.gid "
+                if extended:
+                    joined += """ LEFT JOIN cx.links l ON l.gid=f.gid
+                        LEFT JOIN nh.nh_details nd ON nd.id=coalesce(l.nid,-f.gid) """
+                if extended and (tags or selection.categories or selection.excluded_tags):
+                    where,values=dual_search.record_filter(self,db,selection)
+                else:
+                    where,values=self.build_filter(db,tags,"",True,selection.categories,selection.excluded_tags,selection.tag_mode)
                 clauses=[where];params=list(values)
                 if text:
                     pattern="%"+like_literal(text)+"%"
@@ -680,7 +732,14 @@ class Catalog:
                     else:
                         clauses.append("(g.title LIKE ? ESCAPE '\\' OR g.title_jpn LIKE ? ESCAPE '\\')")
                         params.extend([pattern,pattern])
-                if source:clauses.append("f.source=?");params.append(source)
+                    if extended:
+                        clauses[-1] = "(" + clauses[-1] + " OR nd.id=? OR nd.english LIKE ? ESCAPE '\\' OR nd.japanese LIKE ? ESCAPE '\\')"
+                        params.extend([int(text) if text.isascii() and text.isdigit() and len(text)<=12 else None,pattern,pattern])
+                if source=="nhentai.net":
+                    clauses.append("(f.gid<0 OR l.nid IS NOT NULL)")
+                elif source:
+                    clauses.append("f.source=?")
+                    params.append(source)
                 if collection!="all":clauses.append("f.collection_status=?");params.append(collection)
                 if job_id is not None:clauses.append("f.job_id=?");params.append(job_id)
                 if age!="all":
@@ -711,7 +770,7 @@ class Catalog:
                     # Read the adjacent page in the same query. No background HTTP or cover downloads.
                     window = min(total-offset, limit * 2 if reader else limit)
                     if unfiltered and sort in ("favorites_desc","favorites_asc"):
-                        params = self._favorite_page_ids(db, sort, window, offset, saved)
+                        params = self._favorite_page_ids(db, sort, window, offset, saved, marks_table)
                         condition = " WHERE f.gid IN (" + ",".join("?" for _ in params) + ")"
                         offset = 0
                     sql = records_cte + f"""
@@ -738,7 +797,9 @@ class Catalog:
                     item.pop("token",None)
                     item["has_saved_count"]=item["favorite_count"] is not None
                     item["tags"]=[entry[0] for entry in db.execute("SELECT t.name FROM gid_tid AS gt JOIN tag AS t ON t.id=gt.tid WHERE gt.gid=? ORDER BY t.name",(item["gid"],))] if item["metadata_available"] else []
-                    item["source_url"]=gallery_url(item["source"],item["gid"],token)
+                    item["source_url"]=gallery_url(item["source"],item["gid"],token) if item["gid"]>0 else None
+                    if extended:
+                        dual_search.enrich(db,item)
                     items.append(item)
         finally:self.slots.release()
         return {
@@ -752,6 +813,8 @@ class Catalog:
 
     def collection_plan(self, query):
         library = query.get("scope", ["search"])[0] == "library"
+        if not library and dual_search.changes_scope(query):
+            raise ValueError("采集任务只接受 E/EX 目录条件，请清除跨站与收藏数筛选后再预估。")
         if library:
             # A saved full-library plan keeps its resolved blacklist, independently
             # of the search form and later blacklist edits.
@@ -777,6 +840,8 @@ class Catalog:
         return canonical, where, params
 
     def search(self, query):
+        if self.cross and dual_search.uses_cross(query):
+            return dual_search.search(self.cross, query)
         started = time.monotonic()
         selection = self.selection(query)
         sort = query.get("sort", ["newest"])[0]
@@ -842,6 +907,10 @@ class Server(ThreadingHTTPServer):
         self.network = NetworkSettings(project_root)
         self.nh_index = nh_catalog.NHIndex(project_root / "data", self.network)
         self.nh_collector = NHCollector(self.nh_index)
+        self.cross = catalog.cross = CrossIndex(catalog, self.nh_index)
+        self.nh_covers = CoverCache(project_root/"data"/"nh-covers",project_root/"data"/"nh-covers.sqlite3",
+                                    downloader=lambda url: download_public_cover(url, network=self.network),
+                                    normalize=normalize_nh_cover)
         self.release_history = ReleaseHistory(network=self.network)
         self.catalog_gate = threading.RLock()
         self.record_reader = RecordReader()
@@ -860,7 +929,7 @@ class Server(ThreadingHTTPServer):
         self.publisher = None
         self.publish_error = ""
         try:
-            self.publisher = configured_publisher(project_root, store, busy)
+            self.publisher = configured_publisher(project_root, store, busy, self.cross)
         except (OSError, KeyError, ValueError, ImportError, sqlite3.Error):
             self.publish_error = "发布服务未启动，请检查签名凭据、依赖、监听端口和目录权限。"
         def sync_busy():
@@ -869,14 +938,17 @@ class Server(ThreadingHTTPServer):
 
         self.cloud_sync = Subscription(store, self.catalog_gate, sync_busy, self.network,
                                        start=not self.publisher and not self.publish_error
-                                       and os.getenv("EXCATALOG_NO_BACKGROUND_SYNC") != "1")
+                                       and os.getenv("EXCATALOG_NO_BACKGROUND_SYNC") != "1", index=self.nh_index)
         self.maintenance.sync_running = lambda: bool(
             self.cloud_sync.state["running"] or (self.publisher and self.publisher.running))
         self.catalog_schedule_check = 0
 
     def service_actions(self):
         if not self.maintenance.stopping and not self.maintenance.state.get("busy"):
-            self.nh_collector.tick()
+            n_sync = self.cloud_sync.state["running"] and self.cloud_sync.config["nh_enabled"]
+            if not n_sync and not (self.publisher and self.publisher.running):
+                self.nh_collector.tick()
+                self.cross.tick()
         if time.monotonic() >= self.catalog_schedule_check:
             self.catalog_schedule_check = time.monotonic() + 30
             try:
@@ -913,8 +985,13 @@ class Server(ThreadingHTTPServer):
             restoring_nh = self.maintenance.state.get("kind") == "restore" and any(
                 item["name"] == "nh-catalog.sqlite3"
                 for item in (self.maintenance.engine.prepared_restore() or {}).get("files", []))
-            if restoring_nh and (self.nh_index.collecting or self.nh_index.state["busy"] or self.nh_collector.scheduled):
+            if restoring_nh and (self.nh_index.collecting or self.nh_index.state["busy"] or self.nh_collector.scheduled
+                                 or self.nh_index.verifying or self.nh_index.syncing):
                 raise ValueError("请先暂停 N 站采集、关闭定时采集并等待目录任务结束。")
+            if self.cross.state["busy"]:
+                self.cross.stop()
+                self.cross.thread.join()
+            self.cross.release_reader()
             self.record_reader.close()  # Release both files before Windows replaces them.
             self.collector.pause(cause="资料库维护，采集暂停")
             thread=self.collector.thread
@@ -929,12 +1006,16 @@ class Server(ThreadingHTTPServer):
                         self.nh_index.refresh()
                         self.nh_index.state.update(phase="idle", message="", done=0, months=0)
                         self.nh_collector.api_key = ""
+                        self.nh_collector.verification = {}
+                        self.cross.reload(self.catalog)
 
     def reload_catalog(self):
         self.record_reader.close()
         catalog=Catalog(self.catalog.path)
         self.catalog.count.cache_clear()
         self.catalog=catalog
+        catalog.cross = self.cross
+        self.cross.reload(catalog)
         self.collector.catalog=catalog
         self.collector.store=catalog.favorites
         self.collector.preview_data=None
@@ -951,6 +1032,7 @@ class Server(ThreadingHTTPServer):
             if not translations.status()["available"]:
                 raise ValueError("新版词库无法载入，原词库已保留。")
             self.catalog.translations = translations
+            self.cross.orders = None
             with self.collector.lock:
                 self.collector.preview_data = None
 
@@ -963,6 +1045,8 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self.shutdown,daemon=True).start()
 
     def server_close(self):
+        if hasattr(self, "cross"):
+            self.cross.close()
         if hasattr(self, "nh_collector"):
             self.nh_collector.close()
         if hasattr(self, "nh_index"):
@@ -1058,11 +1142,37 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path == "/api/release-history":
                 self.reply(self.server.release_history.info())
             elif request.path == "/api/maintenance":
-                self.reply({**self.server.maintenance.status(), "cover_cache": self.server.cover_cache.stats()})
+                self.reply({**self.server.maintenance.status(), "cover_cache": self.server.cover_cache.stats(),
+                            "nh_cover_cache": {**self.server.nh_covers.stats(), "public_host":"nhentai.net"}})
             elif request.path == "/api/nh/status":
                 self.reply(self.server.nh_index.status())
             elif request.path == "/api/nh/collector":
                 self.reply(self.server.nh_collector.status())
+            elif request.path == "/api/cross/status":
+                with self.server.catalog_gate:
+                    self.reply(insights.quality(self.server.cross))
+            elif request.path in ("/api/cross/matches", "/api/trend", "/api/ranking"):
+                with self.server.catalog_gate:
+                    method = {"/api/cross/matches": insights.matches, "/api/trend": insights.trend,
+                              "/api/ranking": insights.ranking}[request.path]
+                    self.reply(method(self.server.cross, query))
+            elif match := re.fullmatch(r"/api/nh/cover/([1-9][0-9]{0,11})(/status)?", request.path):
+                try:
+                    with self.server.nh_index.lock:
+                        uri = self.server.nh_index.path.as_uri()+"?mode=ro"
+                        with closing(sqlite3.connect(uri, uri=True)) as db:
+                            row = db.execute("SELECT path FROM nh_covers WHERE id=?", (int(match[1]),)).fetchone()
+                    if not row:
+                        raise ValueError()
+                    if match[2]:
+                        self.reply(self.server.nh_covers.info(row[0]))
+                    else:
+                        self.reply_file(*self.server.nh_covers.get(row[0]))
+                except (ValueError, sqlite3.Error, CoverUnavailable):
+                    if match[2]:
+                        self.reply({"status":"unavailable","retry_after":0,"blocked":False})
+                    else:
+                        self.reply_file(STATIC_ROOT / "cover-placeholder.svg", "image/svg+xml", "no-store")
             elif match := re.fullmatch(r"/api/cover/(\d{1,18})/status", request.path):
                 try:
                     with self.server.catalog_gate:
@@ -1083,14 +1193,17 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.catalog_gate:
                     if request.path == "/api/status":
                         self.reply({**self.server.catalog.status(),"action_token":self.server.action_token,
-                                    "nh_catalog":self.server.nh_index.status()})
+                                    "nh_catalog":self.server.nh_index.status(), "cross": self.server.cross.status()})
                     elif request.path == "/api/collector":
                         self.reply(public_collector_result(self.server.collector.status()))
                     elif request.path == "/api/preferences":
                         self.reply({**self.server.catalog.preferences(),
                                     "title_links": nh_catalog.preferences(self.server.catalog.favorites)})
                     elif request.path == "/api/tags":
-                        self.reply(self.server.catalog.suggest(query.get("q", [""])[0], query.get("hide_namespace", ())))
+                        site = query.get("site", ["ex"])[0]
+                        term, hide = query.get("q", [""])[0], query.get("hide_namespace", ())
+                        self.reply(self.server.catalog.suggest(term, hide) if site == "ex"
+                                   else dual_search.suggest(self.server.cross,term,hide,site))
                     elif request.path == "/api/tags/browse":
                         self.reply(self.server.catalog.browse_tags(query))
                     elif request.path == "/api/tag-labels":
@@ -1101,7 +1214,16 @@ class Handler(BaseHTTPRequestHandler):
                         catalog = self.server.catalog
                         result = (catalog.search(query) if request.path == "/api/search"
                                   else catalog.recorded(query, self.server.record_reader))
-                        self.server.nh_index.resolve(result["items"], catalog.favorites)
+                        if self.server.cross.state["ready"]:
+                            if "site" not in result and not any("match_mode" in i for i in result["items"]):
+                                with self.server.cross.connection() as db:
+                                    for item in result["items"]:
+                                        dual_search.enrich(db, item)
+                            result["tag_labels"].update(dual_search.labels(catalog, [
+                                tag for i in result["items"] for tag in i["tags"]]))
+                        else:
+                            self.server.nh_index.resolve(result["items"], catalog.favorites)
+                        result["cross"] = self.server.cross.status()
                         result["nh_catalog"] = self.server.nh_index.status()
                         self.reply(result)
                     else:self.reply({"error":"接口不存在。"},status=404)
@@ -1131,6 +1253,10 @@ class Handler(BaseHTTPRequestHandler):
                 files["/changelog/"] = ("changelog.html", "text/html")
                 files["/changelog.css"] = ("changelog.css", "text/css")
                 files["/shelf.js"] = ("shelf.js", "text/javascript")
+                for page in ("ranking","trends","matches"):
+                    files["/"+page] = files["/"+page+"/"] = ("insights.html","text/html")
+                for name in ("trends.js","insights.js","dual.css","insights.css"):
+                    files["/"+name] = (name, "text/javascript" if name.endswith(".js") else "text/css")
                 files["/shelf.css"] = ("shelf.css", "text/css")
                 files["/icons.svg"] = ("icons.svg", "image/svg+xml")
                 files["/workspace.css"] = ("workspace.css", "text/css")
@@ -1191,7 +1317,27 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path == "/api/nh/collector":
+            if self.path == "/api/cross/index":
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                        raise ValueError("请等待资料库维护完成。")
+                    if payload == {"action":"cancel"}:
+                        result = self.server.cross.stop()
+                    elif payload in ({"action":"update"}, {"action":"rebuild"}):
+                        result = self.server.cross.start(rebuild=payload["action"]=="rebuild")
+                    else:
+                        raise ValueError("请选择有效的索引操作。")
+            elif self.path == "/api/nh/thumbnail":
+                if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                    raise ValueError("请等待资料库维护完成。")
+                if set(payload)!={"id"} or type(payload["id"]) is not int:
+                    raise ValueError("请提供有效的 N 站作品编号。")
+                result = self.server.nh_collector.verify(payload["id"])
+            elif self.path == "/api/nh/collector" and payload == {"action":"verify"}:
+                if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                    raise ValueError("请等待资料库维护完成。")
+                result = self.server.nh_collector.verify()
+            elif self.path == "/api/nh/collector":
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:
                         raise ValueError("服务正在停止，请重新启动后再操作。")
@@ -1218,9 +1364,22 @@ class Handler(BaseHTTPRequestHandler):
                         if not index.status()["available"]:
                             raise ValueError("请先下载 N 站目录。")
                         result = nh_catalog.bind(self.server.catalog, payload)
+                        self.server.cross.override_changed()
+                        self.server.record_reader.close()
+                        cross = self.server.cross
+                        if cross.state["ready"] and not cross.state["busy"]:
+                            with cross.connection() as db:
+                                summary = dual_search.enrich(db,{"gid":result["gid"]})
+                                result["summary"] = {"nid":summary["nid"],"favorites":summary["nh_favorites"]}
+                                if result["id"] and not summary["nid"]:
+                                    result["notice"] = "已保存绑定。当前目录未收录此编号，暂时仅用于直达。"
+                        else:
+                            result["notice"] = "已保存选择，索引更新后将应用到搜索结果。"
                     elif payload:
                         raise ValueError("目录操作不接受额外参数。")
                     else:
+                        if self.path == "/api/nh/update" and self.server.cross.state["busy"]:
+                            raise ValueError("跨站索引正在更新，请稍后再试或先取消索引任务。")
                         result = index.start() if self.path == "/api/nh/update" else index.stop()
             elif self.path == "/api/tags/exclusions":
                 with self.server.catalog_gate:
@@ -1231,6 +1390,9 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.maintenance.stopping:
                     raise ValueError("服务正在停止，请重新启动后再操作。")
                 result = self.server.cover_cache.retry_failed()
+                native = self.server.nh_covers.retry_failed(throttle=False)
+                for key in ("cleared","waiting"):
+                    result[key] += native[key]
             elif self.path == "/api/network/settings":
                 with self.server.catalog_gate, self.server.collector.lock:
                     collector = self.server.collector
@@ -1238,7 +1400,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("服务正在停止，请重新启动后再操作。")
                     if collector.thread and collector.thread.is_alive():
                         raise ValueError("请先暂停采集，等待当前请求结束后再修改代理设置。")
-                    if self.server.nh_index.collecting:
+                    if self.server.nh_index.collecting or self.server.nh_index.verifying:
                         raise ValueError("请先暂停 N 站采集，等待当前请求结束后再修改代理设置。")
                     result = self.server.network.save(payload)
                     collector.verified = False
@@ -1247,6 +1409,8 @@ class Handler(BaseHTTPRequestHandler):
                     collector.verification_unavailable.clear()
                     collector.verification_issues.clear()
                     self.server.cover_cache.retry_failed(throttle=False)
+                    self.server.nh_covers.retry_failed(throttle=False)
+                    self.server.nh_collector.verification = {}
             elif self.path == "/api/network/test":
                 if set(payload) not in ({"settings", "target"}, {"settings", "target", "cover_url"}) or "cover_url" in payload and payload["target"] != "cover":
                     raise ValueError("连接测试参数不正确。")
@@ -1368,13 +1532,16 @@ class Handler(BaseHTTPRequestHandler):
                     if self.server.maintenance.stopping:
                         raise ValueError("服务正在停止，请重新启动后再操作。")
                     gid = payload.get("gid")
-                    if type(gid) is not int or not 0 < gid < 2**63:
+                    if self.server.cross.state["ready"]:
+                        result = dual_search.mark(self.server.cross,[gid],payload.get("state"),search=True)
+                    elif type(gid) is not int or not 0 < gid < 2**63:
                         raise ValueError("作品 ID 不正确。")
-                    catalog = self.server.catalog
-                    with catalog.connection() as db:
-                        if not db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone():
-                            raise ValueError("作品已不在目录中，请重新搜索。")
-                    result = catalog.favorites.set_reading_state([gid], payload.get("state"), from_catalog=True)
+                    else:
+                        catalog = self.server.catalog
+                        with catalog.connection() as db:
+                            if not db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone():
+                                raise ValueError("作品已不在目录中，请重新搜索。")
+                        result = catalog.favorites.set_reading_state([gid], payload.get("state"), from_catalog=True)
             elif self.path == "/api/search/view":
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:raise ValueError("服务正在停止，请重新启动后再操作。")
@@ -1387,9 +1554,12 @@ class Handler(BaseHTTPRequestHandler):
                     if self.path.endswith("/opened"):
                         gid=payload.get("gid")
                         if isinstance(gid,bool) or not isinstance(gid,int):raise ValueError("作品 ID 不正确。")
-                        result=self.server.catalog.favorites.mark_opened(gid)
+                        result = (dual_search.mark(self.server.cross,[gid],None,opened=True)
+                                  if self.server.cross.state["ready"] else self.server.catalog.favorites.mark_opened(gid))
                     elif self.path.endswith("/state"):
-                        result=self.server.catalog.favorites.set_reading_state(payload.get("gids"),payload.get("state"))
+                        result = (dual_search.mark(self.server.cross,payload.get("gids"),payload.get("state"))
+                                  if self.server.cross.state["ready"] else
+                                  self.server.catalog.favorites.set_reading_state(payload.get("gids"),payload.get("state")))
                     elif self.path == "/api/records/view":
                         if set(payload) != {"view"}:
                             raise ValueError("请只提交记录页显示方式。")

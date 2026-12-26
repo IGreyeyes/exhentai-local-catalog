@@ -234,6 +234,10 @@
     ui("backup-catalog-size").textContent=`（约 ${size(state.catalog_size)}）`;
     ui("backup-automatic").checked=Boolean(state.settings.backup_on_completion);
     const covers=state.cover_cache||{};
+    if(state.nh_cover_cache){
+      const n=state.nh_cover_cache;
+      ui("nh-cache-info").textContent="N 站独立缓存 · 已保存 "+number(n.cached)+" 张 · "+size(n.size_bytes)+" · 失败 "+number(n.failed)+" 张";
+    }
     ui("cover-cache-count").textContent=number(covers.cached);ui("cover-cache-size").textContent=size(covers.size_bytes);ui("cover-cache-failed").textContent=number(covers.failed);ui("cover-cache-path").textContent=covers.directory||"—";
     const nextKey=JSON.stringify(state.backups);
     if(backupsKey!==nextKey){

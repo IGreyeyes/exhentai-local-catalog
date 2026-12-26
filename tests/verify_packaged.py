@@ -116,7 +116,8 @@ def verify(program_directory=None):
             if b"test-packaged-proxy-password" in encrypted or b"test-packaged-proxy-user" in encrypted:
                 raise AssertionError("Packaged proxy preferences were not encrypted")
             for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js",
-                          "tags.js", "tags.css", "nh-collector", "nh-collector.css", "nh-collector.js"):
+                          "tags.js", "tags.css", "nh-collector", "nh-collector.css", "nh-collector.js",
+                          "matches", "ranking", "trends", "trends.js", "insights.js", "dual.css", "insights.css"):
                 with opener.open(base + "/" + asset, timeout=10) as response:
                     if response.status != 200 or not response.read():
                         raise AssertionError(f"Packaged asset missing: {asset}")

@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import hashlib
+import re
 import os
 import secrets
 import sqlite3
@@ -59,6 +60,22 @@ def detect_image(data):
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp", "webp"
     raise CoverUnavailable("远程响应不是支持的缩略图格式。")
+
+
+def nh_thumbnail(path):
+    """Accept only a native thumbnail path, never an arbitrary remote URL."""
+    if not isinstance(path, str):
+        return None
+    match = re.fullmatch(r"(?:https://t[1-4]?\.nhentai\.net)?/?(galleries/([0-9]{1,18})/(?:thumb|cover)\.(?:jpg|png|webp|gif))", path)
+    if match:
+        return f"https://t{1 + int(match[2])%4}.nhentai.net/{match[1]}"
+
+
+def normalize_nh_cover(value):
+    url = nh_thumbnail(value)
+    if not url:
+        raise CoverUnavailable("这部作品暂无 N 站缩略图。")
+    return url
 
 
 class PublicCoverRedirect(HTTPRedirectHandler):
@@ -114,7 +131,9 @@ def download_public_cover(url, opener=None, network=None):
 
 
 class CoverCache:
-    def __init__(self, root, index_path=None, downloader=download_public_cover, interval=0.25, concurrency=3):
+    def __init__(self, root, index_path=None, downloader=download_public_cover, interval=0.25, concurrency=3,
+                 normalize=normalize_cover_url):
+        self.normalize = normalize
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.index_path = Path(index_path or self.root.with_name("covers.sqlite3")).resolve()
@@ -189,7 +208,7 @@ class CoverCache:
             self.next_request_at = time.monotonic() + self.interval
 
     def get(self, source):
-        url = normalize_cover_url(source)
+        url = self.normalize(source)
         key = self.key(url)
         lock = self.stripes[int(key[:2], 16) % len(self.stripes)]
         with lock:
@@ -255,7 +274,7 @@ class CoverCache:
         return {"cleared": cleared, "waiting": waiting}
 
     def info(self, source):
-        key = self.key(normalize_cover_url(source))
+        key = self.key(self.normalize(source))
         with self.connection() as db:
             row = db.execute("SELECT status,checked_at,retry_seconds,retry_blocked FROM covers WHERE source_hash=?", (key,)).fetchone()
         if row is None:
@@ -268,7 +287,7 @@ class CoverCache:
             rows = db.execute("SELECT source_url FROM covers WHERE status='failed' ORDER BY checked_at DESC LIMIT 10").fetchall()
         for row in rows:
             try:
-                return normalize_cover_url(row[0])
+                return self.normalize(row[0])
             except (CoverUnavailable, ValueError):
                 continue
         return None

@@ -41,7 +41,7 @@
     const summary = c.last ? "历史文件至 " + c.last : "尚未导入历史目录";
     $("archive-summary").textContent = c.total
       ? summary + " · 使用 N 站 API 单独采集，不改变 E/EX 记录。"
-      : "建议先从 GitHub 导入月度目录，预留 2 GB 空间。仅采集作品信息和收藏数。";
+      : "建议先从 GitHub 导入月度目录，为目录和索引预留数 GB 空间。仅采集作品信息和收藏数。";
     $("archive-label").textContent = c.busy ? "正在导入…" : c.last ? "更新历史目录" : "导入历史目录";
     $("archive").disabled = pending || c.busy || state.busy;
     $("cancel-archive").hidden = !c.busy;
@@ -67,6 +67,7 @@
     showHint();
     $("job").hidden = !job;
     if (!job) return;
+    $("nh-run-rate").textContent = window.shelf.rate(job,job.requests);
     const dates = job.kind === "dates";
     const page = dates ? job.completed : job.next_page - 1;
     $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + labels[job.kind] + (job.automatic ? " · 定时" : "");
@@ -114,7 +115,10 @@
       $("interval").value = s.interval;
       $("batch").value = s.batch;
     }
-    $("options").disabled = pending || s.busy || s.catalog.busy || !!s.error;
+    $("options").disabled = pending || s.busy || s.catalog.busy || !!s.error || s.verifying || s.catalog.syncing;
+    if (s.verification?.message && !$("verify-note").textContent) {
+      note("verify-note",s.verification.message,s.verification.ok?"ok":"error");
+    }
     $("key-status").textContent = s.has_key ? "已载入，留空沿用" : "";
     $("key").placeholder = s.has_key ? "留空沿用当前密钥" : "可留空尝试匿名访问";
     $("clear-key").hidden = !s.has_key;
@@ -174,7 +178,7 @@
   }
   async function send(area, working, data, url=endpoint) {
     if (pending) return;
-    if (dirty && (["start","resume"].includes(data.action) || data.enabled)) {
+    if (dirty && (["start","resume","verify"].includes(data.action) || data.enabled)) {
       note(area,"访问设置有改动，请先保存设置。","unknown");
       return;
     }
@@ -185,7 +189,7 @@
     note(area,working);
     let result, response;
     try {
-      response = await fetch(url, {method:"POST", signal:AbortSignal.timeout(15000),
+      response = await fetch(url, {method:"POST", signal:AbortSignal.timeout(data.action==="verify"?28000:15000),
         headers:{"Content-Type":"application/json","X-Catalog-Token":token}, body:JSON.stringify(data)});
       result = await response.json();
     } catch {
@@ -199,7 +203,11 @@
       render(state);
     } else if (result) {
       if (url === endpoint) {
-        if (data.action === "configure") {
+        if (data.action === "verify") {
+          const v = result.verification;
+          note(area,v?.message || "结果暂时无法确认，请重新验证。",v?.ok?"ok":"error");
+        } else if (data.action === "configure") {
+          if (data.clear_key || data.key) note("verify-note");
           dirty = false;
           $("key").value = "";
           note(area, data.clear_key ? "已清除密钥并保存设置。" : "访问设置已保存。" +
@@ -246,6 +254,7 @@
       batch:$("batch").valueAsNumber, key:clear?"":$("key").value.trim(), clear_key:clear});
   }
   $("settings").onsubmit = e => { e.preventDefault(); save(false); };
+  $("verify-access").onclick = () => send("verify-note","正在验证作品列表权限…",{action:"verify"});
   $("clear-key").onclick = () => save(true);
   document.addEventListener("visibilitychange",()=>{if (!document.hidden) poll()});
   poll();

@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from covers import retry_delay
+from covers import nh_thumbnail, retry_delay
 import nh_api
 from nh_api import SourceError
 from nh_catalog import metadata, normalize, prepare_tables, title_indexes
@@ -56,6 +56,8 @@ class NHCollector:
         self.job = None
         self.control = {}
         self.error = ""
+        self.run_start = self.elapsed = 0
+        self.verification = {}
 
     def _load(self):
         # A successful archive update or restore replaces both the file and its summary.
@@ -85,7 +87,7 @@ class NHCollector:
             raise ValueError(self.error)
         if self.closed or self.index.closed:
             raise ValueError("服务正在关闭。")
-        if self.index.collecting or self.index.state["busy"]:
+        if self.index.collecting or self.index.state["busy"] or self.index.verifying or self.index.syncing:
             raise ValueError("N 站任务正在运行，请等任务结束或先暂停。")
         if not self.index.info["available"] and self.index.path.exists():
             raise ValueError("N 站目录损坏，请先重新下载或从完整备份恢复。")
@@ -108,6 +110,21 @@ class NHCollector:
         with self.lock:
             self._load()
             job = {k: v for k, v in self.job.items() if k != "last_ids"} if self.job else None
+            if job:
+                elapsed = self._elapsed() if self.index.collecting else job.get("active_seconds", 0)
+                scanned = job["scanned"]-job.get("before_meter",0)
+                completed = job["completed"]-job.get("before_pages",0)
+                job["requests"] = job.get("requests", 0)
+                job["per_hour"] = round(scanned * 3600 / elapsed) if elapsed >= 1 and scanned else None
+                remaining = None
+                if job["kind"] == "dates":
+                    remaining = self.index.info.get("missing_dates")
+                elif job["kind"] == "history" and job["pages"]:
+                    remaining = max(0, job["pages"] - job["next_page"] + 1)
+                    if job["batch"]:
+                        remaining = min(remaining, job["batch"] - job["completed"])
+                job["eta"] = (round(elapsed / completed * remaining)
+                              if self.index.collecting and remaining is not None and elapsed >= 1 and completed else None)
             recent = []
             if self.index.info.get("known"):
                 with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True)) as db:
@@ -115,6 +132,7 @@ class NHCollector:
                         """SELECT id,coalesce(nullif(english,''),japanese),favorites FROM nh_details
                            WHERE checked_at IS NOT NULL ORDER BY checked_at DESC,id DESC LIMIT 5""")]
             return {"catalog": self.index.status(), "busy": self.index.collecting,
+                    "verifying": self.index.verifying, "verification": self.verification,
                     "job": job, "recent": recent, "error": self.error,
                     "interval": self.control.get("interval", DEFAULT_INTERVAL),
                     "batch": self.control.get("batch", DEFAULT_BATCH),
@@ -122,6 +140,76 @@ class NHCollector:
                     "has_key": bool(self.api_key), "scheduled": self.scheduled,
                     "last": self.control.get("last", {}), "due": self._due(),
                     "wait_until": max(self.wait_until, self.control.get("cooldown", 0))}
+
+    def _elapsed(self):
+        return round(self.elapsed + max(0, time.monotonic() - self.run_start), 3)
+
+    def verify(self, nid=None):
+        """One explicit list check or a single missing thumbnail, never a batch."""
+        with self.lock:
+            self._ready()
+            if nid is not None:
+                if not nh_api.integer(nid,1,999999999999) or not self.index.info.get("total"):
+                    raise ValueError("请选择已收录的 N 站作品。")
+                with closing(sqlite3.connect(self.index.path)) as db:
+                    if not db.execute("SELECT 1 FROM works WHERE id=?", (nid,)).fetchone():
+                        raise ValueError("该作品已不在 N 站目录中，请刷新后再试。")
+                    if db.execute("SELECT 1 FROM nh_covers WHERE id=?", (nid,)).fetchone():
+                        return {"ok":True}
+            if self.control.get("cooldown", 0) > time.time():
+                raise ValueError("当前仍在限流等待期，请稍后再试。")
+            if self.last_request and time.monotonic() < self.last_request + self.control.get("interval", DEFAULT_INTERVAL):
+                raise ValueError("距上次请求太近，请等到请求间隔结束后再试。")
+            self.index.verifying = True
+            if nid is None:
+                self.verification = {}
+            self.last_request = time.monotonic()
+            key = self.api_key
+        try:
+            if nid is not None:
+                data = nh_api.fetch(f"galleries/{nid}",key,self.index.network)
+                thumb = data.get("thumbnail") if isinstance(data,dict) and data.get("id")==nid else None
+                url = nh_thumbnail(thumb.get("path")) if isinstance(thumb,dict) else None
+                if not url:
+                    raise ValueError("源站未提供这部作品的有效缩略图地址。")
+                with self.lock:
+                    if self.closed or self.index.closed:
+                        raise ValueError("服务已停止，封面地址未保存。")
+                    with closing(sqlite3.connect(self.index.path)) as db,db:
+                        db.execute("INSERT OR REPLACE INTO nh_covers VALUES(?,?)",(nid,url))
+                return {"ok":True}
+            data = nh_api.fetch(f"galleries?page=1&per_page={nh_api.PAGE_SIZE}", key, self.index.network)
+            nh_api.listing(data, 1)
+            ok, message = True, ("已使用当前 API Key 访问作品列表。" if key else "匿名访问作品列表成功。")
+        except HTTPError as error:
+            ok = False
+            code = error.code
+            delay = retry_delay(error.headers.get("Retry-After") if error.headers else None, 60)
+            error.close()
+            if code == 429:
+                with self.lock:
+                    if not self.closed:
+                        self.control["cooldown"] = int(time.time()+delay)+1
+                        if self.index.info.get("has_details"):
+                            self._persist(control=self.control)
+                message = "N 站限流，请在等待结束后重试。"
+            elif code in (401, 403):
+                message = f"访问被拒绝（HTTP {code}），请检查 API Key 和列表访问权限。"
+            else:
+                message = f"访问失败（HTTP {code}），请检查接口和网络设置。"
+        except SourceError:
+            ok, message = False, "返回内容无效，请检查接口格式或代理设置。"
+        except (OSError, HTTPException):
+            ok, message = False, "验证连接失败，请检查网络和代理后重试。"
+        finally:
+            with self.lock:
+                self.index.verifying = False
+        with self.lock:
+            if nid is not None:
+                raise ValueError(message)
+            if not self.closed and key == self.api_key:
+                self.verification = dict(ok=ok, message=message, at=int(time.time()))
+            return self.status()
 
     def _persist(self, job=None, control=None):
         with closing(sqlite3.connect(self.index.path)) as db, db:
@@ -151,6 +239,7 @@ class NHCollector:
             self._persist(control={**self.control, "interval": interval, "batch": batch})
             if clear or key:
                 self.api_key = key
+                self.verification = {}
             return self.status()
 
     def schedule(self, enabled):
@@ -169,7 +258,8 @@ class NHCollector:
     def tick(self):
         """Only an explicit user action arms the timer for this service lifetime."""
         with self.lock:
-            if (not self.scheduled or self.closed or self.index.collecting or self.index.state["busy"]):
+            if (not self.scheduled or self.closed or self.index.collecting or self.index.state["busy"]
+                    or self.index.verifying or self.index.syncing):
                 return
             self._load()
             now = time.time()
@@ -192,6 +282,9 @@ class NHCollector:
                 if not resumable:
                     raise ValueError("没有可继续的 N 站任务。")
                 job = {**self.job, "phase": "running", "message": "正在从断点继续…"}
+                if "active_seconds" not in job:
+                    # v1.6 checkpoints lack timing data. Only time new work.
+                    job.update(before_meter=job["scanned"], before_pages=job["completed"])
             else:
                 if not isinstance(kind, str) or kind not in MODES:
                     raise ValueError("请选择有效的 N 站采集任务。")
@@ -205,6 +298,8 @@ class NHCollector:
             if not self.index.info.get("has_details"):
                 self._prepare()
             self._persist(job=job)
+            self.elapsed = job.get("active_seconds", 0)
+            self.run_start = time.monotonic()
             self.index.collecting = True
             self.cancel.clear()
             self.thread = threading.Thread(target=self._run, daemon=True, name="nh-collector")
@@ -236,7 +331,7 @@ class NHCollector:
             # An outstanding HTTP response may outlive the server's library lock.
             # Save here and never write from a late worker after this point.
             if self.index.collecting:
-                self.job.update(phase="paused", message="服务已停止，请核对访问设置后继续。")
+                self.job.update(phase="paused", active_seconds=self._elapsed(), message="服务已停止，请核对访问设置后继续。")
                 try:
                     self._persist(job=self.job)
                 except sqlite3.Error:
@@ -267,6 +362,9 @@ class NHCollector:
                     raise Paused()
             self._progress(label)
             self.last_request = time.monotonic()
+            with self.lock:
+                self._check()
+                self.job["requests"] = self.job.get("requests", 0) + 1
             try:
                 data = nh_api.fetch(path, self.api_key, self.index.network)
                 self._check()
@@ -321,7 +419,15 @@ class NHCollector:
 
     def _detail(self, nid):
         data = self._request(f"galleries/{nid}", f"正在核对作品 {nid} 的上传时间…", detail=True)
-        return nh_api.detail(data, nid) if data is not None else None
+        if data is None:
+            return None
+        detail = nh_api.detail(data, nid)
+        thumb = data.get("thumbnail")
+        if isinstance(thumb, dict) and (url := nh_thumbnail(thumb.get("path"))):
+            with self.lock, closing(sqlite3.connect(self.index.path)) as db, db:
+                self._check()
+                db.execute("INSERT OR REPLACE INTO nh_covers VALUES(?,?)", (nid, url))
+        return detail
 
     def _page(self, db):
         job = self.job
@@ -397,7 +503,13 @@ class NHCollector:
         self._progress(f"正在保存第 {page} 页…")
         with self.lock, db:
             self._check()
-            db.executemany("INSERT OR REPLACE INTO works VALUES(?,?,?,?,?,?,?,?)", works)
+            db.executemany("""INSERT INTO works VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,jp=excluded.jp,pages=excluded.pages,lang=excluded.lang,
+                artist=excluded.artist,circle=excluded.circle WHERE
+                (title,jp,pages,lang,artist,circle) IS NOT
+                (excluded.title,excluded.jp,excluded.pages,excluded.lang,excluded.artist,excluded.circle)""", works)
+            db.executemany("INSERT OR REPLACE INTO nh_covers VALUES(?,?)",
+                           ((r["id"], url) for r in rows if (url := nh_thumbnail(r.get("thumbnail")))))
             db.executemany("""INSERT INTO nh_details VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 english=excluded.english, japanese=excluded.japanese, tags=excluded.tags,
                 uploaded=excluded.uploaded, favorites=coalesce(excluded.favorites,nh_details.favorites),
@@ -461,14 +573,18 @@ class NHCollector:
             save(db, "control", control)
         else:
             progress["message"] = "本页已保存，等待下一次请求。" if kind != "dates" else "上传时间已保存，等待下一次请求。"
+        progress["active_seconds"] = self._elapsed()
         save(db, "job", progress)
         db.commit()
         self.job = progress
         self.control = control
         self.index.info.update(changes)
+        self.index.revision += 1
         if done:
             self.index.collecting = False
             self.wait_until = 0
+        if done or progress["completed"] % 20 == 0:
+            self.index.on_change()
         return done
 
     def _run(self):
@@ -494,9 +610,10 @@ class NHCollector:
             if self.closed:
                 return
             paused = self.cancel.is_set()
-            self.job.update(phase="paused" if paused else "failed",
+            self.job.update(phase="paused" if paused else "failed", active_seconds=self._elapsed(),
                             message="已暂停，可从断点继续。" if paused else message)
             try:
                 self._persist(job=self.job)
             except sqlite3.Error:
                 self.job["message"] = "暂停状态未能保存，重启后请核对上次断点。"
+            self.index.on_change()

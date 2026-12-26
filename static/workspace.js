@@ -21,7 +21,7 @@
     const network = panel.id === "network-section";
     document.querySelector(".maintenance-tabs").hidden = network;
     document.querySelector(".maintenance-workspace").classList.toggle("network-workspace", network);
-    for (const link of document.querySelectorAll('.sidebar a[href="/maintenance"], .sidebar .nav-network')) {
+    for (const link of document.querySelectorAll('.sidebar a[href="/maintenance"], .sidebar a[href="/maintenance#backup-section"], .sidebar .nav-network')) {
       const active = link.classList.contains("nav-network") === network;
       link.classList.toggle("selected", active);
       if (active) link.setAttribute("aria-current", "page");

@@ -14,6 +14,7 @@
   <script src="/workspace.js" defer></script>
   <script src="/shelf.js" defer></script>
   <script src="/nh-collector.js" defer></script>
+  <link rel="stylesheet" href="/dual.css">
 </head>
 <body class="nh-collector-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -21,9 +22,9 @@
     <aside class="sidebar">
       <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
       <div class="nav-caption">资料库</div>
-      <a class="nav-item" href="/"><span></span>标签搜索</a>
+      <a class="nav-item" href="/"><span></span>综合搜索</a>
       <a class="nav-item" href="/records"><span></span>已记录</a>
-      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>收藏数采集</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>E/EX 采集</a>
       <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
       <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
       <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
@@ -79,7 +80,7 @@
               <div id="job" hidden>
                 <div class="n-head"><strong id="job-name"></strong><span id="page-count"></span></div>
                 <progress id="progress" aria-label="本次任务进度"></progress>
-                <div id="job-stats"></div>
+                <div id="job-stats"></div><p id="nh-run-rate" class="run-rate"></p>
                 <p id="job-message" role="status"></p>
                 <div class="n-actions">
                   <button class="button secondary" id="pause" hidden><span data-symbol="pause"></span>暂停采集</button>
@@ -120,6 +121,7 @@
                 <div><dt>刷新近 30 天</dt><dd>每周</dd></div>
                 <div><dt>历史补全</dt><dd id="batch-label">每 6 小时分批执行</dd></div>
               </dl>
+              <p class="n-help">间隔按每次请求计算。每批页数仅限制定时历史补全，手动补全可持续到最后一页。</p>
               <p class="n-help" id="next-run"></p>
               <p class="n-note" id="schedule-note" role="status"></p>
             </section>
@@ -136,13 +138,15 @@
                   </div>
                   <label for="key">N 站 API Key <span id="key-status"></span></label>
                   <input type="password" id="key" placeholder="可留空尝试匿名访问" maxlength="512" autocomplete="new-password" spellcheck="false">
-                  <p class="n-help">仅在当前服务内存中使用。若匿名访问被拒绝，请填写自己的 API Key。无需 E/EX Cookie。</p>
+                  <p class="n-help">密钥只在本次服务中有效。保存后可验证列表权限，不会启动采集。<a href="https://nhentai.net/user/settings#apikeys" target="_blank" rel="noopener noreferrer">获取 API Key ↗</a></p>
                   <div class="n-actions">
                     <button class="button secondary" type="submit">保存设置</button>
+                    <button class="button secondary" type="button" id="verify-access">验证访问</button>
                     <button id="clear-key" type="button" hidden>清除密钥</button>
                   </div>
                 </fieldset>
               </form>
+              <p class="n-note" id="verify-note" role="status"></p>
               <p class="n-note" id="settings-note" role="status"></p>
             </section>
           </div>

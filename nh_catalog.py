@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from network_settings import network_urlopen
+import observations
 
 
 REPOSITORY = "van-geaux/nh-metadata-archive"
@@ -43,7 +44,33 @@ def prepare_tables(db):
             WHERE uploaded IS NULL AND status='active';
         CREATE TABLE IF NOT EXISTS nh_tags(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS nh_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS nh_favorites ON nh_details(favorites DESC,id DESC)
+            WHERE favorites IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS nh_uploaded ON nh_details(uploaded DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS nh_covers(id INTEGER PRIMARY KEY, path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS feed_pairs(gid INTEGER PRIMARY KEY,nid INTEGER,proof TEXT);
+        CREATE TABLE IF NOT EXISTS feed_only(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS nh_generation(key INTEGER PRIMARY KEY, value TEXT NOT NULL);
+        INSERT OR IGNORE INTO nh_generation VALUES(1,hex(randomblob(16)));
+        CREATE TABLE IF NOT EXISTS nh_dirty(seq INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER UNIQUE);
+        CREATE TRIGGER IF NOT EXISTS changed_work AFTER INSERT ON works BEGIN
+            INSERT INTO nh_dirty(id) VALUES(NEW.id) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq;
+        END;
+        CREATE TRIGGER IF NOT EXISTS edited_work AFTER UPDATE ON works BEGIN
+            INSERT INTO nh_dirty(id) VALUES(NEW.id) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq;
+        END;
+        CREATE TRIGGER IF NOT EXISTS removed_work AFTER DELETE ON works BEGIN
+            INSERT INTO nh_dirty(id) VALUES(OLD.id) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq;
+        END;
+        CREATE TRIGGER IF NOT EXISTS changed_detail AFTER UPDATE OF tags,status ON nh_details
+            WHEN OLD.tags IS NOT NEW.tags OR (OLD.status='unavailable')<>(NEW.status='unavailable') BEGIN
+            INSERT INTO nh_dirty(id) VALUES(NEW.id) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq;
+        END;
+        CREATE TRIGGER IF NOT EXISTS inserted_detail AFTER INSERT ON nh_details BEGIN
+            INSERT INTO nh_dirty(id) VALUES(NEW.id) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq;
+        END;
     """)
+    observations.install(db, nh=True)
 
 
 def title_indexes(db):
@@ -63,7 +90,7 @@ def names(value):
     return {normalize(s) for s in value.split(",")} - {"", "none", "n/a", "unknown"}
 
 
-def match(item, db, *, with_status=False):
+def match(item, db, *, with_status=False, candidates=False):
     """Only choose a unique, well-supported edition. Never substitute IDs between sites."""
     title, jp = normalize(item.get("title")), normalize(item.get("title_jpn"))
     pages = item.get("filecount")
@@ -99,11 +126,12 @@ def match(item, db, *, with_status=False):
         strong = (bool(language) and (creator or both)) or (
             not language and languages == {"japanese"} and both and creator)
         choices.append((nid, strong))
+    result = {"candidates": [row[0] for row in rows]} if candidates else {}
     if len(choices) == 1 and choices[0][1]:
-        return {"id": choices[0][0], "reason": "自动匹配"}
+        return {**result, "id": choices[0][0], "reason": "自动匹配"}
     if len(choices) > 1:
-        return {"reason": "有多个相近版本"}
-    return {"reason": "版本信息不足或不一致"}
+        return {**result, "reason": "有多个相近版本"}
+    return {**result, "reason": "版本信息不足或不一致"}
 
 
 def preferences(store, values=None):
@@ -134,6 +162,9 @@ def bind(catalog, payload):
             raise ValueError("本地目录没有这部作品。")
     key = f"nh_link:{gid}"
     with catalog.favorites.connection() as db:
+        if nid and db.execute("""SELECT 1 FROM app_settings
+            WHERE key GLOB 'nh_link:*' AND key<>? AND value=?""", (key,str(nid))).fetchone():
+            raise ValueError("该编号已手动绑定到另一部作品，请先在跨站匹配中解除原绑定。")
         if nid is None:
             db.execute("DELETE FROM app_settings WHERE key=?", (key,))
         else:
@@ -212,21 +243,34 @@ class NHIndex:
         self.cancel = threading.Event()
         self.thread = None
         self.closed = False
+        self.revision = 0
         self.collecting = False
+        self.verifying = False
+        self.syncing = False
+        self.indexing = False
+        self.on_change = lambda: None
+        self.on_replace = lambda: None
         self.state = {"busy": False, "phase": "idle", "message": "", "done": 0, "months": 0}
         self.refresh()
 
     def refresh(self):
+        self.revision += 1
         self.info = {"available": False}
         if self.path.is_file():
             try:
                 self.info = metadata(self.path)
+                with closing(sqlite3.connect(self.path)) as db:
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='inserted_detail'").fetchone():
+                        prepare_tables(db)
+                        title_indexes(db)
+                        db.commit()
+                        self.info = metadata(self.path)
             except (OSError, sqlite3.Error, TypeError):
                 self.state.update(phase="failed", message="N 站目录不可用，请重新下载。")
 
     def status(self):
         with self.lock:
-            return {**self.info, **self.state, "collecting": self.collecting,
+            return {**self.info, **self.state, "collecting": self.collecting, "syncing": self.syncing,
                     "available": bool(self.info.get("total"))}
 
     def resolve(self, items, store):
@@ -250,7 +294,9 @@ class NHIndex:
         with self.lock:
             if self.closed or self.state["busy"]:
                 raise ValueError("服务正在关闭或已有 N 站目录任务运行。")
-            if self.collecting:
+            if self.indexing:
+                raise ValueError("跨站索引正在更新，请稍后再试或先取消索引任务。")
+            if self.collecting or self.verifying or self.syncing:
                 raise ValueError("请先暂停 N 站采集，等当前请求结束后再更新历史目录。")
             self.cancel.clear()
             self.state.update(busy=True, phase="running", message="正在读取 GitHub 月份清单…", done=0, months=0)
@@ -314,7 +360,8 @@ class NHIndex:
             if db.execute("PRAGMA user_version").fetchone()[0] < ARCHIVE_VERSION or db.execute(
                     "SELECT 1 FROM info LIMIT 1").fetchone():
                 with db:
-                    for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state"):
+                    for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state",
+                                  "nh_covers", "favorite_history", "nh_dirty", "feed_pairs", "feed_only"):
                         db.execute("DELETE FROM " + table)
                     db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
@@ -368,7 +415,14 @@ class NHIndex:
                         WHERE d.status<>'archive'""")
                     db.execute("INSERT INTO nh_tags SELECT * FROM old.nh_tags")
                     db.execute("INSERT INTO nh_state SELECT * FROM old.nh_state")
+                    if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='favorite_history'").fetchone():
+                        db.execute("INSERT OR REPLACE INTO favorite_history SELECT * FROM old.favorite_history")
+                        db.execute("INSERT OR REPLACE INTO nh_covers SELECT * FROM old.nh_covers")
+                        db.execute("INSERT OR REPLACE INTO feed_pairs SELECT * FROM old.feed_pairs")
+                        db.execute("INSERT OR REPLACE INTO feed_only SELECT * FROM old.feed_only")
                 title_indexes(db)
+                db.execute("DELETE FROM nh_dirty")
+                db.execute("UPDATE nh_generation SET value=hex(randomblob(16))")
                 total = db.execute("SELECT count(*) FROM works").fetchone()[0]
                 db.execute("DELETE FROM info")
                 db.execute("INSERT INTO info VALUES(?,?,?)", (revision,total,max(months)))
@@ -389,7 +443,9 @@ class NHIndex:
                     self._check()
                     stage.replace(self.path)
                     self.info = info
-                message = "已更新 N 站历史目录。返回列表即可按页匹配。"
+                    self.revision += 1
+                    self.on_replace()
+                message = "已更新 N 站历史目录。跨站索引将在后台更新。"
             phase = "success"
         except Exception as exc:
             phase = "failed"
@@ -405,3 +461,5 @@ class NHIndex:
                 message = "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。"
         with self.lock:
             self.state.update(busy=False, phase=phase, message=message)
+        if phase == "success":
+            self.on_change()

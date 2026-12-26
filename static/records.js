@@ -68,7 +68,7 @@
       const q=input.value.trim();if(!q)return;
       const active=new AbortController();controller=active;
       try{
-        const response=await fetch(window.tagSuggestions.url(q),{signal:active.signal});
+        const response=await fetch(window.tagSuggestions.url(q)+"&site=all",{signal:active.signal});
         const data=await response.json();if(active.signal.aborted||q!==input.value.trim())return;
         if(!response.ok)throw new Error(data.error||"标签建议读取失败");
         remember(data.labels);suggestions=data.items.filter(tag=>!values.includes(tag));
@@ -241,8 +241,8 @@
     if(!current.total){
       const empty=node("div","empty-state");empty.append(node("div","empty-icon","✓"));
       if(!summary.total){
-        empty.append(node("h3","","还没有已记录的作品"),node("p","","在标签搜索页开始采集后，成功和失败的作品都会保存在这里。"));
-        const link=node("a","button primary records-empty-link","前往标签搜索");link.href="/";empty.append(link);
+        empty.append(node("h3","","还没有已记录的作品"),node("p","","在综合搜索里标记阅读状态，或采集 E/EX 收藏数后，即可在这里查看。"));
+        const link=node("a","button primary records-empty-link","前往综合搜索");link.href="/";empty.append(link);
       }else{
         empty.append(node("h3","",collection==="failed"&&!summary.failed?"当前没有抓取失败的作品":"没有符合当前筛选的记录"),node("p","",collection==="failed"&&!summary.failed?"失败作品会在这里保留；重试成功后自动移出失败列表。":"可以调整采集状态、标签、关键词、来源或时间范围。"));
         const clear=node("button","button secondary records-empty-link","查看全部记录");clear.onclick=clearFilters;empty.append(clear);

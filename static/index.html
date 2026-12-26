@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>标签搜索 · EX资料库</title>
+  <title>综合搜索 · ExCatalog</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/records.css">
   <link rel="stylesheet" href="/client-updates.css">
+  <script src="/trends.js" defer></script>
   <script src="/nh-links.js" defer></script>
   <script src="/gallery-cards.js" defer></script>
   <script src="/cover-retry.js" defer></script>
@@ -21,6 +22,7 @@
   <script src="/workspace.js" defer></script>
   <link rel="stylesheet" href="/shelf.css">
   <script src="/shelf.js" defer></script>
+  <link rel="stylesheet" href="/dual.css">
 </head>
 <body class="search-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -28,9 +30,9 @@
     <aside class="sidebar">
       <a class="brand" href="/" aria-label="EX资料库首页"><span class="brand-icon" aria-hidden="true">Ex</span><span>EX资料库<small>LOCAL CATALOG</small></span></a>
       <div class="nav-caption">工作区</div>
-      <a class="nav-item selected" href="/" aria-current="page"><span aria-hidden="true">⌕</span> 标签搜索 </a>
+      <a class="nav-item selected" href="/" aria-current="page"><span aria-hidden="true">⌕</span> 综合搜索 </a>
       <a class="nav-item" href="/records"><span aria-hidden="true">✓</span> 已记录</a>
-      <a class="nav-item nav-collector" href="/#collector-panel"><span aria-hidden="true">⇩</span> 收藏数采集</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span aria-hidden="true">⇩</span> E/EX 采集</a>
       <a class="nav-item" href="/maintenance"><span aria-hidden="true">⚙</span> 资料库维护</a>
       <a class="nav-item nav-network" href="/maintenance#network-section"><span aria-hidden="true">⇆</span> 网络代理</a>
       <div class="nav-caption nav-caption-secondary">帮助与版本</div>
@@ -40,18 +42,30 @@
       <div class="sidebar-bottom"><span>收藏榜</span><strong id="sidebar-collector">采集工具已就绪</strong><p>搜索后建立采集计划，随时查看进度。</p><div class="stages"><span class="complete">目录</span><i></i><span class="complete">搜索</span><i></i><span class="complete">收藏数</span></div></div>
     </aside>
     <main id="main-content" tabindex="-1">
-      <header class="topbar"><span>资料库 <span class="separator">/</span> <strong>标签搜索</strong></span><div class="topbar-actions"><span class="connection" id="connection"><i></i> 正在连接本地服务</span><a class="button secondary" href="/maintenance#stop">停止服务</a></div></header>
+      <header class="topbar"><span>资料库 <span class="separator">/</span> <strong>综合搜索</strong></span><div class="topbar-actions"><span class="connection" id="connection"><i></i> 正在连接本地服务</span><a class="button secondary" href="/maintenance#stop">停止服务</a></div></header>
       <div class="main-content">
-        <section class="intro workspace-intro"><div><h1>标签搜索</h1><p>组合标签与关键词，在本地资料库中查找作品。</p></div><a class="button secondary" href="#collector-panel">收藏数采集 <span aria-hidden="true">↗</span></a></section>
+        <section class="intro workspace-intro"><div><h1>综合搜索</h1><p>组合标签与关键词，在本地资料库中查找作品。</p></div><a class="button secondary" href="#collector-panel">E/EX 采集 <span aria-hidden="true">↗</span></a></section>
         <section class="stats catalog-stats" aria-label="资料库概况">
-          <div><i data-symbol="library-big"></i><span>已收录作品</span><strong id="gallery-count">—</strong><small>包含历史版本与已移除记录</small></div>
-          <div><i data-symbol="tags"></i><span>可检索标签</span><strong id="tag-count">—</strong><small>支持完整标签匹配</small></div>
-          <div><i data-symbol="file-clock"></i><span>最新作品发布日</span><strong id="latest-date" class="date-value">—</strong><small>以本地目录为准</small></div>
+          <div><i data-symbol="library-big"></i><span>E/EX 收录</span><strong id="gallery-count">—</strong><small>包含历史版本与已移除记录</small></div>
+          <div><i data-symbol="tags"></i><span>E/EX 标签</span><strong id="tag-count">—</strong><small>支持完整标签匹配</small></div>
+          <div><i data-symbol="file-clock"></i><span>E/EX 最新发布</span><strong id="latest-date" class="date-value">—</strong><small>以本地目录为准</small></div>
         </section>
         <section class="search-panel" aria-labelledby="search-title">
           <div class="panel-heading"><h2 id="search-title">查找作品</h2><span>本地检索 · 支持 AND / OR</span></div>
           <div class="tag-options" data-inputs="tag-input" hidden><a class="tag-browser-link" href="/tags"><span data-symbol="tags"></span>全部标签</a></div>
           <form id="search-form">
+            <div class="source-bar">
+              <fieldset class="site-filter" id="site-filter" aria-label="作品来源">
+                <label><input type="radio" name="site" value="ex" checked><span>E/EX</span></label>
+                <label><input type="radio" name="site" value="nh"><span>N 站</span></label>
+                <label><input type="radio" name="site" value="all"><span>双站全部</span></label>
+                <label><input type="radio" name="site" value="both"><span>双站均收录</span></label>
+                <label><input type="radio" name="site" value="ex_only"><span>E/EX 未匹配</span></label>
+                <label><input type="radio" name="site" value="nh_only"><span>N 站未匹配</span></label>
+              </fieldset>
+              <a id="index-state" href="/matches">查看跨站匹配</a>
+            </div>
+            <p id="site-note" role="status" hidden></p>
             <div class="finder">
               <div class="search-box"><span data-symbol="search"></span>
                 <div class="tag-field" id="tag-field"><div id="selected-tags" class="selected-tags"></div><div class="tag-input-wrap"><input id="tag-input" type="text" aria-label="标签、作者或标题" placeholder="搜索标题、作者或标签…" role="combobox" aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false" autocomplete="off" maxlength="200"><ul id="suggestions" role="listbox" hidden></ul></div></div>
@@ -75,7 +89,23 @@
               <div class="advanced-content">
               <label class="title-field">标题关键词 <span>可选</span><input id="title-input" type="search" placeholder="搜索原标题或日文标题" maxlength="200"></label>
               <div class="category-control"><span>作品分类</span><div id="category"></div></div>
-              <label>最低评分<select id="minimum"><option value="">不限</option><option>3</option><option>3.5</option><option>4</option><option>4.5</option><option>4.7</option><option>4.8</option><option>4.9</option></select></label>
+              <div class="dual-ranges">
+                <fieldset><legend>E/EX 收藏数</legend><div>
+                  <input id="ex_min" aria-label="E/EX 最少收藏数" type="number" min="0" step="1" placeholder="最低">
+                  <span>至</span>
+                  <input id="ex_max" aria-label="E/EX 最多收藏数" type="number" min="0" step="1" placeholder="最高">
+                </div></fieldset>
+                <fieldset><legend>N 站收藏数</legend><div>
+                  <input id="nh_min" aria-label="N 站最少收藏数" type="number" min="0" step="1" placeholder="最低">
+                  <span>至</span>
+                  <input id="nh_max" aria-label="N 站最多收藏数" type="number" min="0" step="1" placeholder="最高">
+                </div></fieldset>
+                <p>只统计有读数的作品。两站都填写时，作品须同时满足两个范围。</p>
+              </div>
+              <label>跨站关系<select id="matching">
+                <option value="any">所有关系</option><option value="auto">自动匹配</option>
+                <option value="manual">手动绑定</option><option value="pending">待确认</option></select></label>
+              <label>E/EX 最低评分<select id="minimum"><option value="">不限</option><option>3</option><option>3.5</option><option>4</option><option>4.5</option><option>4.7</option><option>4.8</option><option>4.9</option></select></label>
               <div class="tag-options" data-inputs="exclude-tag-input" hidden><a class="tag-browser-link" href="/tags?operation=exclude_tag" data-exclude>全部标签</a></div>
               <label class="field-label" for="exclude-tag-input">排除标签 <span>可选</span></label>
             <div class="tag-field exclude-tag-field" id="exclude-tag-field"><div id="selected-exclude-tags" class="selected-tags"></div><div class="tag-input-wrap"><input id="exclude-tag-input" type="text" placeholder="含有这些标签的作品不会出现" role="combobox" aria-autocomplete="list" aria-controls="exclude-suggestions" aria-expanded="false" autocomplete="off" maxlength="200"><ul id="exclude-suggestions" role="listbox" hidden></ul></div></div>
@@ -111,7 +141,7 @@
               </details>
               <div class="round-active-heading" id="collector-active-heading" hidden><strong id="collector-active-title"></strong><span id="collector-active-percent"></span></div>
               <progress id="collector-progress" value="0" max="1" aria-label="当前轮次的处理进度"></progress>
-              <dl id="collector-job-counts"></dl><p class="round-job-message" id="collector-job-message" role="status"></p>
+              <dl id="collector-job-counts"></dl><p id="ex-run-rate" class="run-rate" hidden></p><p class="round-job-message" id="collector-job-message" role="status"></p>
               <div class="collector-schedule-status" id="collector-rate-limit-status" hidden><span id="collector-rate-limit-message" role="status"></span> <span id="collector-rate-limit-countdown"></span></div>
               <div class="collector-schedule-status" id="collector-schedule-status" role="status" aria-live="polite" hidden></div>
               <details class="collector-errors" id="collector-job-errors" hidden><summary id="collector-errors-summary">查看失败作品</summary><ol id="collector-error-list"></ol><a class="collector-errors-more" id="collector-errors-more" href="/records?collection=failed">在已记录中查看全部失败作品 ↗</a></details>
@@ -193,8 +223,28 @@
           </div>
         </details>
         <section class="results-section" aria-labelledby="results-heading">
-          <div class="results-heading"><div><h2 id="results-heading">资料库概况</h2><p id="results-summary" aria-live="polite"></p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">收藏数</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target" title="打开作品时使用" disabled><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option><option value="nhentai.net">N 站</option></select></label></div></div>
+          <div class="results-heading"><div><h2 id="results-heading">资料库概况</h2><p id="results-summary" aria-live="polite"></p></div><div class="record-display-controls"><label class="sort-label">排序方式<select id="sort"><option value="newest">最新发布</option><option value="oldest">最早发布</option><option value="rating">平均评分</option><option value="favorites">E/EX 收藏数 ↓</option><option value="favorites_asc">E/EX 收藏数 ↑</option><option value="nh_favorites">N 站收藏数 ↓</option><option value="nh_favorites_asc">N 站收藏数 ↑</option><option value="ex_posted">E/EX 发布日</option><option value="nh_posted">N 站上传日</option><option value="favorites_per_rating">收藏/评分</option><option value="pages">作品页数</option></select></label><button id="cover-retry" class="button secondary" type="button" title="网络恢复后重试封面，保留已下载的图片">重试封面</button><label for="search-view">显示方式<select id="search-view" disabled><option value="minimal">最小化</option><option value="compact">紧凑 + 标签</option><option value="extended" selected>扩展</option><option value="thumbnails">缩略图</option></select></label><div class="category-control"><span>作品类型</span><div id="search-category"></div></div><label class="link-target">打开作品时使用<select id="link-target" title="打开作品时使用" disabled><option value="exhentai.org">ExHentai</option><option value="e-hentai.org">E-Hentai</option><option value="nhentai.net">N 站</option></select></label></div></div>
           <p id="favorite-coverage" class="coverage-note" hidden></p><p id="cover-retry-feedback" class="field-hint cover-retry-feedback" role="status" hidden></p>
+          <section class="start-dashboard" id="start-dashboard" hidden aria-label="本地数据">
+            <a class="station-summary ex-side" href="/#collector-panel">
+              <span class="station-name"><b>E</b>E/EX 资料库<span class="go-arrow">↗</span></span>
+              <strong id="ex-size">—</strong><span id="ex-coverage">正在统计收藏数…</span>
+              <progress id="ex-meter" value="0" max="100" aria-label="E/EX 收藏覆盖率"></progress>
+              <small id="ex-last">查看采集任务</small>
+            </a>
+            <a class="station-summary nh-side" href="/nh-collector">
+              <span class="station-name"><b>N</b>N 站资料库<span class="go-arrow">↗</span></span>
+              <strong id="nh-size">—</strong><span id="nh-coverage">正在统计收藏数…</span>
+              <progress id="nh-meter" value="0" max="100" aria-label="N 站收藏覆盖率"></progress>
+              <small id="nh-last">查看 N 站采集</small>
+            </a>
+            <a class="station-summary pair-side" href="/matches">
+              <span class="station-name"><b data-symbol="layers"></b>跨站匹配<span class="go-arrow">↗</span></span>
+              <strong id="matched-size">—</strong><span id="pair-summary">正在核对匹配关系…</span>
+              <progress id="pair-meter" value="0" max="100" aria-label="N 站匹配率"></progress>
+              <small id="pair-last">核对候选版本</small>
+            </a>
+          </section>
           <div id="results" aria-busy="false"></div>
           <nav class="pagination" id="pagination" aria-label="搜索结果翻页" hidden><span id="page-range"></span><div><button class="button secondary" id="previous">上一页</button><label><input id="page-input" type="number" min="1" value="1" aria-label="页码"><span id="page-total"></span></label><button class="button secondary" id="jump-page">跳转</button><button class="button secondary" id="next">下一页</button></div></nav>
         </section>

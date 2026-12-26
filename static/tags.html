@@ -15,6 +15,7 @@
   <script src="/shelf.js" defer></script>
   <script src="/tag-exclusions.js" defer></script>
   <script src="/tags.js" defer></script>
+  <link rel="stylesheet" href="/dual.css">
 </head>
 <body class="tags-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -22,9 +23,9 @@
     <aside class="sidebar">
       <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
       <div class="nav-caption">资料库</div>
-      <a class="nav-item" href="/"><span></span>标签搜索</a>
+      <a class="nav-item" href="/"><span></span>综合搜索</a>
       <a class="nav-item" href="/records"><span></span>已记录</a>
-      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>收藏数采集</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>E/EX 采集</a>
       <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
       <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
       <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
@@ -34,6 +35,7 @@
       <header class="topbar"><span><strong>全部标签</strong></span><div class="topbar-actions"></div></header>
       <div class="main-content tag-directory">
         <div class="tag-toolbar">
+          <select id="tag-site" aria-label="标签来源"><option value="ex">E/EX 标签</option><option value="nh">N 站标签</option></select>
           <div class="tag-order" role="group" aria-label="标签排序">
             <button value="popular" aria-pressed="true"><span data-symbol="trending-up"></span>热门</button>
             <button value="az" aria-pressed="false">A–Z</button>
@@ -44,7 +46,7 @@
         <div id="tag-groups" class="tag-choices" role="group" aria-label="标签类别"></div>
         <div id="tag-letters" class="tag-choices" role="group" aria-label="英文名首字母" hidden></div>
         <div class="tag-summary">
-          <div><strong id="tag-status" role="status">正在统计标签…</strong><span>数字为全库作品数，含历史和已移除记录</span></div>
+          <div><strong id="tag-status" role="status">正在统计标签…</strong><span>数字为所选站点作品数，含历史和已移除记录</span></div>
           <div id="tag-step" hidden>
             <button class="icon-tool" id="tag-prev" aria-label="上一页"><span data-symbol="chevron-left"></span></button>
             <span id="tag-position"></span>

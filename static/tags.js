@@ -11,6 +11,8 @@
   const destination = records ? "/records" : "/";
   original.delete("from");
   const saved = history.state || {};
+  const source=$("tag-site");
+  source.value=saved.tagSite || (["nh","nh_only"].includes(original.get("site"))?"nh":"ex");
   const selected = new Map(saved.selection || [...original].filter(([key]) =>
     key === "tag" || key === "exclude_tag").map(([key, tag]) => [tag, key]));
   const names = new Map(saved.names || []);
@@ -26,7 +28,7 @@
   match.value = (saved.match || original.get("tag_mode")) === "or" ? "or" : "and";
 
   function remember() {
-    history.replaceState({sort, namespace, initial, operation, page, query:query.value,
+    history.replaceState({tagSite:source.value,sort, namespace, initial, operation, page, query:query.value,
       selection:[...selected], group, match:match.value,
       names:[...selected.keys()].filter(tag => names.has(tag)).map(tag => [tag, names.get(tag)])}, "");
   }
@@ -93,7 +95,7 @@
     return [...selected].filter(([, value]) => value === kind).map(([tag]) => tag);
   }
   function criteria() {
-    return {sort, namespace, initial, q:query.value.trim()};
+    return {sort, namespace, initial, q:query.value.trim(),tag_site:source.value};
   }
   async function editGroup(change, include = "") {
     if (editing) return;
@@ -300,6 +302,11 @@
     timer = setTimeout(() => load(), 180);
   };
   query.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) load(); };
+  source.onchange=()=>{
+    namespace=initial="";namespaces=null;
+    $("tag-groups").replaceChildren();
+    load();feedback("已切换到 "+source.selectedOptions[0].textContent+"，已选标签保留。");
+  };
   $("tag-reset").onclick = reset;
   selectAll.onclick = () => editGroup({all:criteria(), keep:values("tag")});
   $("tag-prev").onclick = () => load(page - 1, true);
@@ -323,6 +330,7 @@
   };
   $("tag-apply").onclick = async () => {
     const params = new URLSearchParams(original);
+    if(!records && source.value==="nh" && (!params.has("site")||params.get("site")==="ex"))params.set("site","nh");
     params.delete("page");
     params.delete("tag");
     params.delete("exclude_tag");
@@ -341,7 +349,7 @@
       if (group) params.set("exclude_set", group);
       for (const tag of values(exclude)) params.append(exclude, tag);
     }
-    feedback(records ? "正在返回已记录…" : "正在返回标签搜索…");
+    feedback(records ? "正在返回已记录…" : "正在返回综合搜索…");
     location.assign(destination + "?" + params);
   };
   highlight(".tag-operation", operation);

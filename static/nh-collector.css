@@ -5,7 +5,7 @@
 .n-head,.n-plan>div {justify-content:space-between}
 .n-head h2 {font-size:16px;gap:8px}
 .n-head h2 .glyph {color:var(--muted);width:17px}
-.n-board :is(p,small,.n-plan,.n-head a,#job-stats,#page-count) {font-size:13px;color:var(--muted)}
+.n-board :is(p,small,.n-plan,.n-head a),.n-board #job-stats,.n-board #page-count {font-size:13px;color:var(--muted)}
 .n-board p {line-height:1.65}
 .n-board .n-head p {margin-top:5px}
 .n-head>div:first-child {flex:1 1 300px}
@@ -27,7 +27,9 @@
 .n-badge {font-size:12px;color:var(--muted);border-radius:20px;background:var(--wash);padding:4px 12px;font-weight:500}
 .n-badge[data-phase=completed],.n-badge[data-phase=running] {color:var(--positive)}
 .n-badge[data-phase=failed] {color:var(--accent);background:var(--blush)}
-.n-badge[data-phase=paused],.n-badge[data-phase=pausing] {color:var(--gold)}
+.n-badge[data-phase=paused],.n-badge[data-phase=pausing],
+.n-badge[data-phase=waiting],#job-message[data-phase=waiting] {color:var(--gold)}
+#job-message[data-phase=waiting] {margin-top:10px;padding:9px 12px;background:var(--wash);border-radius:7px}
 .n-start {margin:20px 0 10px;flex-wrap:wrap}
 .n-start select {flex:1 1 150px;width:100%;min-width:0}
 .n-start button {flex:none}

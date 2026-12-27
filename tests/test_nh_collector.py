@@ -553,6 +553,18 @@ class IntegrationTests(unittest.TestCase):
         with urlopen(req, timeout=8) as r:
             return json.load(r)
 
+    def test_access_settings_storage_error_uses_safe_specific_message(self):
+        error = sqlite3.OperationalError("private-storage-path")
+        error.sqlite_errorcode = sqlite3.SQLITE_READONLY
+        with patch.object(self.server.nh_collector, "_persist", side_effect=error):
+            with self.assertRaises(HTTPError) as result:
+                self.api(data={"action":"configure", "interval":5, "batch":50})
+        with result.exception as response:
+            self.assertEqual(response.code, 503)
+            reason = json.load(response)["error"]
+        self.assertIn("写入权限", reason)
+        self.assertNotIn("private-storage-path", reason)
+
     def test_api_custom_days_are_separate_from_schedule(self):
         for invalid in [True, None, "12", 0, -1, 2.1, 3651]:
             for payload in ({"action":"windows","daily":invalid,"weekly":30},

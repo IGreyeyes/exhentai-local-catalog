@@ -152,6 +152,7 @@ class CrossIndex:
         self.revision = 0
         self.closed = False
         self.requested = False
+        self.overrides_pending = False
         self.state = dict(phase="idle", busy=False, ready=False, message="尚未安装 N 站目录。")
         index.on_change = self.request
         index.on_replace = self.replaced
@@ -340,11 +341,19 @@ class CrossIndex:
                 count, sizes = self._update(db, building, stamp, generation)
                 self._progress("正在保存匹配关系…")
                 store = self.catalog.favorites
+                with self.lock:
+                    self.overrides_pending = False
                 reconcile(db, manual_links(store), rejected_links(store), all_rows=building)
                 self._progress("正在核对索引统计…")
                 self._save(db, stats=json.dumps(_stats(db, sizes)), updated=int(time.time()))
                 meta = dict(db.execute("SELECT key,value FROM meta"))
             with self.lock:
+                # A choice saved while computing the statistics belongs in the
+                # index we publish now, even before the next background tick.
+                if self.overrides_pending:
+                    stats = json.loads(meta["stats"])
+                    meta["stats"] = json.dumps(self._apply_overrides(target, (stats["ex"], stats["nh"])))
+                    self.overrides_pending = False
                 if building:
                     self._progress("正在启用已完成的索引…")
                     if stamp != self._stamp() or generation != self._generation():
@@ -398,7 +407,7 @@ class CrossIndex:
                 for column in ("en","jp"):
                     db.execute(f"""INSERT OR IGNORE INTO dirty SELECT gid FROM editions
                         WHERE {column} IN (SELECT k FROM keys)""")
-            count = self._compare(db, building, int(meta.get("compared",0)) if building else 0)
+            count = self._compare(db, n, building, int(meta.get("compared",0)) if building else 0)
             if not building:
                 db.execute("INSERT OR REPLACE INTO meta VALUES('seq',?)", (str(cursor),))
             elif n.execute("SELECT coalesce(max(seq),0) FROM nh_dirty").fetchone()[0] > seq:
@@ -489,11 +498,10 @@ class CrossIndex:
             self._save(db, last_e=rows[-1][0], done_e=done)
         self._save(db, editions_done=1)
 
-    def _compare(self, db, building, resume):
+    def _compare(self, db, n, building, resume):
         """Fetch complete candidate batches instead of issuing queries per title."""
         self._progress("正在查找相近版本…")
         db.execute("ATTACH DATABASE ? AS src_e", (self.catalog.path.as_uri()+"?mode=ro",))
-        db.execute("ATTACH DATABASE ? AS src_n", (self.index.path.as_uri()+"?mode=ro",))
         db.execute("CREATE TEMP TABLE pool(gid INTEGER,nid INTEGER,PRIMARY KEY(gid,nid)) WITHOUT ROWID")
         source = "editions e" if building else "dirty d CROSS JOIN editions e ON e.gid=d.gid"
         for col in ("en", "jp"):
@@ -514,7 +522,10 @@ class CrossIndex:
             db.execute("""INSERT OR IGNORE INTO affected
                 SELECT nid FROM pairs WHERE gid IN (SELECT gid FROM dirty) AND nid IS NOT NULL""")
             db.execute("DELETE FROM pairs WHERE gid IN (SELECT gid FROM dirty)")
-        use_feed = db.execute("SELECT 1 FROM src_n.feed_pairs LIMIT 1").fetchone() is not None
+        # An attached N database would stay read-locked through the entire index
+        # transaction, including reconciliation and statistics. Finish each N
+        # query on its own connection before doing CPU work or writing the index.
+        use_feed = n.execute("SELECT 1 FROM feed_pairs LIMIT 1").fetchone() is not None
         total = db.execute("SELECT count(DISTINCT gid) FROM pool").fetchone()[0]
         done = 0
         last = resume
@@ -526,24 +537,27 @@ class CrossIndex:
                     (SELECT json_group_array(t.name) FROM src_e.gid_tid gt JOIN src_e.tag t ON t.id=gt.tid
                      WHERE gt.gid=c.gid AND (t.name LIKE 'artist:%' OR t.name LIKE 'group:%'
                         OR t.name LIKE 'language:%')) AS tags,
-                    p.nid,w.title,w.jp,w.pages,w.lang,w.artist,w.circle,n.signature
+                    p.nid,n.signature
                 FROM chunk c CROSS JOIN src_e.gallery g ON g.gid=c.gid
                 CROSS JOIN pool p ON p.gid=c.gid CROSS JOIN native n ON n.id=p.nid
-                CROSS JOIN src_n.works w ON w.id=p.nid ORDER BY c.gid,p.nid""", (last, BATCH)).fetchall()
+                ORDER BY c.gid,p.nid""", (last, BATCH)).fetchall()
             if not rows:
                 break
+            native = {row[0]:row[1:] for row in n.execute(
+                """SELECT id,title,jp,pages,lang,artist,circle FROM works
+                   WHERE id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(list({r[5] for r in rows})),))}
             batch = []
-            feed = {g:(n,proof) for g,n,proof in db.execute(
-                """SELECT c.gid,f.nid,f.proof FROM (SELECT DISTINCT gid FROM pool
-                    WHERE gid>? AND gid<=?) c CROSS JOIN src_n.feed_pairs f ON f.gid=c.gid""",
-                (last,rows[-1][0]))} if use_feed else {}
+            feed = {gid:(nid,proof) for gid,nid,proof in n.execute(
+                "SELECT gid,nid,proof FROM feed_pairs WHERE gid IN (SELECT value FROM json_each(?))",
+                (json.dumps(list({r[0] for r in rows})),))} if use_feed else {}
             for gid, group in groupby(rows, key=itemgetter(0)):
                 candidates = list(group)
                 row = candidates[0]
                 title = row[1:4]
                 tags = _tag_tuple(row[4])
-                pool = [(r[5],r[6:12]) for r in candidates]
-                proof = signature((INDEX_VERSION,title,tags,[(r[5],r[12]) for r in candidates])).hex()
+                pool = [(r[5],native[r[5]]) for r in candidates]
+                proof = signature((INDEX_VERSION,title,tags,[(r[5],r[6]) for r in candidates])).hex()
                 if len(pool)==1 and feed.get(gid)==(row[5],proof):
                     nid,reason,ids = row[5],"自动匹配",[row[5]]
                 else:
@@ -562,16 +576,23 @@ class CrossIndex:
 
     def override_changed(self):
         with self.lock:
-            if not self.state["ready"] or self.state["busy"]:
+            if self.state["busy"] and self.state["phase"] != "done":
+                self.overrides_pending = True
                 self.request()
                 return
-            with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
-                db.execute("CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY)")
-                reconcile(db, manual_links(self.catalog.favorites), rejected_links(self.catalog.favorites))
-                summary = _stats(db, (self.state["ex"],self.state["nh"]))
-                db.execute("INSERT OR REPLACE INTO meta VALUES('stats',?)", (json.dumps(summary),))
-                self.state.update(**summary)
-                self.revision += 1
+            if not self.state["ready"]:
+                self.request()
+                return
+            self.state.update(self._apply_overrides(self.path, (self.state["ex"], self.state["nh"])))
+            self.revision += 1
+
+    def _apply_overrides(self, path, sizes):
+        with closing(sqlite3.connect(path, timeout=10)) as db, db:
+            db.execute("CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY)")
+            reconcile(db, manual_links(self.catalog.favorites), rejected_links(self.catalog.favorites))
+            summary = _stats(db, sizes)
+            db.execute("INSERT OR REPLACE INTO meta VALUES('stats',?)", (json.dumps(summary),))
+        return summary
 
     @contextmanager
     def connection(self, *, empty=False, temp=False):

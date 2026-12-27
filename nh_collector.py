@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from covers import nh_thumbnail, retry_delay
 import nh_api
 from nh_api import SourceError
-from nh_catalog import metadata, normalize, prepare_tables, title_indexes
+from nh_catalog import metadata, normalize, prepare_tables, storage_message, title_indexes
 
 
 DAY = 86400
@@ -23,11 +23,22 @@ PERIODS = {"incremental": 6*3600, "month": 7*DAY, "week": DAY, "history": 6*3600
 DEFAULT_INTERVAL = 5
 DEFAULT_BATCH = 50
 PAGE_LIFETIME = 3600
+DB_WAIT_LIMIT = 60
+DB_RETRY_INTERVAL = 1
+DB_TIMEOUT = 0.2
 HIDDEN_PROGRESS = {"last_ids", "fingerprints", "pending", "missing_tags", "samples"}
 
 
 class Paused(Exception):
     pass
+
+
+class DatabaseTimeout(Exception):
+    pass
+
+
+def database_busy(error):
+    return (getattr(error, "sqlite_errorcode", 0) & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
 def save(db, key, value):
@@ -55,6 +66,9 @@ class NHCollector:
         self.api_key = ""
         self.scheduled = False
         self.wait_until = 0
+        self.db_wait = None
+        self.recovery = ""
+        self.checkpoint_unsaved = False
         self.last_request = 0
         self.current_index = None
         self.job = None
@@ -68,11 +82,13 @@ class NHCollector:
         if self.current_index is self.index.info or self.index.collecting:
             return
         self.current_index = self.index.info
+        self.recovery = ""
+        self.checkpoint_unsaved = False
         self.job, self.control, self.error = None, {}, ""
         if not self.index.info.get("has_details"):
             return
         try:
-            with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True)) as db:
+            with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True, timeout=DB_TIMEOUT)) as db:
                 data = read_state(db)
             control, job = data.get("control", {}), data.get("job")
             if (not isinstance(control, dict) or not isinstance(control.get("last", {}), dict)
@@ -84,20 +100,28 @@ class NHCollector:
                 job.setdefault("days", DEFAULT_WINDOWS[job["kind"]])
             if self.job and self.job["phase"] == "running":
                 self.job.update(phase="paused", message="上次采集中断，已保留断点。请核对访问设置后继续。")
-        except (OSError, KeyError, ValueError, TypeError, sqlite3.Error):
+        except (OSError, sqlite3.Error) as exc:
+            self.current_index = None
+            self.control, self.job = {}, None
+            self.error = storage_message(exc)
+        except (KeyError, ValueError, TypeError):
             self.control, self.job = {}, None
             self.error = "N 站采集进度读取失败，请检查目录权限或恢复完整备份。"
 
     def _ready(self):
-        self._load()
-        if self.error:
-            raise ValueError(self.error)
         if self.closed or self.index.closed:
             raise ValueError("服务正在关闭。")
         if self.index.collecting or self.index.state["busy"] or self.index.verifying or self.index.syncing:
             raise ValueError("N 站任务正在运行，请等任务结束或先暂停。")
         if not self.index.info["available"] and self.index.path.exists():
-            raise ValueError("N 站目录损坏，请先重新下载或从完整备份恢复。")
+            # A lock during service startup does not imply the catalog is damaged.
+            self.index.refresh()
+            if not self.index.info["available"]:
+                raise ValueError(self.index.state["message"] or "暂时无法读取 N 站目录，请稍后再试。")
+            self.index.state.update(phase="idle", message="")
+        self._load()
+        if self.error:
+            raise ValueError(self.error)
 
     def _prepare(self):
         with closing(sqlite3.connect(self.index.path)) as db:
@@ -132,18 +156,36 @@ class NHCollector:
                         remaining = min(remaining,max(0,job["batch"]-job["completed"]))
                 job["remaining"] = remaining
                 job["eta"] = None
-                if self.index.collecting and samples and remaining is not None:
+                if self.db_wait:
+                    stage, started = self.db_wait
+                    elapsed = int(time.monotonic() - started)
+                    job["db_wait_seconds"] = elapsed
+                    job["message"] = (f"{stage}时资料库被占用，正在自动重试。"
+                                      f"已等待 {elapsed} 秒，最多等待 {DB_WAIT_LIMIT} 秒。")
+                    if self.job.get("pending") and job["phase"] == "running":
+                        job["message"] += "重试期间不会重新请求本页。"
+                elif self.index.collecting and samples and remaining is not None:
                     wait = max(0, max(self.wait_until, self.control.get("cooldown",0)) - time.time())
                     job["eta"] = round(seconds / len(samples) * remaining + wait)
+                if self.recovery:
+                    job["recovery"] = self.recovery
+                if self.checkpoint_unsaved:
+                    job["checkpoint_unsaved"] = True
             recent = []
+            recent_error = ""
             if self.index.info.get("known"):
-                with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True)) as db:
-                    recent = [{"id": nid, "title": title, "favorites": count} for nid,title,count in db.execute(
-                        """SELECT id,coalesce(nullif(english,''),japanese),favorites FROM nh_details
-                           WHERE checked_at IS NOT NULL ORDER BY checked_at DESC,id DESC LIMIT 5""")]
+                # The optional recent list must never hide the task or block Pause.
+                try:
+                    with closing(sqlite3.connect(self.index.path.as_uri()+"?mode=ro", uri=True, timeout=0)) as db:
+                        recent = [{"id": nid, "title": title, "favorites": count} for nid,title,count in db.execute(
+                            """SELECT id,coalesce(nullif(english,''),japanese),favorites FROM nh_details
+                               WHERE checked_at IS NOT NULL ORDER BY checked_at DESC,id DESC LIMIT 5""")]
+                except (sqlite3.Error, OSError) as exc:
+                    recent_error = ("资料库正忙，稍后自动刷新最近记录。" if database_busy(exc)
+                                    else "最近记录暂不可用。" + storage_message(exc))
             return {"catalog": self.index.status(), "busy": self.index.collecting,
                     "verifying": self.index.verifying, "verification": self.verification,
-                    "job": job, "recent": recent, "error": self.error,
+                    "job": job, "recent": recent, "recent_error": recent_error, "error": self.error,
                     "interval": self.control.get("interval", DEFAULT_INTERVAL),
                     "batch": self.control.get("batch", DEFAULT_BATCH),
                     "windows": self.control.get("windows", DEFAULT_WINDOWS),
@@ -327,7 +369,11 @@ class NHCollector:
                     job["days"] = days
             if not self.index.info.get("has_details"):
                 self._prepare()
-            self._persist(job=job)
+            # The worker saves the initial cursor before its first network request.
+            # A busy database must not keep the HTTP request or the UI lock open.
+            self.job = job
+            self.recovery = ""
+            self.checkpoint_unsaved = False
             self.elapsed = job.get("active_seconds", 0)
             self.run_start = self.step_start = time.monotonic()
             self.retry_wait = 0
@@ -340,8 +386,10 @@ class NHCollector:
     def pause(self):
         with self.lock:
             self.scheduled = False
-            if self.index.collecting:
+            if self.index.collecting and self.job["phase"] != "pausing":
                 self.cancel.set()
+                self.db_wait = None
+                self.recovery = ""
                 self.job.update(phase="pausing", message="正在暂停，等待当前请求结束…")
             return self.status()
 
@@ -353,6 +401,8 @@ class NHCollector:
             job = {**self.job,"phase":"cancelled","message":"已结束任务，已入库的数据保留。"}
             job.pop("pending",None)
             self._persist(job=job)
+            self.recovery = ""
+            self.checkpoint_unsaved = False
             return self.status()
 
     def close(self):
@@ -382,7 +432,44 @@ class NHCollector:
             self.job["message"] = text
             self.wait_until = until
 
-    def _request(self, path, label, *, detail=False):
+    def _database(self, db, stage, operation, *, finishing=False, retry=True):
+        """Retry only a local transaction. Release both locks before waiting."""
+        started = time.monotonic()
+        while True:
+            with self.lock:
+                if self.closed or self.index.closed or (not finishing and self.cancel.is_set()):
+                    raise Paused()
+                attempt = time.monotonic()
+                if self.db_wait and attempt - started >= DB_WAIT_LIMIT:
+                    raise DatabaseTimeout(stage)
+                try:
+                    with db:
+                        result = operation()
+                except sqlite3.OperationalError as exc:
+                    if not retry or not database_busy(exc):
+                        raise
+                    now = time.monotonic()
+                    remaining = DB_WAIT_LIMIT - (now - started)
+                    if remaining <= 0:
+                        raise DatabaseTimeout(stage) from None
+                    self.db_wait = (stage, started)
+                    self.recovery = ""
+                else:
+                    if self.db_wait:
+                        self.recovery = f"资料库已恢复可用，{stage}成功。"
+                        self.db_wait = None
+                    return result
+            delay = min(remaining, max(0, DB_RETRY_INTERVAL - (now - attempt)))
+            if finishing:
+                # The pause itself needs a durable checkpoint even with cancel set.
+                time.sleep(delay)
+            elif self.cancel.wait(delay):
+                raise Paused()
+
+    def _rows(self, db, sql, args=()):
+        return self._database(db, "读取 N 站目录", lambda: db.execute(sql, args).fetchall())
+
+    def _request(self, db, path, label, *, detail=False):
         for attempt in range(3):
             self._check()
             interval = self.control.get("interval", DEFAULT_INTERVAL)
@@ -422,7 +509,8 @@ class NHCollector:
                     cooldown = int(time.time() + delay) + 1
                     with self.lock:
                         self._check()
-                        self._persist(control={**self.control, "cooldown": cooldown})
+                        self.control["cooldown"] = cooldown
+                    self._database(db, "保存限流时间", lambda: save(db, "control", self.control))
             except (OSError, HTTPException):
                 reason, delay = "N 站连接失败或超时", 5 * 2**attempt
             if attempt == 2:
@@ -439,50 +527,48 @@ class NHCollector:
         for offset in range(0, len(ids), 500):
             group = ids[offset:offset+500]
             marks = ",".join("?" for _ in group)
-            for tid, kind, name in db.execute(f"SELECT id,kind,name FROM nh_tags WHERE id IN ({marks})", group):
+            for tid, kind, name in self._rows(db, f"SELECT id,kind,name FROM nh_tags WHERE id IN ({marks})", group):
                 tags[tid] = (kind, name)
         absent = set(self.job.get("missing_tags",()))
         missing = [tid for tid in ids if tid not in tags and tid not in absent]
         for offset in range(0, len(missing), 100):
             group = missing[offset:offset+100]
-            data = self._request("tags/ids?ids=" + ",".join(map(str, group)),
+            data = self._request(db, "tags/ids?ids=" + ",".join(map(str, group)),
                                  f"正在补充标签名称 {offset + 1}–{offset + len(group)} / {len(missing)}…")
             found = nh_api.tags(data, group)
             # Names can be reused even if collection is interrupted before the page commits.
-            with self.lock, db:
-                self._check()
+            self._database(db, f"保存第 {self.job['next_page']} 页的标签", lambda:
                 db.executemany("INSERT OR REPLACE INTO nh_tags VALUES(?,?,?)",
-                               ((tid, kind, name) for tid, (kind, name) in found.items()))
+                               ((tid, kind, name) for tid, (kind, name) in found.items())))
             tags.update(found)
             absent.update(set(group)-found.keys())
             self.job["missing_tags"] = sorted(absent)[-1000:]
         return tags
 
-    def _detail(self, nid):
-        data = self._request(f"galleries/{nid}", f"正在核对作品 {nid} 的上传时间…", detail=True)
+    def _detail(self, db, nid):
+        data = self._request(db, f"galleries/{nid}", f"正在核对作品 {nid} 的上传时间…", detail=True)
         if data is None:
             return None
         detail = nh_api.detail(data, nid)
         thumb = data.get("thumbnail")
         if isinstance(thumb, dict) and (url := nh_thumbnail(thumb.get("path"))):
-            with self.lock, closing(sqlite3.connect(self.index.path)) as db, db:
-                self._check()
-                db.execute("INSERT OR REPLACE INTO nh_covers VALUES(?,?)", (nid, url))
+            self._database(db, "保存封面地址", lambda:
+                db.execute("INSERT OR REPLACE INTO nh_covers VALUES(?,?)", (nid, url)))
         return detail
 
     def _listing(self, db, page):
         # Keep only public, validated fields for one interrupted page. Preserve
         # its observation time and discard it after a newer import or sync.
-        pending = self.job.pop("pending",None)
+        pending = self.job.get("pending")
         if pending and pending.get("page")==page and 0<=time.time()-pending["at"]<PAGE_LIFETIME:
             rows,pages = nh_api.listing(pending,page)
             ids = json.dumps([r["id"] for r in rows])
-            if not db.execute("""SELECT 1 FROM nh_details WHERE id IN (SELECT value FROM json_each(?))
-                    AND (checked_at>? OR updated_at>?) LIMIT 1""",(ids,pending["at"],pending["at"])).fetchone():
+            if not self._rows(db, """SELECT 1 FROM nh_details WHERE id IN (SELECT value FROM json_each(?))
+                    AND (checked_at>? OR updated_at>?) LIMIT 1""",(ids,pending["at"],pending["at"])):
                 self.job["reused"] = self.job.get("reused",0)+1
-                self.job["pending"] = pending
                 return rows,pages,pending["at"]
-        raw = self._request(f"galleries?page={page}&per_page={nh_api.PAGE_SIZE}", f"正在读取第 {page} 页…")
+        self.job.pop("pending",None)
+        raw = self._request(db, f"galleries?page={page}&per_page={nh_api.PAGE_SIZE}", f"正在读取第 {page} 页…")
         rows,pages = nh_api.listing(raw,page)
         observed_at = int(time.time())
         if [row["id"] for row in rows] == self.job.get("last_ids"):
@@ -498,7 +584,7 @@ class NHCollector:
         page, kind = job["next_page"], job["kind"]
         rows,pages,observed_at = self._listing(db,page)
         ids = [row["id"] for row in rows]
-        prior = {row["id"]: row for row in db.execute(
+        prior = {row["id"]: row for row in self._rows(db,
             """SELECT w.id,w.month,w.lang,w.artist,w.circle,d.uploaded,d.favorites,d.status,d.tags,w.pages
                FROM works w LEFT JOIN nh_details d ON d.id=w.id WHERE w.id IN ("""
             + ",".join("?" for _ in ids) + ")", ids)}
@@ -519,7 +605,7 @@ class NHCollector:
         if "days" in job:
             boundary = prior[ids[-1]]["uploaded"] if ids[-1] in prior else None
             if boundary is None:
-                detail = self._detail(ids[-1])
+                detail = self._detail(db, ids[-1])
                 if detail:
                     boundary, count = detail
                     if count is not None:
@@ -571,8 +657,7 @@ class NHCollector:
                         observed=job["observed"]+observed, unavailable=job["unavailable"]+int(boundary_unavailable),
                         last_ids=ids,fingerprints=fingerprints)
         self._progress(f"正在保存第 {page} 页…")
-        with self.lock, db:
-            self._check()
+        def store_page():
             db.executemany("""INSERT INTO works VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                 title=excluded.title,jp=excluded.jp,pages=excluded.pages,lang=excluded.lang,
                 artist=excluded.artist,circle=excluded.circle WHERE
@@ -593,17 +678,17 @@ class NHCollector:
                 changes["checked_at"] = observed_at
             return self._commit(db, progress, changes, finished)
 
+        return self._database(db, f"保存第 {page} 页", store_page)
+
     def _date(self, db):
         job = self.job
-        item = db.execute("""SELECT id,favorites FROM nh_details WHERE status='active'
-            AND uploaded IS NULL ORDER BY id DESC LIMIT 1""").fetchone()
+        items = self._rows(db, """SELECT id,favorites FROM nh_details WHERE status='active'
+            AND uploaded IS NULL ORDER BY id DESC LIMIT 1""")
         summary = self.index.info
-        if not item:
-            with self.lock, db:
-                self._check()
-                return self._commit(db, dict(job), {}, True)
-        nid, prior = item
-        detail = self._detail(nid)
+        if not items:
+            return self._database(db, "保存任务进度", lambda: self._commit(db, job, {}, True))
+        nid, prior = items[0]
+        detail = self._detail(db, nid)
         now = int(time.time())
         uploaded, count = detail or (None, None)
         changes = dict(missing_dates=summary["missing_dates"]-1)
@@ -612,16 +697,20 @@ class NHCollector:
         progress = dict(job, completed=job["completed"]+1, scanned=job["scanned"]+1,
                         pages=job["completed"]+summary["missing_dates"], observed=job["observed"]+int(count is not None),
                         unavailable=job["unavailable"]+int(not detail))
-        with self.lock, db:
-            self._check()
+        def store_date():
             db.execute("""UPDATE nh_details SET uploaded=?,favorites=coalesce(?,favorites),
                 checked_at=coalesce(?,checked_at),updated_at=?,status=? WHERE id=?""",
                 (uploaded, count, now if count is not None else None, now,
                  "active" if detail else "unavailable", nid))
             return self._commit(db, progress, changes, not changes["missing_dates"])
 
+        return self._database(db, "保存上传时间", store_date)
+
     def _commit(self, db, progress, changes, finished):
         """The page, counters, and next cursor must advance in one SQLite transaction."""
+        # A failed COMMIT rolls back the transaction. Rebuild its sample from the
+        # original cursor, and publish changes in memory only after success.
+        progress = dict(progress)
         kind = progress["kind"]
         now = int(time.time())
         done = finished or (progress["batch"] and progress["completed"] >= progress["batch"])
@@ -659,10 +748,10 @@ class NHCollector:
         sample = (round(duration,3),progress["scanned"]-self.job["scanned"])
         progress["samples"] = [*progress.get("samples",[])[-11:],sample]
         progress["sample_interval"] = interval
-        self.step_start,self.retry_wait = step,0
         progress["active_seconds"] = self._elapsed()
         save(db, "job", progress)
         db.commit()
+        self.step_start,self.retry_wait = step,0
         self.job = progress
         self.control = control
         self.index.info.update(changes)
@@ -675,32 +764,65 @@ class NHCollector:
         return done
 
     def _run(self):
+        timed_out = False
         try:
-            with closing(sqlite3.connect(self.index.path)) as db:
+            with closing(sqlite3.connect(self.index.path, timeout=DB_TIMEOUT)) as db:
                 db.row_factory = sqlite3.Row
+                self._database(db, "保存任务起点", lambda: save(db, "job", self.job))
                 step = self._date if self.job["kind"] == "dates" else self._page
                 while True:
                     self._check()
                     if step(db):
                         return
         except Paused:
-            message = "已暂停，继续时将从最近保存的断点开始。"
+            message = "已暂停。"
+        except DatabaseTimeout as exc:
+            timed_out = True
+            message = f"{exc}时资料库持续被占用，等待 {DB_WAIT_LIMIT} 秒后已暂停。"
         except SourceError as exc:
             message = str(exc)
-        except (sqlite3.Error, OSError):
-            message = "N 站目录读写失败，请检查磁盘空间、权限及文件占用。"
+        except (sqlite3.Error, OSError) as exc:
+            message = storage_message(exc)
         except Exception:
             message = "采集未完成，请检查代理设置、目录和接口格式后继续。"
+        self._finish(message, timed_out)
+
+    def _finish(self, message, timed_out):
+        """Keep the worker in charge until its last checkpoint attempt finishes."""
         with self.lock:
-            self.index.collecting = self.scheduled = False
+            self.scheduled = False
             self.wait_until = 0
+            self.db_wait = None
             if self.closed:
                 return
-            paused = self.cancel.is_set()
-            self.job.update(phase="paused" if paused else "failed", active_seconds=self._elapsed(),
-                            message="已暂停，可从断点继续。" if paused else message)
-            try:
-                self._persist(job=self.job)
-            except sqlite3.Error:
-                self.job["message"] = "暂停状态未能保存，重启后请核对上次断点。"
+            paused = self.cancel.is_set() or timed_out
+            if self.cancel.is_set():
+                message = "已暂停。"
+            point = "最近的断点" if self.job["kind"] == "dates" else f"第 {self.job['next_page']} 页"
+            final = dict(self.job, phase="paused" if paused else "failed", active_seconds=self._elapsed(),
+                         message=message + (f"已保存进度，可从{point}继续。" if paused else ""))
+            stage = "保存暂停状态" if paused else "保存失败状态"
+            self.job.update(phase="pausing", message=f"已停止采集，正在{stage}…")
+        unsaved = False
+        try:
+            with closing(sqlite3.connect(self.index.path, timeout=0 if timed_out else DB_TIMEOUT)) as db:
+                def checkpoint():
+                    save(db, "control", self.control)
+                    save(db, "job", final)
+                # A timed-out write already spent its entire wait budget.
+                self._database(db, stage, checkpoint, finishing=True, retry=not timed_out)
+        except Paused:
+            return  # close() owns the final checkpoint.
+        except (DatabaseTimeout, sqlite3.Error, OSError) as exc:
+            unsaved = True
+            reason = "资料库仍被占用。" if isinstance(exc, DatabaseTimeout) else storage_message(exc)
+            final["message"] = (message + ("" if timed_out or message == reason else reason)
+                                + "本次状态未能保存，重启后请核对上次断点。")
+        with self.lock:
+            if self.closed:
+                return
+            self.db_wait = None
+            self.checkpoint_unsaved = unsaved
+            self.job = final
+            self.index.collecting = False
             self.index.on_change()

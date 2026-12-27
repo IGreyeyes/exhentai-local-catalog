@@ -1,6 +1,7 @@
 """Optional N index shared by the GitHub archive importer and the API collector."""
 from contextlib import closing
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -12,6 +13,7 @@ from urllib.error import HTTPError
 from urllib.request import Request
 
 from edition_match import evaluate, normalize
+from favorites import collection_error_details
 from network_settings import network_urlopen
 import observations
 
@@ -25,6 +27,22 @@ FIELDS = ("ID", "EN_TITLE", "JP_TITLE", "PAGES", "LANGUAGE", "ARTIST", "GROUP_NA
 TARGETS = ("source", "exhentai.org", "e-hentai.org", "nhentai.net")
 MODES = ("auto", "search")
 ARCHIVE_VERSION = 2
+
+
+def storage_message(error):
+    """Use fixed labels only. Exception text can contain paths or source data."""
+    _, label, advice = collection_error_details(error)
+    if label:
+        return "N 站" + advice
+    code = getattr(error, "sqlite_errorcode", 0) & 0xff
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "N 站资料库所在磁盘空间不足，请释放空间后继续。"
+    if (isinstance(error, PermissionError) or getattr(error, "errno", None) == errno.EROFS
+            or code == sqlite3.SQLITE_PERM):
+        return "N 站资料库无法写入，请检查目录和文件的写入权限。"
+    if code == sqlite3.SQLITE_CANTOPEN:
+        return "无法打开 N 站资料库，请检查文件位置和访问权限。"
+    return "N 站资料库读写失败，请保留现有文件并检查目录状态。"
 
 
 def prepare_tables(db):
@@ -239,8 +257,10 @@ class NHIndex:
                         title_indexes(db)
                         db.commit()
                         self.info = metadata(self.path)
-            except (OSError, sqlite3.Error, TypeError):
-                self.state.update(phase="failed", message="N 站目录不可用，请重新下载。")
+            except (OSError, sqlite3.Error) as exc:
+                self.state.update(phase="failed", message=storage_message(exc))
+            except TypeError:
+                self.state.update(phase="failed", message="N 站目录信息不完整，请保留原文件并核对备份。")
 
     def status(self):
         with self.lock:
@@ -433,8 +453,8 @@ class NHIndex:
                 message = f"GitHub 返回 HTTP {exc.code}，请稍后重试。"
             elif isinstance(exc, (ValueError, csv.Error)) and not isinstance(exc, UnicodeError):
                 message = str(exc) if str(exc).startswith(("目录","GitHub","新目录","无法解密")) or re.match(r"^\d{4}-\d\d ", str(exc)) else "月度目录格式异常，请稍后重试。"
-            elif isinstance(exc, (sqlite3.Error, PermissionError)):
-                message = "目录写入或校验失败，请检查磁盘空间、文件占用及写入权限。"
+            elif isinstance(exc, (sqlite3.Error, PermissionError)) or getattr(exc, "errno", None) == errno.ENOSPC:
+                message = storage_message(exc)
             else:
                 message = "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。"
         with self.lock:

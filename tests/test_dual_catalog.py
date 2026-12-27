@@ -270,6 +270,72 @@ class DualTests(unittest.TestCase):
         self.assertTrue(other.state["ready"])
         self.assertEqual(other.state["matched"],1)
 
+    def test_collector_can_commit_while_index_is_comparing_candidates(self):
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("UPDATE works SET lang='chinese' WHERE id=72")
+        comparing, release = threading.Event(), threading.Event()
+        import cross_catalog
+        evaluate = cross_catalog.evaluate
+
+        def hold(*args):
+            comparing.set()
+            release.wait(12)
+            return evaluate(*args)
+
+        worker = NHCollector(self.index)
+        self.addCleanup(worker.close)
+        with patch.object(cross_catalog, "evaluate", side_effect=hold), \
+                patch.object(nh_api, "fetch", return_value=page(row(91, 0, tag_ids=[]))) as api:
+            self.cross.start()
+            try:
+                self.assertTrue(comparing.wait(5))
+                worker.start("history")
+                worker.thread.join(4)
+                self.assertTrue(self.cross.status()["busy"])
+                state = worker.status()
+                self.assertEqual(state["job"]["phase"], "completed", state)
+                self.assertNotIn("recovery", state["job"])
+                self.assertTrue(self.cross.requested)
+                api.assert_called_once()
+            finally:
+                release.set()
+                self.cross.thread.join(6)
+        self.assertEqual(self.cross.status()["phase"], "done")
+        self.cross.tick()
+        self.cross.thread.join(6)
+        self.assertEqual(self.cross.status()["nh"], 4)
+        self.assertEqual(self.search("nh")["total"], 4)
+        self.assertEqual(self.update(rebuild=True)["nh"], 4)
+
+    def test_binding_changed_during_index_statistics_is_visible_at_publication(self):
+        # The user can save a choice after the index has read the old settings.
+        # Do not wait for a second background tick to correct the new index.
+        progress = self.cross._progress
+        at_stats, resume = threading.Event(), threading.Event()
+
+        def hold(message, *args):
+            if "核对索引统计" in message:
+                at_stats.set()
+                resume.wait(8)
+            progress(message, *args)
+
+        for rebuild, choice in ((True, 987), (False, 0), (False, None)):
+            at_stats.clear()
+            resume.clear()
+            with self.subTest(choice=choice), patch.object(self.cross, "_progress", side_effect=hold):
+                self.cross.start(rebuild=rebuild)
+                try:
+                    self.assertTrue(at_stats.wait(6))
+                    self.bind(1, choice)
+                finally:
+                    resume.set()
+                    self.cross.thread.join(6)
+                self.assertEqual(self.cross.status()["phase"], "done")
+                with self.cross.connection() as db:
+                    item = dual_search.enrich(db, {"gid": 1})
+                    self.assertEqual(item["nh"].get("override"), choice)
+                    self.assertEqual(item["nh"]["id"], 71)
+
     def test_trends_use_observation_times_and_rank_only_real_increases(self):
         with self.catalog.favorites.connection() as db:
             db.execute("DELETE FROM favorite_history")

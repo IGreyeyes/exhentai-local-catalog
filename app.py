@@ -1695,7 +1695,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(result)
         except (ValueError,TypeError,OverflowError) as error:
             self.reply({"error":str(error)},status=400)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError) as error:
+            if self.path in {"/api/nh/collector", "/api/nh/thumbnail"}:
+                self.reply({"error":nh_catalog.storage_message(error)}, status=503)
+                return
+            if isinstance(error, OSError):
+                self.reply({"error":"操作未完成，请检查本地服务状态。"},status=500)
+                return
             self.reply({"error":"数据库正在处理其他任务，请稍后再试。"},status=503)
         except Exception:
             self.reply({"error":"操作未完成，请检查本地服务状态。"},status=500)

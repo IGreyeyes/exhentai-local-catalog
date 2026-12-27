@@ -70,8 +70,11 @@
   function renderJob(s) {
     const job = s.job;
     const paused = ["paused","failed"].includes(job?.phase);
-    $("phase").textContent = job ? phases[job.phase] : "未开始";
-    $("phase").dataset.phase = job?.phase || "idle";
+    const waiting = job?.db_wait_seconds != null;
+    const phase = waiting ? "waiting" : job?.phase || "idle";
+    $("phase").textContent = waiting ? (job.phase === "pausing" ? "等待保存状态" : "等待资料库")
+      : job ? phases[job.phase] : "未开始";
+    $("phase").dataset.phase = phase;
     $("new-task").hidden = s.busy || paused;
     $("kind").disabled = pending || s.busy || s.catalog.busy;
     showHint();
@@ -100,10 +103,11 @@
       return label;
     }));
     const wait = Math.ceil(s.wait_until - Date.now()/1000);
-    const suffix = wait > 0 ? " 还需等待 " + fmt(wait) + " 秒。" : "";
+    const suffix = wait > 0 && !waiting ? " 还需等待 " + fmt(wait) + " 秒。" : "";
     const msg = $("job-message");
     if (msg.textContent !== job.message + suffix) msg.textContent = job.message + suffix;
-    msg.dataset.phase = job.phase;
+    msg.dataset.phase = job.checkpoint_unsaved ? "failed" : phase;
+    note("db-recovery",job.recovery,"ok");
     $("pause").hidden = !s.busy;
     $("pause").disabled = pending || job.phase === "pausing";
     if (!paused) $("end-confirm").hidden = true;
@@ -144,11 +148,12 @@
     $("key-status").textContent = s.has_key ? "已载入，留空沿用" : "";
     $("key").placeholder = s.has_key ? "留空沿用当前密钥" : "可留空尝试匿名访问";
     $("clear-key").hidden = !s.has_key;
-    const key = JSON.stringify(s.recent);
+    const key = JSON.stringify([s.recent,s.recent_error]);
     if (key !== recentKey) {
       recentKey = key;
       $("recent").hidden = !s.recent.length;
       $("recent-empty").hidden = !!s.recent.length;
+      $("recent-empty").textContent = s.recent_error || "采集后，这里会显示最近写入的作品和收藏数。";
       const body = $("recent").tBodies[0];
       body.replaceChildren();
       for (const item of s.recent) {

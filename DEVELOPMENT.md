@@ -170,6 +170,13 @@ flowchart LR
 
 Windows 与 Linux 均可执行 `python -B -X utf8 -m unittest discover -s tests -p "test_dual*.py" -v`。所有目录、读数和源站响应均由测试生成。界面样本用 `python -X utf8 tests/visual_dual_server.py` 启动，按回车退出。完整回归应另跑 `python -B -X utf8 -m unittest discover -s tests -v`。打包后运行 `tests/verify_packaged.py` 验证独立程序及内嵌 WebView2。
 
+### N 站采集与跨站索引并发（v1.7.5）
+
+- 跨站比对通过独立的只读连接按批查询 N 站作品和订阅匹配依据。读取一批后即释放读锁，语言、作者比对和统计不占用 N 站库。沿用现有索引格式与变更序号，保留每 20 页及任务结束时的更新请求。
+- 采集线程只对 SQLite 的 `BUSY` 和 `LOCKED` 类错误重试，包括事务提交时的占用。等待前回滚事务并释放任务锁，网络请求与解析均在重试之外。作品、读数、计数与下一页在一个事务中提交，成功后才更新内存进度和速度样本。暂停会中断等待，随后单独保存暂停状态。占用超时直接停止，最后一次状态写入不会再等待一整轮。
+- 没有新增依赖、表结构或日志模式切换。从 v1.7.4 升级时保留 N 站库和跨站索引，已有失败或暂停的任务需手动继续。断点无法写入时，下次启动仍把磁盘上的运行中任务当作暂停处理。访问凭据不写入断点。
+- 用 `python -B -X utf8 -m unittest discover -s tests -p "test_nh*.py" -v` 检查占用、磁盘错误、限流、暂停和续接。用 `python -B -X utf8 -m unittest discover -s tests -p "test_dual*.py" -v` 核对索引比对期间采集提交、双站搜索、同步与恢复。测试仅使用临时资料库和模拟源站。
+
 ### N 站采集与旧目录兼容（v1.6.0 起）
 
 - `/nh-collector` 与 `/api/nh/collector` 沿用本机服务、同源检查和操作令牌。历史导入与 N 站 API 采集互斥，和 E/EX 队列分开运行。API 只读固定的列表、标签和详情接口，使用现有网络代理设置。密钥仅在内存中，按需放在作品请求头中，拒绝跳转，不导入登录文件。

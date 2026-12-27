@@ -14,8 +14,11 @@
   <script src="/workspace.js" defer></script>
   <script src="/shelf.js" defer></script>
   <script src="/trends.js" defer></script>
+  <script src="/review-dialog.js" defer></script>
   <link rel="stylesheet" href="/dual.css">
   <script src="/insights.js" defer></script>
+  <script src="/review.js" defer></script>
+  <link rel="stylesheet" href="/review.css">
 </head>
 <body class="insights-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -56,6 +59,17 @@
           <div id="rank-list"></div>
         </section>
         <section id="trend-view" hidden>
+          <section class="quality" id="quality" aria-labelledby="quality-title">
+            <div class="insight-toolbar">
+              <h2 id="quality-title">收藏数据质量</h2>
+              <div class="insight-actions">
+                <button id="quality-refresh" class="button secondary">统计两站数据</button>
+                <button id="quality-cancel" class="button secondary" hidden>取消统计</button>
+              </div>
+            </div>
+            <p id="quality-note" class="result-note" role="status">按当前可用作品统计，0 收藏计入有效读数。统计只读取本机资料。</p>
+            <div id="quality-data"></div>
+          </section>
           <div class="insight-toolbar">
             <h1>按作品查看</h1>
             <form class="insight-actions" id="trend-form">
@@ -73,46 +87,128 @@
           <div id="recent-readings"></div>
         </section>
         <section id="matches-view" hidden>
-          <div class="match-overview">
-            <div class="insight-toolbar">
-              <h1>匹配概况</h1>
-              <div class="insight-actions">
-                <button id="update-index" class="button primary"><i data-symbol="refresh-cw"></i>更新匹配</button>
-                <button id="rebuild-index" class="button secondary">重建索引</button>
-                <button id="stop-index" class="button secondary" hidden>取消更新</button>
-              </div>
+          <div class="insight-toolbar review-title">
+            <h1>匹配审核中心</h1>
+            <div class="insight-actions">
+              <button id="show-history" class="button secondary">操作历史</button>
+              <button id="update-index" class="button primary">更新匹配</button>
+              <button id="stop-index" class="button secondary" hidden>取消更新</button>
+              <details class="review-menu">
+                <summary class="button secondary">更多操作</summary>
+                <div>
+                  <button id="rebuild-index">重建索引</button>
+                  <button id="export-decisions">导出个人绑定</button>
+                  <button id="import-decisions">导入个人绑定</button>
+                  <input type="file" id="decision-file" accept=".json" hidden>
+                </div>
+              </details>
             </div>
-            <div class="index-metrics" id="index-metrics"></div>
+          </div>
+          <div class="review-overview">
+            <div class="review-metrics" id="index-metrics"></div>
+            <div id="index-coverage"></div>
             <progress id="index-bar" aria-label="索引进度" hidden></progress>
-            <p class="result-note" id="index-live" role="status"></p>
+            <div class="index-summary">
+              <p id="index-live" role="status"></p>
+              <div id="index-changes"></div>
+            </div>
             <p class="result-note" id="index-note" role="status"></p>
           </div>
-          <div class="insight-toolbar">
-            <h2>核对版本</h2>
-            <form id="match-form" class="insight-actions">
-              <select id="match-kind" aria-label="匹配状态"><option value="pending">待确认</option><option value="auto">自动匹配</option><option value="manual">手动绑定</option><option value="blocked">仅搜索</option><option value="rejected">已否决</option><option value="all">全部 E/EX 作品</option></select>
-              <input type="search" id="match-q" aria-label="E/EX 编号或标题" maxlength="200" placeholder="E/EX 编号或标题">
-              <button class="button secondary" id="match-search">查找</button>
-            </form>
+          <form id="match-form">
+            <div class="review-filters">
+              <select id="match-kind" aria-label="审核队列">
+                <option value="pending">待确认</option><option value="alerts">已匹配复查</option>
+                <option value="matched">已匹配</option><option value="auto">自动匹配</option>
+                <option value="manual">手动绑定</option><option value="blocked">仅搜索</option>
+                <option value="rejected">已否决</option><option value="all">全部 E/EX 作品</option>
+                <optgroup label="上次索引变更">
+                  <option value="gained">新增匹配</option><option value="lost">失效匹配</option>
+                  <option value="flagged">新增复查</option>
+                </optgroup>
+              </select>
+              <div class="review-query">
+                <select id="match-field" aria-label="查找方式">
+                  <option value="auto">自动识别</option><option value="gid">E/EX 编号</option>
+                  <option value="nid">N 站编号</option><option value="title">E/EX 标题</option>
+                </select>
+                <input type="search" id="match-q" aria-label="两站编号或作品标题" maxlength="200" placeholder="两站编号或 E/EX 标题">
+              </div>
+              <select id="match-sort" aria-label="排序方式">
+                <option value="score">可信度优先</option><option value="risks">冲突优先</option>
+                <option value="ex_favorites">E/EX 收藏数</option><option value="nh_favorites">N 站收藏数</option>
+                <option value="posted">最新发布</option><option value="id">E/EX 编号倒序</option>
+              </select>
+              <button id="match-search" class="button secondary">查找</button>
+            </div>
+            <div class="grade-strip" id="grade-strip" aria-label="可信度和冲突分组"></div>
+            <div class="review-extra">
+              <select id="match-issue" aria-label="冲突原因">
+                <option value="">所有原因</option>
+                <option value="multi">多个相近版本</option><option value="duplicate">编号重复</option>
+                <option value="chapter">章节不同</option><option value="number">作品编号差异</option>
+                <option value="revision">修订版本不同</option><option value="translator">翻译组不同</option>
+                <option value="language">语言不同</option><option value="artist">作者不同</option>
+                <option value="circle">社团不同</option><option value="pages">页数差异</option>
+                <option value="title">标题不同</option><option value="missing">资料不足</option>
+                <option value="unavailable">不可用或未收录</option><option value="lost">原自动关联失效</option>
+                <option value="better">有更匹配的版本</option>
+              </select>
+              <input id="match-language" type="search" list="review-languages" maxlength="100" placeholder="语言" aria-label="语言">
+              <datalist id="review-languages"><option value="chinese">中文</option><option value="japanese">日语</option><option value="english">英语</option><option value="korean">韩语</option></datalist>
+              <input id="match-artist" type="search" maxlength="100" placeholder="作者名" aria-label="作者名">
+              <button id="reset-review" class="review-link" type="button">重置条件</button>
+            </div>
+          </form>
+          <div id="review-list-start"></div>
+          <div class="review-bulk" id="review-bulk">
+            <div class="insight-actions">
+              <button class="review-link" id="select-page">选择本页</button>
+              <button class="review-link" id="select-all">全选符合条件</button>
+              <span id="selection-count"></span>
+              <button id="clear-selection" class="review-link" disabled>取消选择</button>
+            </div>
+            <div class="insight-actions">
+              <button id="reject-selection" class="button secondary" disabled>批量否决</button>
+              <button id="confirm-selection" class="button primary" disabled>批量确认</button>
+            </div>
           </div>
-          <p class="insight-help">每部作品可勾选一个候选。「否决」只排除该版本，可在「已否决」中撤销。「仅搜索」会停止合并整部作品。</p>
-          <div class="match-tools">
-            <div class="insight-actions">
-              <button id="confirm-selection" class="button primary" disabled>确认所选（0）</button>
-              <button id="clear-selection" class="quiet-button" disabled>取消选择</button>
-            </div>
-            <div class="insight-actions">
-              <button id="export-decisions" class="button secondary">导出个人绑定</button>
-              <button id="import-decisions" class="button secondary">导入个人绑定</button>
-              <input type="file" id="decision-file" accept=".json" hidden>
-            </div>
+          <div id="batch-state" hidden>
+            <progress id="batch-bar" aria-label="个人选择保存进度"></progress>
+            <span role="status" id="batch-live"></span>
+            <button id="batch-cancel" class="button secondary">取消操作</button>
           </div>
           <p id="decision-note" role="status" class="result-note"></p>
-          <p class="result-note" id="match-note" role="status"></p>
+          <div class="match-list-head">
+            <p class="result-note" id="match-note" role="status"></p>
+            <nav id="match-pages" class="review-pager" aria-label="匹配列表翻页" hidden>
+              <button id="match-prev" aria-label="上一页">‹</button><span id="match-page"></span><button id="match-next" aria-label="下一页">›</button>
+            </nav>
+          </div>
           <div id="match-items"></div>
-          <nav id="match-pages" class="insight-actions" aria-label="匹配列表翻页" hidden>
-            <button class="button secondary" id="match-prev">上一页</button><span id="match-page"></span><button class="button secondary" id="match-next">下一页</button>
-          </nav>
+          <form id="review-jump" class="review-pager" hidden>
+            <button type="button" id="prev-bottom">上一页</button>
+            <input type="number" min="1" id="review-page" aria-label="目标页码" required><span id="review-pages"></span>
+            <button>跳转</button><button type="button" id="next-bottom">下一页</button>
+          </form>
+          <dialog class="review-dialog small" id="preview-review" aria-labelledby="preview-title">
+            <header class="review-heading"><h2 id="preview-title">批量操作预览</h2></header>
+            <div class="review-body" id="preview-body"></div>
+            <footer><div class="review-buttons">
+              <button id="dismiss-preview" class="button secondary">取消</button>
+              <button id="apply-preview" class="button primary">确认执行</button>
+            </div></footer>
+          </dialog>
+          <dialog class="review-dialog" id="history-review" aria-labelledby="history-title">
+            <header class="review-heading"><h2 id="history-title">操作历史</h2>
+              <button class="review-close" id="close-history">关闭</button>
+            </header>
+            <div class="review-status" id="history-result" role="status"></div>
+            <div class="review-body">
+              <p class="result-note" role="status" id="history-note"></p>
+              <div id="history-items"></div>
+            </div>
+            <footer><div id="history-pages" class="review-pager"></div></footer>
+          </dialog>
         </section>
       </div>
     </main>

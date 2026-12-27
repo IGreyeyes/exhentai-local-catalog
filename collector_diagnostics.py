@@ -34,10 +34,12 @@ class CollectorDiagnostics:
     PAGE = 50
     GROUPS = ("任务", "验证", "限流恢复", "网络", "作品", "异常")
 
-    def __init__(self, catalog_path):
+    def __init__(self, catalog_path, *, nh=False):
         parent = Path(catalog_path).parent
         root = parent.parent if parent.name == "data" else parent
-        self.path = root / "logs" / "collector-diagnostics.sqlite3"
+        self.path = root / "logs" / ("nh-collector-diagnostics.sqlite3" if nh else "collector-diagnostics.sqlite3")
+        if nh:
+            self.GROUPS = (*self.GROUPS, "资料库", "断点")
         self.write_error = ""
 
     def _open(self):

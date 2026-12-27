@@ -1,6 +1,7 @@
 """Local-only match decisions. Never include these in public subscriptions."""
 import json
 import sqlite3
+import link_history
 
 from cross_catalog import manual_links, rejected_links
 
@@ -30,7 +31,7 @@ def _pairs(rows, *, allow_zero=False):
         yield tuple(pair)
 
 
-def _merge(store, links, rejected):
+def _merge(store, links, rejected, action):
     current = manual_links(store)
     denied = rejected_links(store)
     owners = {n:g for g,n in current.items() if n}
@@ -46,11 +47,10 @@ def _merge(store, links, rejected):
     if any(current.get(g) == n for g,n in rejected | denied):
         raise ValueError("同一对作品既被绑定又被否决，请先核对选择。未写入任何更改。")
     with store.connection() as db:
-        db.executemany("INSERT INTO app_settings(key,value) VALUES(?,?)",
-                       ((f"nh_link:{g}",str(n)) for g,n in additions.items()))
-        db.executemany("INSERT INTO app_settings(key,value) VALUES(?,'1')",
-                       ((f"nh_reject:{g}:{n}",) for g,n in rejected-denied))
-    return {"added":len(additions), "rejected":len(rejected-denied)}
+        changes = [(g,0,None,n) for g,n in additions.items()]
+        changes.extend((g,n,None,1) for g,n in rejected-denied)
+        batch = link_history.record(db,action,changes)
+    return {"added":len(additions), "rejected":len(rejected-denied), "batch":batch}
 
 
 def apply(cross, payload):
@@ -62,7 +62,7 @@ def apply(cross, payload):
                 or data["format"] != FORMAT or type(data["version"]) is not int or data["version"] != 1):
             raise ValueError("请选择本程序导出的个人绑定 JSON 文件。")
         links = _pairs(data["bindings"],allow_zero=True)
-        result = _merge(store,links,set(_pairs(data["rejected"])))
+        result = _merge(store,links,set(_pairs(data["rejected"])),action)
     elif action in ("reject","restore","confirm") and set(payload) == {"action","pairs"}:
         pairs = list(_pairs(payload["pairs"]))
         if (not 1<=len(pairs)<=100 or len(set(pairs))!=len(pairs)
@@ -72,9 +72,8 @@ def apply(cross, payload):
             if not set(pairs) <= rejected_links(store):
                 raise ValueError("否决记录已变化，请刷新后重试。")
             with store.connection() as db:
-                db.executemany("DELETE FROM app_settings WHERE key=?",
-                               ((f"nh_reject:{g}:{n}",) for g,n in pairs))
-            result = {"restored":len(pairs)}
+                batch = link_history.record(db,action,[(g,n,1,None) for g,n in pairs])
+            result = {"restored":len(pairs),"batch":batch}
         else:
             if cross.state["busy"]:
                 raise ValueError("正在更新匹配，请等索引完成后重新核对。")
@@ -88,8 +87,26 @@ def apply(cross, payload):
                     if action == "confirm" and db.execute("""SELECT 1 FROM cx.links WHERE gid=? OR nid=?
                             UNION ALL SELECT 1 FROM cx.manual WHERE gid=?""",(gid,nid,gid)).fetchone():
                         raise ValueError("所选作品已有其他匹配，请先逐部核对。未保存本批选择。")
-            result = (_merge(store,pairs,set()) if action == "confirm"
-                      else _merge(store,[],set(pairs)))
+            result = (_merge(store,pairs,set(),action) if action == "confirm"
+                      else _merge(store,[],set(pairs),action))
+    elif action=="wrong" and set(payload)=={"action","pairs"}:
+        pairs = list(_pairs(payload["pairs"]))
+        if len(pairs)!=1 or cross.state["busy"]:
+            raise ValueError("请在索引就绪后选择一对当前关联。")
+        gid,nid = pairs[0]
+        with cross.connection() as db:
+            if not db.execute("""SELECT 1 FROM cx.links WHERE gid=? AND nid=?
+                    UNION ALL SELECT 1 FROM cx.manual WHERE gid=? AND nid=?
+                    UNION ALL SELECT 1 FROM cx.lost WHERE gid=? AND nid=?""",(gid,nid)*3).fetchone():
+                raise ValueError("关联已变化，请重新核对。")
+        with store.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM app_settings WHERE key=?",(f"nh_link:{gid}",)).fetchone()
+            if row and row[0]!=str(nid):
+                raise ValueError("个人绑定已变化，请重新核对。")
+            changes = [(gid,0,nid,None)] if row else []
+            changes.append((gid,nid,None,1))
+            result = dict(rejected=1,batch=link_history.record(db,action,changes))
     else:
         raise ValueError("请选择有效的个人绑定操作。")
     try:

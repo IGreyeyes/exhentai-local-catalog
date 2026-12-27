@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>作品发现 · ExCatalog</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/records.css">
+  <link rel="stylesheet" href="/client-updates.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/shelf.css">
+  <link rel="stylesheet" href="/dual.css">
+  <link rel="stylesheet" href="/review.css">
+  <link rel="stylesheet" href="/discovery.css">
+  <script src="/trends.js" defer></script>
+  <script src="/review-dialog.js" defer></script>
+  <script src="/nh-links.js" defer></script>
+  <script src="/gallery-cards.js" defer></script>
+  <script src="/library-tools.js" defer></script>
+  <script src="/workspace.js" defer></script>
+  <script src="/shelf.js" defer></script>
+  <script src="/discovery.js" defer></script>
+</head>
+<body class="discovery-page">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="EX资料库首页">ExCatalog</a>
+      <div class="nav-caption">资料库</div>
+      <a class="nav-item" href="/"><span></span>综合搜索</a>
+      <a class="nav-item" href="/records"><span></span>已记录</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>E/EX 采集</a>
+      <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
+      <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
+      <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
+      <a class="nav-item nav-contact" href="/contact"><span></span>联系我们</a>
+    </aside>
+    <main id="main-content" tabindex="-1">
+      <header class="topbar"><span><strong id="page-title">作品发现</strong></span><div class="topbar-actions"></div></header>
+      <div class="main-content discover-content">
+        <header class="discover-heading">
+          <div><h1 id="discover-title"></h1><p id="discover-subtitle"></p></div>
+          <div id="discover-actions" class="discovery-row"></div>
+        </header>
+        <p id="discover-feedback" role="status" class="discovery-note" hidden></p>
+        <p id="discover-load" role="status" class="discovery-note">正在读取个人资料…</p>
+        <div id="discover-view" hidden>
+          <div id="discover-body"></div>
+          <section id="discover-results" class="results-section" hidden>
+            <div class="results-heading">
+              <div><h2 id="discover-list-title">作品</h2><p id="discover-count"></p></div>
+              <div class="record-display-controls">
+                <label class="link-target">打开作品时使用<select id="link-target" disabled>
+                  <option value="source">原记录来源</option>
+                  <option value="exhentai.org">ExHentai</option>
+                  <option value="e-hentai.org">E-Hentai</option>
+                  <option value="nhentai.net">N 站</option>
+                </select></label>
+              </div>
+            </div>
+            <div id="discover-select"></div>
+            <div id="discover-list"></div>
+            <nav id="discover-pages" class="discovery-row" aria-label="作品翻页"></nav>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+  <script src="/release-notes.js"></script>
+  <script src="/platform.js"></script>
+</body>
+</html>

@@ -40,6 +40,17 @@
 #windows button {min-height:32px;padding:5px 10px;font-size:12px}
 #windows .n-days input {height:32px}
 #job {margin-top:16px}
+#smart-options,#smart-preview {margin:12px 0}
+#smart-preview {border-left:3px solid var(--positive);padding:4px 0 4px 16px}
+#smart-preview h3 {font-size:15px}
+#smart-preview .n-actions {margin-top:12px}
+#smart-preview .n-plan>div {flex-wrap:wrap;gap:4px 12px}
+#smart-preview dd {overflow-wrap:anywhere}
+#n-log-panel {margin-top:14px}
+#n-log-items {list-style:none;margin:10px 0;padding:0;max-height:400px;overflow:auto}
+#n-log-items li {padding:10px 4px;border-top:1px solid var(--line);line-height:1.6;font-size:13px;overflow-wrap:anywhere}
+#n-log-items b {display:block;color:var(--text);font-weight:550}
+#n-log-items small {font-variant-numeric:tabular-nums}
 #job .n-head {font-size:14px}
 #new-task:not([hidden])+#job {padding-top:16px;border-top:1px solid var(--line)}
 #job-stats {display:flex;gap:7px 18px;flex-wrap:wrap;margin-bottom:6px}

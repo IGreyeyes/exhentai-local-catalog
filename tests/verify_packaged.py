@@ -118,11 +118,39 @@ def verify(program_directory=None):
             if b"test-packaged-proxy-password" in encrypted or b"test-packaged-proxy-user" in encrypted:
                 raise AssertionError("Packaged proxy preferences were not encrypted")
             for asset in ("network-settings.js", "network-settings.css", "cover-retry.js", "tag-suggestions.js",
-                          "tags.js", "tags.css", "nh-collector", "nh-collector.css", "nh-collector.js",
-                          "matches", "ranking", "trends", "trends.js", "insights.js", "dual.css", "insights.css"):
+                          "tags.js", "tags.css", "nh-collector", "nh-collector.css", "nh-collector.js", "smart-collection.js",
+                          "matches", "ranking", "trends", "trends.js", "insights.js", "dual.css", "insights.css",
+                          "review.js", "review-dialog.js", "review.css", "discovery.js", "library-tools.js",
+                          "discovery.css", "creator", "recommendations", "alerts", "following", "folders", "statistics"):
                 with opener.open(base + "/" + asset, timeout=10) as response:
                     if response.status != 200 or not response.read():
                         raise AssertionError(f"Packaged asset missing: {asset}")
+            if get("/api/cross/review")["ready"] or get("/api/cross/history")["total"] or get("/api/cross/batch")["busy"]:
+                raise AssertionError("An isolated first run cannot have personal decisions or an active review")
+            report["review"] = "review assets, idle status and empty private history"
+            private = "/api/discovery/"
+            if get(private+"recommendations")["total"] or get(private+"statistics")["states"] != {"watched":1}:
+                raise AssertionError("The clean fixture's one watched work must be excluded by default")
+            key = post(private+"folders",dict(action="create",name="Sample folder"),token)["id"]
+            post(private+"folders",dict(action="add",folders=[key],works=[1]),token)
+            if get(f"/api/search?site=ex&folder={key}")["total"]!=1:
+                raise AssertionError("E-only folder scope failed")
+            archive = post(private+"export",{},token)
+            post(private+"folders",dict(action="delete",id=key),token)
+            if post(private+"folders",dict(action="import",archive=archive),token)["inserted"]!=1:
+                raise AssertionError("Private folder roundtrip failed")
+            preset = post("/api/search/library",dict(action="save",name="English",query="tag=language:english"),token)
+            ref = preset["saved"][0]["id"]
+            post(private+"alerts",dict(action="watch",ref=ref,enabled=True),token)
+            timeout = time.monotonic()+8
+            while not get(private+"rules")["rules"][0]["checked"]:
+                if time.monotonic() > timeout:
+                    raise AssertionError("Initial discovery baseline did not finish")
+                time.sleep(.05)
+            if get(private+"alerts")["unread"]:
+                raise AssertionError("Baseline sent historical alerts")
+            post("/api/search/library",dict(action="remove",id=ref),token)
+            report["discovery"] = "E-only folder search and export/import, reading summary and saved filter baseline"
             nh = get("/api/nh/collector")
             if nh["job"] or nh["scheduled"] or nh["busy"] or nh["has_key"]:
                 raise AssertionError("N tasks must not start on a new client")
@@ -180,6 +208,21 @@ def verify(program_directory=None):
                 raise AssertionError('Packaged client version does not match this release')
             if get('/api/collector')['auto_pause_enabled'] or get('/api/collector')['schedule'] is not None:
                 raise AssertionError('Packaged collector must start with scheduled breaks disabled')
+            if nh.get("sample_timer") or get("/api/collector")["next_sample"]:
+                raise AssertionError("Daily samples must not be armed by startup")
+            if get("/api/nh/diagnostics")["events"]:
+                raise AssertionError("The clean N library should have no diagnostic events")
+            if not post("/api/maintenance/rating-check",{},token)["present"]:
+                raise AssertionError("The initial catalog should have its rating index")
+            quality = get("/api/reading-quality")["ex"]
+            if quality["known"]!=1 or quality["missing"] or get("/api/search/count?ex_updated=missing")["total"]:
+                raise AssertionError("Packaged quality and missing-read filter disagree")
+            post("/api/collector/settings",dict(host="e-hentai.org",collection_mode="smart",
+                                                smart=dict(target="missing")),token)
+            smart = post("/api/collector/preview",{},token)
+            if smart["pending"] or smart["skipped"]!=1 or get("/api/collector")["busy"]:
+                raise AssertionError("Smart preview must skip valid readings without any source requests")
+            report["smart_collection"] = "off by default, local preview, diagnostics, quality, rating index and missing filter passed"
             post('/api/collector/settings', {'host':'e-hentai.org','collection_mode':'recent',
                                              'recent_days':4,'skip_existing':True}, token)
             recent = post('/api/collector/preview', {}, token)
@@ -203,6 +246,13 @@ def verify(program_directory=None):
                     raise AssertionError("Packaged QQ QR image differs from the supplied asset")
             if get("/api/search?tag=language%3Aenglish")["total"] != 1:
                 raise AssertionError("Packaged search failed")
+            page_request = Request(base+"/api/search?site=ex",headers={"X-Search-View":"page"})
+            with opener.open(page_request,timeout=10) as response:
+                first = json.load(response)
+            stats = get("/api/search/coverage?site=ex")
+            if not (first["items"] and first["total"]==stats["total"]==1 and
+                    first.get("coverage_pending") and stats["favorite_coverage"]["known"]==1):
+                raise AssertionError("Packaged page and coverage queries disagree")
             or_result = get("/api/search?tag=language%3Aenglish&tag_mode=or")
             if or_result['total'] != 1 or or_result['tag_mode'] != 'or':
                 raise AssertionError('Packaged OR search failed')

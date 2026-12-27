@@ -1,5 +1,5 @@
 """Optional N index shared by the GitHub archive importer and the API collector."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import csv
 import errno
 import hashlib
@@ -16,6 +16,7 @@ from edition_match import evaluate, normalize
 from favorites import collection_error_details
 from network_settings import network_urlopen
 import observations
+import link_history
 
 
 REPOSITORY = "van-geaux/nh-metadata-archive"
@@ -61,6 +62,11 @@ def prepare_tables(db):
             WHERE uploaded IS NULL AND status='active';
         CREATE TABLE IF NOT EXISTS nh_tags(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS nh_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS nh_smart_queue(position INTEGER PRIMARY KEY, id INTEGER UNIQUE);
+        CREATE TABLE IF NOT EXISTS nh_issues(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, stamp INTEGER NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS clear_nh_issue AFTER UPDATE OF checked_at ON nh_details
+            WHEN NEW.checked_at IS NOT NULL AND NEW.checked_at IS NOT OLD.checked_at
+            BEGIN DELETE FROM nh_issues WHERE id=NEW.id; END;
         CREATE INDEX IF NOT EXISTS nh_favorites ON nh_details(favorites DESC,id DESC)
             WHERE favorites IS NOT NULL;
         CREATE INDEX IF NOT EXISTS nh_uploaded ON nh_details(uploaded DESC,id DESC);
@@ -148,20 +154,14 @@ def bind(catalog, payload):
     if nid is not None and (type(nid) is not int or not 0 <= nid <= 999999999999):
         raise ValueError("N 站编号无效。")
     with catalog.connection() as db:
-        if not db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone():
-            raise ValueError("本地目录没有这部作品。")
-    key = f"nh_link:{gid}"
+        exists = db.execute("SELECT 1 FROM gallery WHERE gid=?", (gid,)).fetchone()
     with catalog.favorites.connection() as db:
-        if nid and db.execute("""SELECT 1 FROM app_settings
-            WHERE key GLOB 'nh_link:*' AND key<>? AND value=?""", (key,str(nid))).fetchone():
-            raise ValueError("该编号已手动绑定到另一部作品，请先在跨站匹配中解除原绑定。")
-        if nid is None:
-            db.execute("DELETE FROM app_settings WHERE key=?", (key,))
-        else:
-            db.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (key, str(nid)))
-            if nid:
-                db.execute("DELETE FROM app_settings WHERE key=?", (f"nh_reject:{gid}:{nid}",))
-    return {"gid": gid, "id": nid}
+        db.execute("BEGIN IMMEDIATE")
+        if not exists and (nid is not None or not db.execute(
+                "SELECT 1 FROM app_settings WHERE key=?",(f"nh_link:{gid}",)).fetchone()):
+            raise ValueError("本地目录没有这部作品。")
+        batch = link_history.bind(db,gid,nid)
+    return {"gid":gid, "id":nid, "batch":batch}
 
 
 def read_manifest(fetch):
@@ -220,8 +220,9 @@ def metadata(path):
                   "known": 0, "checked_at": None, "missing_dates": 0, "has_details": False}
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nh_details'").fetchone():
             result["has_details"] = True
-            result["known"] = db.execute("SELECT count(*) FROM nh_details WHERE checked_at IS NOT NULL").fetchone()[0]
-            result["checked_at"] = db.execute("SELECT max(checked_at) FROM nh_details WHERE checked_at IS NOT NULL").fetchone()[0]
+            result["known"] = db.execute("SELECT count(*) FROM nh_details WHERE favorites IS NOT NULL").fetchone()[0]
+            result["checked_at"] = db.execute("""SELECT max(checked_at) FROM nh_details
+                WHERE checked_at IS NOT NULL AND favorites IS NOT NULL""").fetchone()[0]
             result["missing_dates"] = db.execute(
                 "SELECT count(*) FROM nh_details WHERE uploaded IS NULL AND status='active'").fetchone()[0]
         return result
@@ -232,6 +233,15 @@ class NHIndex:
         self.path = Path(directory).resolve() / "nh-catalog.sqlite3"
         self.network = network
         self.lock = threading.RLock()
+        # A preview, a foreground search and a coverage scan may run together.
+        # Only replacing files needs to wait for all three readers on Windows.
+        self.search_gate = threading.RLock()
+        self.preview_gate = threading.RLock()
+        self.coverage_gate = threading.RLock()
+        self.quality_gate = threading.RLock()
+        self.review_gate = threading.RLock()
+        self.discovery_gate = threading.RLock()
+        self.alert_gate = threading.RLock()
         self.cancel = threading.Event()
         self.thread = None
         self.closed = False
@@ -245,6 +255,12 @@ class NHIndex:
         self.state = {"busy": False, "phase": "idle", "message": "", "done": 0, "months": 0}
         self.refresh()
 
+    @contextmanager
+    def pause_searches(self):
+        with (self.search_gate, self.preview_gate, self.coverage_gate, self.quality_gate,
+              self.review_gate, self.discovery_gate, self.alert_gate):
+            yield
+
     def refresh(self):
         self.revision += 1
         self.info = {"available": False}
@@ -252,7 +268,8 @@ class NHIndex:
             try:
                 self.info = metadata(self.path)
                 with closing(sqlite3.connect(self.path)) as db:
-                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='inserted_detail'").fetchone():
+                    if db.execute("""SELECT count(*) FROM sqlite_master
+                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes')""").fetchone()[0] < 3:
                         prepare_tables(db)
                         title_indexes(db)
                         db.commit()
@@ -359,7 +376,8 @@ class NHIndex:
                     "SELECT 1 FROM info LIMIT 1").fetchone():
                 with db:
                     for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state",
-                                  "nh_covers", "favorite_history", "nh_dirty", "feed_pairs", "feed_only"):
+                                  "nh_covers", "favorite_history", "nh_dirty", "feed_pairs", "feed_only",
+                                  "nh_smart_queue", "nh_issues"):
                         db.execute("DELETE FROM " + table)
                     db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
@@ -413,6 +431,10 @@ class NHIndex:
                         WHERE d.status<>'archive'""")
                     db.execute("INSERT INTO nh_tags SELECT * FROM old.nh_tags")
                     db.execute("INSERT INTO nh_state SELECT * FROM old.nh_state")
+                    if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_smart_queue'").fetchone():
+                        db.execute("INSERT INTO nh_smart_queue SELECT * FROM old.nh_smart_queue")
+                        db.execute("""INSERT INTO nh_issues SELECT * FROM old.nh_issues
+                            WHERE id IN (SELECT id FROM works)""")
                     if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='favorite_history'").fetchone():
                         db.execute("INSERT OR REPLACE INTO favorite_history SELECT * FROM old.favorite_history")
                         db.execute("INSERT OR REPLACE INTO nh_covers SELECT * FROM old.nh_covers")
@@ -437,7 +459,7 @@ class NHIndex:
                 stage = self.path.with_suffix(".partial")
                 self._build(revision, months, stage)
                 info = metadata(stage)
-                with self.lock:
+                with self.pause_searches(), self.lock:
                     self._check()
                     stage.replace(self.path)
                     self.info = info

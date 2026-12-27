@@ -11,6 +11,60 @@
   let identityLoadedKey="",identityChecked=null,identityLocalMessage=null,identityEditing=false;
   let catalogRequest=null,catalogLocalError="",catalogConnectionError="",catalogUnconfirmed=false,actionRevision=0;
   let onlinePending=false,onlineError="",onlineUnknownId=null;
+  let ratingChecked=null,ratingLocal="",ratingIssue=false,ratingLastId="";
+  const indexSize=bytes=>bytes>0&&bytes<1024**2?number(Math.ceil(bytes/1024))+" KiB":size(bytes);
+  function ratingNote(text,bad=false){
+    ui("rating-note").textContent=text;
+    ui("rating-note").classList.toggle("error",bad);
+  }
+  function renderRating(working){
+    const task=state?.kind==="rating-build"?state:null;
+    const running=Boolean(task?.busy);
+    if(task&&ratingLastId!==task.id){
+      ratingLastId=task.id;
+      ratingLocal="";
+    }
+    ui("rating-check").disabled=working;
+    ui("rating-build").hidden=running||!ratingChecked||ratingChecked.present||task?.result?.present&&!ratingLocal;
+    ui("rating-build").disabled=working;
+    ui("rating-cancel").hidden=!running;
+    ui("rating-cancel").disabled=busy||!token||task?.phase==="cancelling"||task?.step>=4;
+    ui("rating-progress").hidden=!running;
+    if(running){
+      if(task.step)ui("rating-progress").value=task.step;else ui("rating-progress").removeAttribute("value");
+      const sec=Math.max(0,Math.floor((Date.now()-Date.parse(task.started_at))/1000));
+      const stage=task.step?"第 "+task.step+" / 4 步 · ":"";
+      ratingNote(catalogConnectionError||ratingLocal||stage+task.message+" 已用 "+sec+" 秒。",!!catalogConnectionError||ratingIssue);
+    }else if(ratingLocal)ratingNote(ratingLocal,ratingIssue);
+    else if(task){
+      const added=task.result?.added;
+      ratingNote(task.message+(added?" 目录新增 "+indexSize(added)+"。":""),
+        ["failed","interrupted"].includes(task.phase));
+    }
+  }
+  ui("rating-check").onclick=async()=>{
+    if(busy)return;
+    actionRevision++;
+    ratingChecked=null;
+    ratingLocal="正在检查本地目录和磁盘空间…";ratingIssue=false;
+    busy=true;controls();
+    try{
+      const response=await fetch("/api/maintenance/rating-check",{method:"POST",
+        headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:"{}",signal:AbortSignal.timeout(30000)});
+      const data=await response.json();
+      if(!response.ok)throw Error(data.error||"检查索引失败，请稍后重试。");
+      ratingChecked=data;
+      ratingLocal=data.present?"检查完成，平均评分索引已就绪。":
+        "目录中缺少评分索引。共 "+number(data.total)+" 部，预计新增约 "+indexSize(data.estimate)+
+        "，可用 "+size(data.free)+"。排序和事务日志另需临时空间。";
+    }catch(e){
+      ratingIssue=true;
+      ratingLocal=e.name==="TimeoutError"||e instanceof TypeError||e instanceof SyntaxError
+        ?"暂时无法确认索引状态，请检查服务后重试。":e.message;
+    }finally{busy=false;controls()}
+  };
+  ui("rating-build").onclick=()=>action("rating-build");
+  ui("rating-cancel").onclick=()=>action("rating-cancel",{id:state?.id});
   const identityApiAvailable=()=>Boolean(state?.collector_identity?.collector_id&&typeof state?.collector_identity_initialized==="boolean");
   function identityMessage(text,error=false){identityLocalMessage={text,error};ui("collector-identity-feedback").textContent=text;ui("collector-identity-feedback").classList.toggle("error",error);}
   function identityMatches(){return Boolean(identityChecked&&identityChecked.current_id===state?.collector_identity?.collector_id&&identityChecked.key===fileKey(ui("collector-identity-file").files[0]));}
@@ -67,6 +121,7 @@
   function message(text,error=false){ui("maintenance-status").textContent=text;ui("maintenance-status").classList.toggle("error",error);}
   function controls(){
     const working=Boolean(busy||catalogUnconfirmed||favoritesRequest?.awaiting||state?.busy||window.catalogStopped||!token||!state);
+    renderRating(working);
     for(const id of ["catalog-run","catalog-auto","catalog-backup"])ui(id).disabled=working||!state?.online_catalog;
     ui("catalog-run").textContent=onlinePending||state?.busy&&state.kind==="catalog-online"?"正在更新…":"立即更新";
     ["maintenance-backup","backup-full","maintenance-prepare","archive-sha256","maintenance-stop","maintenance-stop-request","backup-directory","backup-save-directory","backup-default-directory","backup-automatic","backup-browse","restore-browse","restore-directory","restore-full","maintenance-check-restore"].forEach(id=>ui(id).disabled=working);
@@ -324,6 +379,8 @@
   async function action(name,payload={}){
     if(busy)return false;
     actionRevision++;
+    const rating=name==="rating-build"||name==="rating-cancel";
+    if(rating){ratingIssue=false;ratingLocal=name==="rating-build"?"正在提交补建任务…":"正在请求取消…"}
     const catalogAction=["prepare","apply"].includes(name);
     const onlineAction=name==="catalog-online",catalogSettings=name==="catalog-settings";
     const settingFeedback=ui("catalog-setting-result");
@@ -340,6 +397,7 @@
       const timeout=prepareFavorites?15000+Math.ceil(payload.size/1024**2)*5000:15000;
       const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction||catalogSettings||onlineAction?{signal:AbortSignal.timeout(timeout)}:{})});
       const result=await response.json();if(!response.ok){const error=new Error(result.error||"操作失败");error.rejected=true;throw error;}
+      if(rating)ratingLocal="";
       if(favoritesAction){if(prepareFavorites){favoritesTaskId=result.requested_id;favoritesFileKey=fileKey(payload);}favoritesLocalMessage=null;favoritesRequest=null;}
       if(name==="stop"){
         window.catalogStopped=true;ui("connection").textContent="本地服务正在退出";
@@ -356,6 +414,10 @@
       }
       return true;
     }catch(error){
+      if(rating){
+        ratingIssue=true;
+        ratingLocal=error.rejected?error.message:"暂时无法确认操作结果，请核对后台进度或重新检查索引。";
+      }
       if(catalogSettings){
         settingFeedback.textContent=error.rejected?error.message:"暂时无法确认设置是否保存，正在重新读取。";
         settingFeedback.classList.add("error");renderOnlineCatalog();
@@ -474,5 +536,6 @@
   controls();
   (async()=>{try{const response=await fetch("/api/status");if(!response.ok)throw new Error();const data=await response.json();token=data.action_token||"";window.nhLinks.setupMaintenance(data.nh_catalog,token);await refresh();}catch(error){message("维护工具未连接，请重启服务后刷新。",true);}})();
   setInterval(refresh,3000);
+  setInterval(()=>{if(state?.kind==="rating-build"&&state.busy)renderRating(true)},1000);
   setInterval(()=>{if(catalogRequest||state?.busy&&["prepare","apply"].includes(state.kind))renderCatalog();},1000);
 })();

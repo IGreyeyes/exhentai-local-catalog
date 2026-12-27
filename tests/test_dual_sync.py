@@ -86,6 +86,46 @@ class DualFeedTests(unittest.TestCase):
     def package(self,name):
         return self.publisher.root/self.publisher.data["channels"][name]["full"]["sha256"]
 
+    def test_private_discovery_stays_local_and_signed_changes_trigger_alerts(self):
+        import discovery
+        import discovery_alerts as alerts
+        import personal_library
+        import recommendations
+        import search_library
+        from sync_pack import public_rows
+        self.sender.cross = self.cross
+        with self.sender.favorites.connection() as db:
+            before = list(public_rows(db))
+        folder = personal_library.change(self.cross,dict(action="create",name="private-folder"))["id"]
+        personal_library.change(self.cross,dict(action="add",folders=[folder],works=[1,2]))
+        alerts.manage(self.cross,dict(action="follow",ref="artist:blue"))
+        recommendations.feedback(self.cross,dict(action="less",work=3))
+        with self.sender.favorites.connection() as db:
+            self.assertEqual(list(public_rows(db)),before)
+        channels = {name:self.package(name) for name in sync_channels.LABELS}
+        self.run_sync()
+        cross = self.recipient.cross = CrossIndex(self.recipient,self.local)
+        self.addCleanup(cross.close)
+        cross.start()
+        cross.thread.join(10)
+        self.assertTrue(cross.state["ready"])
+        self.assertFalse(discovery.read(cross,"rules",{})["rules"])
+        self.assertFalse(discovery.read(cross,"folders",{})["folders"])
+        self.assertFalse(discovery.read(cross,"recommendations",{})["hidden"])
+        saved = search_library.manage(self.recipient,dict(action="save",query="site=nh&nh_min=900",name="新达标"))
+        alerts.manage(cross,dict(action="watch",ref=saved["saved"][0]["id"],enabled=True))
+        worker = alerts.AlertWorker(cross)
+        self.assertEqual(worker.run()["added"],0)
+        with closing(sqlite3.connect(self.index.path)) as db,db:
+            db.execute("UPDATE nh_details SET favorites=987,checked_at=? WHERE id=151",(self.stamp+1,))
+        self.publish()
+        for name in ("nh_catalog","nh_matches","ex_history"):
+            self.assertEqual(channels[name],self.package(name))
+        self.run_sync()
+        self.assertEqual(worker.run()["added"],1)
+        self.assertEqual(discovery.read(cross,"alerts",{})["items"][0]["nid"],151)
+        self.assertEqual(worker.run(True)["added"],0)
+
     def test_signed_channels_are_public_only_and_old_clients_keep_format(self):
         info=verify(json.loads(self.publisher.manifest()),self.publisher.status()["public_key"])
         self.assertEqual(info["format"],1)

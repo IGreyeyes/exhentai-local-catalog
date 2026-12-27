@@ -17,7 +17,7 @@ import threading
 import tempfile
 import time
 
-from initialize_catalog import initialize
+from initialize_catalog import initialize, RATING_INDEX
 import catalog_download
 import nh_catalog
 from prepare_database import prepare, inspect_database
@@ -204,6 +204,54 @@ class LibraryMaintenance:
         self.translation_check_memory = None
         self.prepared_favorites_file = self.data/"prepared-favorites-import.json"
         self.prepared_favorites_lock = threading.Lock()
+
+    def rating_status(self):
+        with closing(sqlite3.connect(self.catalog_path.as_uri()+"?mode=ro",uri=True)) as db:
+            present = any(r[1] == "local_active_rating" for r in db.execute("PRAGMA index_list(gallery)"))
+            rows = db.execute("SELECT count(*) FROM gallery").fetchone()[0]
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        # Account for rating, gid, rowid and B-tree overhead. Temporary sort
+        # files and the rollback journal may use additional space.
+        estimate = 0 if present else max(page_size, rows*24)
+        return dict(present=present, total=rows, estimate=estimate, free=shutil.disk_usage(self.data).free)
+
+    def build_rating_index(self, cancel, step):
+        step(1, "正在检查目录和可用空间…")
+        status = self.rating_status()
+        if status["present"]:
+            return dict(message="平均评分索引已存在，无需重复建立。", present=True, added=0)
+        if status["free"] < status["estimate"]:
+            raise ValueError("磁盘剩余空间不足，请释放空间后再试。")
+        before = self.catalog_path.stat().st_size
+        with closing(sqlite3.connect(self.catalog_path.as_uri()+"?mode=rw",uri=True,timeout=5)) as db:
+            db.set_progress_handler(lambda: int(cancel.is_set()),10000)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                step(2, "正在按评分整理有效作品并建立索引…")
+                db.execute("CREATE INDEX local_active_rating ON "+RATING_INDEX)
+                step(3, "正在核对索引和目录完整性…")
+                db.execute("ANALYZE local_active_rating")
+                if db.execute("PRAGMA quick_check(gallery)").fetchone()[0] != "ok":
+                    raise ValueError("目录检查未通过，索引未提交。")
+                db.execute("""SELECT gid FROM gallery INDEXED BY local_active_rating
+                    WHERE removed=0 AND replaced=0 AND expunged=0
+                    ORDER BY CAST(rating AS REAL) DESC,gid DESC LIMIT 1""").fetchone()
+                step(4, "正在提交已核对的评分索引…")
+                db.set_progress_handler(None,0)
+                db.commit()
+            except sqlite3.Error as error:
+                if cancel.is_set() and getattr(error,"sqlite_errorcode",0)==sqlite3.SQLITE_INTERRUPT:
+                    raise InterruptedError("已取消补建，原目录和个人资料保留。") from None
+                reason = {"SQLITE_FULL":"磁盘空间不足","SQLITE_BUSY":"目录被占用",
+                          "SQLITE_READONLY":"目录不可写","SQLITE_LOCKED":"目录被占用"}.get(
+                              getattr(error,"sqlite_errorname",""),"请核对目录权限、完整性和剩余空间")
+                raise ValueError(f"未能补建平均评分索引，{reason}。") from None
+            finally:
+                db.set_progress_handler(None,0)
+                if db.in_transaction:
+                    db.rollback()
+        return dict(message="平均评分索引已补建并通过检查，无需重新导入目录。", present=True,
+                    added=max(0,self.catalog_path.stat().st_size-before))
 
     def export_favorites(self):
         return export_transfer(self.data/"favorites.sqlite3")
@@ -706,6 +754,7 @@ class MaintenanceManager:
         self.pending_auto=None
         self.picker_lock=threading.Lock()
         self.exporting_favorites = False
+        self.rating_cancel = threading.Event()
 
     def choose_directory(self,purpose,initial=""):
         if purpose not in {"backup","restore"}:raise ValueError("文件夹选择用途不正确。")
@@ -893,6 +942,21 @@ finally:
         finally:
             self.clear_online_stage()
 
+    def cancel_rating(self, identifier):
+        with self.lock:
+            if (not self.state.get("busy") or self.state["kind"] != "rating-build"
+                    or self.state.get("id") != identifier or self.state.get("step",0) >= 4):
+                raise ValueError("该补建任务已结束或正在提交，请核对结果。")
+            self.rating_cancel.set()
+            self.publish("正在取消补建并回滚本次修改…",phase="cancelling")
+        return self.status()
+
+    def rating_step(self, number, message):
+        with self.lock:
+            if self.rating_cancel.is_set():
+                raise InterruptedError("已取消补建，原目录和个人资料保留。")
+            self.publish(message,step=number)
+
     def start(self,kind,include_catalog=False,expected_sha256="",identifier="",allow_older=False,reason="手动备份",restore_path="",favorites_path="",identity=None,expected_collector_id="",create_backup=True,automatic=False):
         with self.lock:
             if self.stopping:raise ValueError("服务正在停止，暂时不能启动维护。")
@@ -906,6 +970,10 @@ finally:
                 if self.sync_running():
                     raise ValueError("请等待同步或发布任务结束。")
                 create_backup=self.settings.get("catalog_backup",False)
+            elif kind == "rating-build":
+                if self.sync_running():
+                    raise ValueError("请等待同步或发布任务结束。")
+                self.rating_cancel.clear()
             elif kind not in {"backup","prepare","apply","prepare-restore","restore","translations-check","translations-update","favorites-prepare","favorites-import","collector-identity-import"}:raise ValueError("未知维护操作。")
             if kind == "collector-identity-import":
                 if not isinstance(identity, dict):raise ValueError("请先检查采集身份文件。")
@@ -962,7 +1030,9 @@ finally:
             else:
                 self.publish("正在暂停采集并等待当前请求结束")
                 with self.exclusive():
-                    if kind=="favorites-import":result=self.engine.import_favorites(identifier,self.on_favorites_merged,self.publish)
+                    if kind=="rating-build":
+                        result=self.engine.build_rating_index(self.rating_cancel,self.rating_step)
+                    elif kind=="favorites-import":result=self.engine.import_favorites(identifier,self.on_favorites_merged,self.publish)
                     elif kind=="collector-identity-import":
                         result=self.engine.import_collector_identity(identity,expected_collector_id,self.publish)
                         self.on_favorites_merged()
@@ -971,7 +1041,7 @@ finally:
                 message=result["message"]
             self.finish(message,"completed",result)
         except InterruptedError as error:
-            self.finish(str(error),"interrupted")
+            self.finish(str(error),"cancelled" if kind=="rating-build" and self.rating_cancel.is_set() else "interrupted")
         except Exception as error:
             self.finish("维护未完成："+str(error),"failed")
         finally:

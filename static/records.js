@@ -265,6 +265,7 @@
     $("select-record-page").checked=Boolean(pageIds.length&&selectedOnPage===pageIds.length);
     $("select-record-page").indeterminate=selectedOnPage>0&&selectedOnPage<pageIds.length;
     $("apply-bulk-state").disabled=loading||actionBusy||!selected.size;
+    folderButton.disabled=loading||actionBusy||!selected.size;
   }
   function rememberPosition(){history.replaceState({...history.state,recordY:scrollY},"",location.href)}
   if("scrollRestoration" in history)history.scrollRestoration="manual";
@@ -361,6 +362,10 @@
   $("records-page").onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();pageTo(event.target.value);}};
   $("select-record-page").onchange=event=>{for(const item of current?.items||[]){event.target.checked?selected.add(item.gid):selected.delete(item.gid);}updateCards();};
   $("clear-record-selection").onclick=()=>{selected.clear();updateCards();};
+  const folderButton=window.libraryTools.button("加入收藏夹",()=>{
+    window.libraryTools.pick([...selected],"add",$("record-action-feedback"),()=>{selected.clear();updateCards()});
+  });
+  $("clear-record-selection").before(folderButton);
   $("apply-bulk-state").onclick=()=>setState([...selected],$("bulk-record-state").value,true);
   $("record-view").value=view;
   $("record-view").disabled=true;
@@ -381,7 +386,7 @@
       window.galleryCards.renderRatingGuide(status.favorite_rating_system);
       actionToken=status.action_token||"";
       window.nhLinks.setup(status.nh_catalog,preferences.title_links,actionToken,
-        ()=>{if(current)render();},()=>{if(current&&!loading)load(current.page,false,false);});
+        ()=>{if(current)render();},()=>current&&!loading&&load(current.page,false,false));
       window.tagSuggestions.setup(status,preferences);
       if(views.includes(preferences.records_view))view=preferences.records_view;
       else if(legacyView)await post("view",{view:legacyView});

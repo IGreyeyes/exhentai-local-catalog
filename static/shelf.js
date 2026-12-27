@@ -58,6 +58,24 @@
     browse.href=location.href;
   }
   links[0].after(browse);
+  const alerts=pageLink("/alerts","bell","新作提醒");
+  const unread=make("small");
+  alerts.append(unread);
+  links[0].after(pageLink("/recommendations","sparkles","为你推荐"),alerts,
+    pageLink("/following","users","我的关注"),pageLink("/folders","folder","我的收藏夹"));
+  async function refreshUnread(){
+    if(document.hidden||window.catalogStopped)return;
+    try{
+      const response=await fetch("/api/discovery/unread");
+      if(!response.ok)throw Error();
+      const data=await response.json();
+      unread.textContent=data.unread?data.unread.toLocaleString():"";
+      unread.title=data.unread+" 部未查看";
+    }catch{unread.textContent="·";unread.title="暂时无法确认未查看数量"}
+  }
+  document.addEventListener("catalog:alerts",refreshUnread);
+  document.addEventListener("visibilitychange",refreshUnread);
+  refreshUnread();setInterval(refreshUnread,60000);
   const nCollector=make("a","nav-item nav-nh-collector","N 站采集");
   nCollector.href="/nh-collector";
   nCollector.prepend(icon("layers"));
@@ -74,7 +92,7 @@
   const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};
   const reading=make("div","rail-states");
-  reading.append(make("div","nav-caption","阅读状态"));
+  reading.append(make("div","nav-caption","个人中心"),pageLink("/statistics","chart-no-axes-column","阅读统计"));
   const stateLinks={};
   for(const [key,name] of Object.entries(stateNames)){
     const link=make("a","nav-item",name);
@@ -263,7 +281,7 @@
   }
   document.addEventListener("keydown",e=>{
     if(e.key==="Escape")hideNav();
-    if(!details.panel.open||e.altKey||e.ctrlKey||e.metaKey)return;
+    if(!details.panel.open||document.querySelector(".review-dialog[open],.folder-dialog[open]")||e.altKey||e.ctrlKey||e.metaKey)return;
     if(e.key==="ArrowLeft")move(-1);
     if(e.key==="ArrowRight")move(1);
   });
@@ -315,6 +333,7 @@
     const footer=works.querySelector(".saved-card-footer");
     intro.append(cover,info);
     details.body.replaceChildren(intro,count,make("h3","","阅读状态"),states,status,tags,footer);
+    if(item.metadata_available)window.libraryTools?.detail(status,item);
     const stamps=make("div","reading-stamps");
     count.after(stamps);
     const paired=make("p","paired-reading","当前合并显示最新标记和两站点开次数。解绑后分别显示原记录，合并期间的操作保留在 E/EX。");

@@ -3,6 +3,13 @@ const $ = id => document.getElementById(id);
 const number = value => Number(value).toLocaleString("zh-CN");
 let tags = [], excludeTags = [], blacklistTags = [], suggestions = [], activeSuggestion = -1, suggestionTimer, suggestionRequest, suggestionKind = "include";
 let searchRequest, responseData, submittedFilters;
+let folderScope="";
+const selection=window.libraryTools.selection($("search-selection"),()=>{
+  if(folderScope&&responseData)search(responseData.page,false,false);
+});
+document.addEventListener("catalog:folders-changed",()=>{
+  if(folderScope&&responseData)search(responseData.page,false,false);
+});
 let catalogActionToken = "", blacklistBusy = false;
 let excludeSet = "";
 const bulk = window.tagExclusions;
@@ -11,14 +18,35 @@ let searchView="thumbnails";
 const formCategory=window.galleryCards.categoryFilter($("category"),"作品分类");
 const searchCategory=window.galleryCards.categoryFilter($("search-category"));
 const tagLabels = new Map();
-const dualFields = ["ex_min","ex_max","nh_min","nh_max","matching"];
+const dualFields = ["ex_min","ex_max","nh_min","nh_max","matching",
+  "ex_updated","ex_from","ex_to","nh_updated","nh_from","nh_to"];
+function dateVisibility() {
+  let any = false;
+  for(const key of ["ex","nh"]){
+    const custom = $(key+"_updated").value==="custom";
+    $(key+"_dates").hidden=!custom;
+    for (const suffix of ["_from","_to"]) $(key+suffix).disabled=!custom;
+    any ||= custom;
+  }
+  $("read-date-note").hidden=!any;
+}
+function dateError() {
+  for (const [key,label] of [["ex","E/EX"],["nh","N 站"]]) {
+    if ($(key+"_updated").value!=="custom") continue;
+    const a=$(key+"_from").value,b=$(key+"_to").value;
+    if(!a&&!b) return label+" 请至少选一个日期。";
+    if(a&&b&&a>b) return label+" 结束日期不能早于开始日期。";
+  }
+  return "";
+}
+for(const key of ["ex","nh"]) $(key+"_updated").oninput=dateVisibility;
 const site = () => $("search-form").elements.site.value;
 const chooseSite = value => {
   const input = [...$("search-form").elements.site].find(el => el.value === value);
   (input || $("search-form").elements.site[0]).checked = true;
   siteNote();
 };
-const changesScope = params => params.has("complete") || params.has("site") || dualFields.some(k=>params.has(k));
+const changesScope = params => params.has("folder") || params.has("complete") || params.has("site") || dualFields.some(k=>params.has(k));
 const crossFilter = params => changesScope(params) ||
   ["nh_favorites","nh_favorites_asc","nh_posted","ex_posted","favorites_asc"].includes(params.get("sort"));
 let indexInfo = {};
@@ -47,9 +75,13 @@ function siteNote() {
   })[site()];
 }
 function readDual(params) {
+  folderScope=params.get("folder")||"";
+  $("folder-scope").hidden=!folderScope;
+  $("folder-scope").querySelector("strong").textContent=folderScope?"收藏夹范围 · #"+folderScope:"";
   chooseSite(params.get("site") || "ex");
   $("complete-only").checked=params.get("complete")==="1";
   for (const k of dualFields) $(k).value = params.get(k) || (k==="matching" ? "any" : "");
+  dateVisibility();
 }
 async function dashboard() {
   try {
@@ -148,6 +180,14 @@ function renderQueryInfo() {
     ...["ex","nh"].map(prefix=>{
       const low = $(prefix+"_min").value, high = $(prefix+"_max").value;
       return (low || high) && (prefix==="ex"?"E/EX":"N 站")+" 收藏 "+(low||"0")+"–"+(high||"不限");
+    }),
+    ...["ex","nh"].map(key=>{
+      const mode=$(key+"_updated");
+      if(!mode.value)return "";
+      if(mode.value==="unmatched")return mode.selectedOptions[0].textContent;
+      return (key==="ex"?"E/EX":"N 站")+" "+(mode.value==="custom"
+        ? ($(key+"_from").value||"不限")+"～"+($(key+"_to").value||"不限")
+        : mode.selectedOptions[0].textContent);
     }),
     $("matching").value!=="any" && $("matching").selectedOptions[0]?.textContent,
     $("include-inactive").checked && "含历史版本",!$("use-tag-blacklist").checked && "未应用黑名单"].filter(Boolean);
@@ -295,9 +335,10 @@ function typedTag(raw){
 }
 function filters() {
   const params = new URLSearchParams();
+  if(folderScope)params.set("folder",folderScope);
   const minimum=Number($("minimum").value);
   if(site()!=="ex" || (!minimum && !tags.length && !$("title-input").value.trim() && !$("tag-input").value.trim())) params.set("site",site());
-  for(const key of dualFields) if($(key).value && $(key).value!=="any") params.set(key,$(key).value);
+  for(const key of dualFields) if(!$(key).disabled && $(key).value && $(key).value!=="any") params.set(key,$(key).value);
   tags.forEach(tag => params.append("tag", tag));
   params.set("tag_mode", $("tag-mode").value);
   if (excludeSet) params.set("exclude_set", excludeSet);
@@ -355,6 +396,9 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     renderTags();
   }
   if (!submittedFilters) return;
+  if(fresh)selection.reset(true);
+  resetStream();
+  $("search-browse").hidden=true;
   if(updateHistory)rememberPosition();
   searchRequest?.abort();
   const request = new AbortController();
@@ -364,6 +408,7 @@ async function search(page = 1, fresh = true, updateHistory = true) {
   message(); hideSuggestions(); setBusy(true);
   $("filter-feedback").hidden=true;
   $("start-dashboard").hidden=true;
+  $("favorite-coverage").hidden=true;
   $("pagination").hidden = true;
   $("results-heading").textContent="搜索结果";
   $("results-summary").textContent = "正在检索全部匹配记录…";
@@ -373,7 +418,9 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     if (request.signal.aborted) return;
     await bulk.pack(params, catalogActionToken, request.signal);
     if (request.signal.aborted) return;
-    const response = await fetch(`/api/search?${params}`, {signal:request.signal});
+    const response = await fetch(`/api/search?${params}`, {
+      signal:request.signal, headers:{"X-Search-View":"page"}
+    });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "搜索失败，请重试。");
     if (request.signal.aborted) return;
@@ -395,13 +442,16 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     submittedFilters = new URLSearchParams(params);
     submittedFilters.delete("page");
     responseData = data;
+    firstLoaded=data.page;
+    if(data.folder_name)$("folder-scope").querySelector("strong").textContent="仅搜索「"+data.folder_name+"」";
     renderResults();
+    if (data.coverage_pending) loadCoverage(data, request);
     params.set("page", String(data.page));
     if (updateHistory) pushSearch(params);
     saveSearchSession();
     if (updateHistory && (fresh || data.page===1)) rememberSearch(submittedFilters);
   } catch (error) {
-    if (error.name === "AbortError") return;
+    if (request.signal.aborted || error.name === "AbortError") return;
     responseData = null;
     $("results").replaceChildren();
     $("favorite-coverage").hidden=true;
@@ -409,26 +459,68 @@ async function search(page = 1, fresh = true, updateHistory = true) {
     message(error.message === "Failed to fetch" ? "本地服务连接已中断，请重新双击启动搜索。" : error.message);
   } finally { if (searchRequest === request) setBusy(false); }
 }
+async function loadCoverage(data, request) {
+  if (request.signal.aborted || responseData !== data) return;
+  data.coverage_error = "";
+  renderCoverage(data);
+  try {
+    const headers = data.read_at ? {"X-Search-Time":String(data.read_at)} : {};
+    const r = await fetch("/api/search/coverage?"+submittedFilters, {signal:request.signal,headers});
+    const stats = await r.json();
+    if (request.signal.aborted || responseData !== data) return;
+    if (r.status === 503) throw Error("统计超时或资料库正忙，请稍后重试。");
+    if (!r.ok) throw Error(stats.error || "未收到统计结果。");
+    if (stats.coverage_stale || stats.total !== data.total || (data.read_version && data.read_version!==stats.read_version)) {
+      data.coverage_stale = true;
+      throw Error("采集数据或匹配关系已变化，请刷新当前列表。");
+    }
+    if (!stats.favorite_coverage || !stats.favorite_rating_ratio_coverage) throw Error("未收到完整统计。");
+    data.favorite_coverage = stats.favorite_coverage;
+    data.favorite_rating_ratio_coverage = stats.favorite_rating_ratio_coverage;
+    data.coverage_pending = false;
+  } catch (error) {
+    if (request.signal.aborted) return;
+    data.coverage_error = error.message === "Failed to fetch" || error instanceof SyntaxError
+      ? "连接中断，暂时无法确认统计结果。" : error.message;
+  }
+  if (!request.signal.aborted && responseData === data) renderCoverage(data);
+}
+function renderCoverage(data) {
+  const note = $("favorite-coverage");
+  const coverage=data.favorite_coverage;
+  note.hidden = !(coverage || data.coverage_pending);
+  if (data.coverage_error) {
+    const retry = element("button","button secondary small",data.coverage_stale?"刷新列表":"重试统计");
+    retry.type="button";
+    retry.onclick=()=>data.coverage_stale?search(data.page,false,false):loadCoverage(data,searchRequest);
+    note.replaceChildren("收藏数统计未完成。"+data.coverage_error+" ",retry);
+  } else if (data.coverage_pending) {
+    note.textContent="正在统计收藏数覆盖率，可以继续浏览或翻页。";
+  }
+  if (coverage?.nh_known!=null) {
+    note.textContent =
+      "已知收藏数 · E/EX "+number(coverage.known)+" 部 · N 站 "+number(coverage.nh_known)+" 部。未知值排在最后，收藏数 0 参与排序。";
+  } else if (coverage) {
+    note.textContent=`收藏数已获取 ${number(coverage.known)} / ${number(coverage.total)} 条 · 最近 ${coverage.fresh_days} 天采集 ${number(coverage.fresh)} 条。`+(coverage.complete?"已覆盖本次搜索的全部匹配记录。":"收藏排名仅覆盖已采集部分，未知值排在最后。");
+    note.textContent+=` 收藏/评分可评级 ${number(data.favorite_rating_ratio_coverage.known)} / ${number(data.total)} 条（至少 20 人评分）。`;
+  }
+}
 function renderResults() {
   document.dispatchEvent(new Event("catalog:filters-changed"));
   const data = responseData;
   if (!data) return;
   window.nhLinks.updatePanel(data.nh_catalog);
-  const coverage=data.favorite_coverage;
-  if(coverage) {
-    $("favorite-coverage").hidden=false;
-    $("favorite-coverage").textContent=`收藏数已获取 ${number(coverage.known)} / ${number(coverage.total)} 条 · 最近 ${coverage.fresh_days} 天采集 ${number(coverage.fresh)} 条。`+(coverage.complete?"已覆盖本次搜索的全部匹配记录。":"收藏排名仅覆盖已采集部分，未知值排在最后。");
-    $("favorite-coverage").textContent+=` 收藏/评分可评级 ${number(data.favorite_rating_ratio_coverage.known)} / ${number(data.total)} 条（至少 20 人评分）。`;
-    if (coverage.nh_known!=null) $("favorite-coverage").textContent =
-      "已知收藏数 · E/EX "+number(coverage.known)+" 部 · N 站 "+number(coverage.nh_known)+" 部。未知值排在最后，收藏数 0 参与排序。";
-  }
+  renderCoverage(data);
   window.collectorUI?.updateControls();
+  $("search-browse").hidden=!data.total&&!folderScope;
+  $("search-browse").querySelector(".browse-mode").hidden=!data.total;
   const excludedCount=data.exclude_count;
   $("results-summary").textContent = `共 ${number(data.total)} 条匹配记录 · ${(data.elapsed_ms/1000).toFixed(2)} 秒 · ${data.include_inactive ? "包含历史及不可见记录" : "已排除移除、隐藏及旧版本"}${excludedCount?` · 排除 ${number(excludedCount)} 个标签`:""}`;
   if(submittedFilters?.has("complete"))$("results-summary").textContent+=" · 仅资料完整";
   const minimum=submittedFilters.get("min_rating");
   if(minimum)$("results-summary").textContent+=" · E/EX 平均评分 ≥ "+minimum+" 分";
   if (!data.total) {
+    selection.update([],folderScope);
     const empty = element("div", "empty-state");
     empty.append(element("h3", "", "没有找到符合条件的作品"), element("p", "", minimum
       ? "试着降低或清空最低评分后再搜索。没有 E/EX 平均评分的作品不会出现在筛选结果中。"
@@ -438,12 +530,18 @@ function renderResults() {
     return;
   }
   const list=element("div",`saved-list view-${searchView}`);
-  data.items.forEach(item=>{
+  for(const item of data.items)list.append(searchCard(item,data));
+  $("results").replaceChildren(list);
+  refreshRange();
+  setBusy(false);
+}
+function searchCard(item,data){
     const card=window.galleryCards.render({
       ...item,metadata_available:true,checked_at:item.favorite_checked_at,source:item.favorite_source,
       source_url:item.gallery_path?`https://${$("link-target").value==="e-hentai.org"?"e-hentai.org":"exhentai.org"}${item.gallery_path}`:null,
     },{
       view:searchView,tags:data.tags,labels:tagLabels,collectorIdentity:data.collector_identity,
+      selected:selection.selected,onSelect:selection.onSelect,
       onState:async ([gid],state)=>{
         const response=await fetch("/api/search/mark",{method:"POST",headers:{"Content-Type":"application/json","X-Catalog-Token":catalogActionToken},body:JSON.stringify({gid,state})});
         const result=await response.json();
@@ -454,16 +552,115 @@ function renderResults() {
       tagHint:"点击添加搜索标签",
       onTag:tag=>{addTag(tag);$("search-title").scrollIntoView({block:"start",behavior:"smooth"});},
     });
-    card.classList.add("search-card");list.append(card);
-  });
-  $("results").replaceChildren(list);
+    card.classList.add("search-card");
+    return card;
+}
+function refreshRange(){
+  const data=responseData;
+  selection.update(data.items,folderScope);
   $("pagination").hidden = false;
-  $("page-range").textContent = `显示 ${number((data.page-1)*data.limit+1)}–${number((data.page-1)*data.limit+data.items.length)} / ${number(data.total)} 条`;
+  $("page-range").textContent = `显示 ${number((firstLoaded-1)*data.limit+1)}–${number((firstLoaded-1)*data.limit+data.items.length)} / ${number(data.total)} 条`;
   $("page-input").value = data.page;
   $("page-input").max = data.pages;
   $("page-total").textContent = `/ ${number(data.pages)} 页`;
-  setBusy(false);
+  streamState();
 }
+// Keep five pages of cards live. Selection keys survive window shifts; old requests never append to new queries.
+const streamSwitch=$("auto-scroll"),more=$("more-results"),moreText=more.querySelector("span"),moreButton=more.querySelector("button");
+let firstLoaded=1,streamRequest=null,streamError=false;
+function restoreStreamSwitch(){
+  try{streamSwitch.checked=localStorage.getItem("catalog-continuous")==="1"}catch{}
+}
+restoreStreamSwitch();
+// Browser history can restore the original checkbox state after the scripts run.
+window.addEventListener("pageshow",()=>requestAnimationFrame(()=>{
+  const before=streamSwitch.checked;
+  restoreStreamSwitch();
+  if(responseData&&before!==streamSwitch.checked)streamState();
+}));
+const streamObserver=new IntersectionObserver(entries=>{
+  if(entries.some(e=>e.isIntersecting)&&!streamError&&!document.body.classList.contains("collecting-page"))loadMore();
+},{rootMargin:"0px 0px 350px"});
+function resetStream(){
+  streamRequest?.abort();streamRequest=null;streamError=false;
+  document.documentElement.classList.remove("continuous-browse");
+  streamObserver.disconnect();
+  more.hidden=true;$("earlier-page").hidden=true;
+}
+function streamState(){
+  const data=responseData;
+  streamObserver.disconnect();
+  more.hidden=!streamSwitch.checked||!data?.total;
+  document.documentElement.classList.toggle("continuous-browse",!more.hidden);
+  $("earlier-page").hidden=more.hidden||firstLoaded<=1;
+  if(more.hidden)return;
+  const end=data.page>=data.pages;
+  moreButton.hidden=end;moreButton.disabled=!!streamRequest;
+  moreButton.textContent="加载下一页";moreButton.onclick=loadMore;
+  moreText.textContent=end?"已到最后一页":streamRequest?"正在加载下一页…":"已加载第 "+firstLoaded+"–"+data.page+" 页";
+  if(!end&&!streamRequest&&!streamError)streamObserver.observe(more);
+}
+async function loadMore(){
+  const data=responseData;
+  if(streamRequest||more.hidden||!data||data.page>=data.pages||!streamSwitch.checked)return;
+  const request=streamRequest=new AbortController(),next=data.page+1;
+  streamError=false;streamState();
+  try{
+    const query=new URLSearchParams(submittedFilters);
+    query.set("page",String(next));
+    const r=await fetch("/api/search?"+query,{headers:{"X-Search-View":"page"},signal:request.signal});
+    const result=await r.json();
+    if(request.signal.aborted||data!==responseData)return;
+    if(!r.ok)throw Error(result.error||"查询失败，请重试。");
+    const existing=new Set(data.items.map(item=>item.gid));
+    if(result.page!==next||result.total!==data.total||result.items.some(i=>existing.has(i.gid))){
+      streamError=true;
+      moreText.textContent="目录或排序已变化，已保留当前列表。";
+      moreButton.textContent="刷新这一页";moreButton.disabled=false;
+      moreButton.onclick=()=>goPage(data.page);
+      return;
+    }
+    rememberLabels(result.tag_labels);
+    const list=$("results").querySelector(".saved-list");
+    const anchor=[...list.children].find(c=>c.getBoundingClientRect().bottom>80);
+    const top=anchor?.getBoundingClientRect().top;
+    const added=result.items.map(item=>searchCard(item,data));
+    list.append(...added);
+    data.items.push(...result.items);data.page=next;
+    if(data.page-firstLoaded>=5){
+      // Anchor a surviving visible card even when a responsive row does not divide the page size.
+      data.items.splice(0,data.limit);firstLoaded++;
+      for(let i=0;i<data.limit;i++)list.firstElementChild.remove();
+    }
+    const url="/?"+query;
+    history.replaceState(history.state,"",url+location.hash);currentQuery=location.search;
+    refreshRange();saveSearchSession();setBusy(false);
+    if(anchor?.isConnected)scrollBy({top:anchor.getBoundingClientRect().top-top,behavior:"instant"});
+  }catch(error){
+    if(request.signal.aborted||data!==responseData)return;
+    streamError=true;
+    moreText.textContent="下一页未载入，已保留当前列表。"+(error instanceof TypeError?"请检查本地服务。":error.message);
+    moreButton.textContent="重试加载";moreButton.disabled=false;
+  }finally{
+    if(streamRequest===request){
+      streamRequest=null;
+      if(!streamError)streamState();
+    }
+  }
+}
+streamSwitch.onchange=()=>{
+  resetStream();
+  const text=streamSwitch.checked?"已开启连续滚动，保留最近 5 页。":"已切回分页浏览。";
+  try{localStorage.setItem("catalog-continuous",streamSwitch.checked?"1":"0");$("scroll-note").textContent=text}
+  catch{$("scroll-note").textContent=text+" 仅本页生效，浏览器未能保存。"}
+  if(!streamSwitch.checked&&responseData?.page>firstLoaded)goPage(responseData.page);
+  else streamState();
+};
+$("folder-scope").querySelector("button").onclick=()=>{
+  folderScope="";$("folder-scope").hidden=true;search();
+};
+$("earlier-page").onclick=()=>goPage(firstLoaded-1);
+moreButton.onclick=loadMore;
 function goPage(page) { search(Math.max(1,Number(page)||1),false); $("results-heading").scrollIntoView({block:"start"}); }
 $("search-form").onsubmit = event => { event.preventDefault(); search(); };
 $("previous").onclick = () => goPage(responseData.page-1);
@@ -488,6 +685,7 @@ $("search-view").onchange=async()=>{
   finally{$("search-view").disabled=false;}
 };
 function resetForm() {
+  resetStream();selection.reset();$("search-browse").hidden=true;
   searchRequest?.abort(); suggestionRequest?.abort(); clearTimeout(suggestionTimer);
   searchRequest = null; tags=[];excludeTags=[];excludeSet=""; responseData=null; submittedFilters=null;
   for(const field of $("search-advanced").querySelectorAll("input,select")){
@@ -543,7 +741,26 @@ function showLibrary(book){
         if(kind==="saved"&&!confirm("移除方案「"+entry.name+"」？")){libraryNote("已取消移除。");return}
         libraryAction({action:"remove",id:entry.id},"已移除。");
       };
-      row.append(run,remove);list.append(row);
+      row.append(run);
+      if(kind==="saved"){
+        const active=book.watches?.includes(entry.id);
+        const watch=window.libraryTools.button(active?"关闭提醒":"开启提醒",async()=>{
+          if(libraryBusy)return;
+          libraryBusy=true;filterLibrary.setAttribute("aria-busy","true");
+          libraryNote("正在更新新作提醒…");
+          try{
+            const result=await window.libraryTools.post("alerts",{action:"watch",ref:entry.id,enabled:!active});
+            const ids=new Set(book.watches);
+            if(active)ids.delete(entry.id);else ids.add(entry.id);
+            book.watches=[...ids];showLibrary(book);libraryNote(result.message);
+            $("library-note").append(" ",window.libraryTools.link("查看新作提醒","/alerts"));
+          }catch(e){libraryNote(e.message,true)}
+          finally{libraryBusy=false;filterLibrary.removeAttribute("aria-busy")}
+        },"discovery-text watch-preset");
+        watch.setAttribute("aria-pressed",String(Boolean(active)));
+        row.append(watch);
+      }
+      row.append(remove);list.append(row);
     }
   }
 }
@@ -598,8 +815,16 @@ $("clear-recent").onclick=()=>{
   if(confirm("清空最近搜索？收藏的方案会保留。"))libraryAction({action:"clear"},"已清空最近搜索。");
   else libraryNote("已取消清空。");
 };
+function streamAnchor(){
+  if(!responseData||!streamSwitch.checked||responseData.page<=firstLoaded||location.hash)return null;
+  const cards=[...$("results").querySelectorAll(".search-card")];
+  const i=cards.findIndex(c=>c.getBoundingClientRect().bottom>80);
+  if(i<0)return null;
+  return {id:cards[i].dataset.gid,top:cards[i].getBoundingClientRect().top,
+    page:firstLoaded+Math.floor(i/responseData.limit)};
+}
 function rememberPosition(){
-  history.replaceState({...history.state,catalogY:scrollY},"",location.href);
+  history.replaceState({...history.state,catalogY:scrollY,streamAnchor:streamAnchor()},"",location.href);
 }
 let currentQuery=location.search;
 function pushSearch(query){
@@ -625,7 +850,7 @@ function saveSearchSession() {
     minimum:$("minimum").value,tagMode:$("tag-mode").value, sort:$("sort").value, inactive:$("include-inactive").checked,
     blacklist:$("use-tag-blacklist").checked, dual:filters().toString(),
   };
-  try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY})); }
+  try { sessionStorage.setItem(searchSessionKey, JSON.stringify({query:query?.toString()||"", draft, scroll:scrollY,streamAnchor:streamAnchor()})); }
   catch (error) { /* Searching remains available when session storage is disabled. */ }
 }
 function restoreSearchDraft(draft) {
@@ -672,13 +897,23 @@ async function restoreURL(restoreSaved = false) {
   // Capture the submitted query first, then restore unsent edits before any I/O
   // completes. Late results must never write an old draft over a live dialog.
   const hasQuery=tags.length||$("title-input").value||params.has("min_rating")||crossFilter(params);
-  const pending=hasQuery && search(Number(params.get("page"))||1,true,false);
+  const anchor=history.state?.streamAnchor||(useSaved&&saved.streamAnchor);
+  const pending=hasQuery && search(anchor?.page||Number(params.get("page"))||1,true,false);
   const request=searchRequest;
   if(useSaved)restoreSearchDraft(saved.draft);
   if(pending)await pending;
   if(request!==searchRequest)return;
+  if(anchor&&responseData){
+    restoreStreamSwitch();streamState();
+    if(streamSwitch.checked&&Number(params.get("page"))>responseData.page)await loadMore();
+  }
   const y=targetY??(useSaved?saved.scroll:null);
-  if(y!=null&&!location.hash)requestAnimationFrame(()=>requestAnimationFrame(()=>scrollTo({top:Number(y)||0,behavior:"instant"})));
+  if(y!=null&&!location.hash)requestAnimationFrame(()=>requestAnimationFrame(()=>{
+    if(request!==searchRequest)return;
+    const card=anchor&&[...$("results").querySelectorAll(".search-card")].find(c=>c.dataset.gid===anchor.id);
+    if(card)scrollBy({top:card.getBoundingClientRect().top-anchor.top,behavior:"instant"});
+    else scrollTo({top:Number(y)||0,behavior:"instant"});
+  }));
 }
 window.addEventListener("popstate",()=>{
   if(filterDialog.open)closeFilters(true);
@@ -701,6 +936,7 @@ function cancelPreview(){
 function previewCount(){
   if(!filterDialog.open)return;
   cancelPreview();
+  if (dateError()) { $("preview-total").textContent=dateError(); return; }
   const params=filters();
   if($("exclude-tag-input").value.trim())params.append("exclude_tag",$("exclude-tag-input").value.trim());
   const raw=$("tag-input").value.trim();
@@ -729,6 +965,7 @@ function closeFilters(cancel){
     excludeSet=previousDraft.excludeSet;
     formCategory.set(previousDraft.types);
     previousDraft.fields.forEach(([input,value])=>{if(input.type==="checkbox")input.checked=value;else input.value=value});
+    dateVisibility();
     renderTags();
     $("filter-feedback").hidden=false;
   }
@@ -752,7 +989,15 @@ $("close-filter").onclick=$("cancel-filter").onclick=()=>closeFilters(true);
 $("apply-filter").onclick=()=>$("search-form").requestSubmit();
 filterDialog.addEventListener("input",previewCount);
 new MutationObserver(previewCount).observe($("selected-exclude-tags"),{childList:true});
-$("search-form").addEventListener("submit",()=>{if(filterDialog.open)closeFilters(false)},true);
+$("search-form").addEventListener("submit",event=>{
+  const error=dateError();
+  if(error){
+    event.preventDefault();event.stopImmediatePropagation();
+    if(filterDialog.open)$("preview-total").textContent=error;else message(error);
+    return;
+  }
+  if(filterDialog.open)closeFilters(false);
+},true);
 async function start() {
   try {
     const [response,preferencesResponse]=await Promise.all([fetch("/api/status"),fetch("/api/preferences")]);
@@ -760,6 +1005,7 @@ async function start() {
     const data=await response.json(),preferences=await preferencesResponse.json();
     window.galleryCards.renderRatingGuide(data.favorite_rating_system);
     catalogActionToken=data.action_token||"";
+    window.libraryTools.setToken(catalogActionToken);
     // Directory sizes are already known; only coverage needs the slower scan.
     indexInfo={...data.cross,nh_total:data.nh_catalog?.total||0};
     $("ex-size").textContent=number(data.gallery_count)+" 部";
@@ -767,7 +1013,7 @@ async function start() {
     siteNote();
     dashboard();
     window.nhLinks.setup(data.nh_catalog,preferences.title_links,catalogActionToken,renderResults,
-      ()=>{if(responseData)search(responseData.page,false,false);});
+      ()=>responseData&&search(responseData.page,false,false));
     window.tagSuggestions.setup(data,preferences);
     if(searchViews.includes(preferences.search_view))searchView=preferences.search_view;
     $("search-view").value=searchView;$("search-view").disabled=false;

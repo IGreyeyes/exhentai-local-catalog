@@ -14,7 +14,7 @@ from desktop_updates import unpack_package
 
 ROOT = Path(__file__).resolve().parent
 PRIVATE_PARTS = {"data", "logs", "backups", "dist", "build", ".venv", ".venv-desktop", "__pycache__", "node_modules", ".wrangler"}
-PRIVATE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".zstd", ".ehcred", ".ehproxy", ".ehfavorites.json", ".ehlinks.json", ".ehcollector.json", ".pem", ".key", ".pfx", ".p12", ".log")
+PRIVATE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".zstd", ".ehcred", ".ehproxy", ".ehfavorites.json", ".ehlinks.json", ".ehfolders.json", ".ehcollector.json", ".pem", ".key", ".pfx", ".p12", ".log")
 SECRET = re.compile(rb"(?<![A-Za-z0-9_-])(?:github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{30,}|AKIA[A-Z0-9]{16}|sk-proj-[A-Za-z0-9_-]{40,}|sk-[A-Za-z0-9]{48}(?![A-Za-z0-9_-])|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)")
 IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 
@@ -62,6 +62,8 @@ def verify_package(package):
             if not path.is_file():
                 continue
             name = path.relative_to(unpacked).as_posix()
+            if name.lower().endswith(PRIVATE_SUFFIXES):
+                raise ValueError(f"Private data file found in the desktop client: {name}")
             scan_blob(path.read_bytes(), name)
             count += 1
             if path.suffix.lower() == ".zip":

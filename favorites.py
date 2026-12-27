@@ -21,6 +21,8 @@ import re
 import secrets
 import sqlite3
 import observations
+import personal_library
+import collection_policy as policy
 import threading
 import time
 
@@ -430,6 +432,16 @@ class FavoriteStore:
                 CREATE INDEX IF NOT EXISTS task_queue ON tasks(job_id,state,gid);
                 CREATE TABLE IF NOT EXISTS collector_state (key TEXT PRIMARY KEY,value INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS manual_owner ON app_settings(value) WHERE key GLOB 'nh_link:*';
+                CREATE TABLE IF NOT EXISTS link_batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, stamp INTEGER NOT NULL,
+                    planned INTEGER NOT NULL, applied INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS link_edits (
+                    batch INTEGER, gid INTEGER, rejected_id INTEGER, prior INTEGER, value INTEGER,
+                    undone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(batch,gid,rejected_id)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS link_edits_gid ON link_edits(gid,batch) WHERE undone=0;
                 CREATE INDEX IF NOT EXISTS favorites_checked_gid ON favorites(checked_at DESC,gid DESC);
                 CREATE INDEX IF NOT EXISTS favorites_count_gid ON favorites(favorite_count DESC,gid DESC);
                 CREATE TABLE IF NOT EXISTS rating_counts (
@@ -467,6 +479,7 @@ class FavoriteStore:
                 CREATE INDEX IF NOT EXISTS record_status_opened_gid ON record_status(last_opened_at DESC,gid DESC);
             """)
             observations.install(db)
+            personal_library.install(db)
             columns = {row[1] for row in db.execute("PRAGMA table_info(favorites)")}
             for column in ("collector_id", "collector_name"):
                 if column not in columns:
@@ -767,6 +780,8 @@ class Collector:
         self.session_elapsed = None
         self.session_job = None
         self.preview_data = None
+        self.next_sample = 0
+        self.sample_notice = ""
         self.cooldown_until = 0
         self.cooldown_probe_after = 0
         self.saved_proxy, self.proxy_error = "", ""
@@ -840,6 +855,8 @@ class Collector:
                 "recent_days": settings.get("recent_days",7),
                 "skip_existing": settings.get("skip_existing",False),
                 "collection_mode": settings.get("collection_mode","rounds"),
+                "smart": settings.get("smart",policy.DEFAULTS),
+                "next_sample": self.next_sample, "sample_notice": self.sample_notice,
                 "batch_size": settings.get("batch_size",1000),
                 "rating_priority": settings.get("rating_priority",False),
                 "retry_previous_failures": (self.settings or {}).get("retry_previous_failures",self.saved_retry_previous_failures),
@@ -895,7 +912,8 @@ class Collector:
             if not isinstance(skip_existing,bool):
                 raise ValueError("跳过已采集选项须为开关值。")
             mode=values.get("collection_mode",self.settings.get("collection_mode","full") if self.settings else "full")
-            if mode not in {"rounds","batch","full","rating_full","recent"}:raise ValueError("请选择有效的采集模式。")
+            if mode not in {"rounds","batch","full","rating_full","recent","smart"}:raise ValueError("请选择有效的采集模式。")
+            smart = policy.options(values.get("smart",{}))
             recent_days = values.get("recent_days", 7)
             if type(recent_days) is not int or not 1 <= recent_days <= 3650:
                 raise ValueError("刷新范围须为 1～3650 的整数天数。")
@@ -915,7 +933,7 @@ class Collector:
                 raise ValueError("限流后自动继续须为开关值。")
             if mode == "rating_full":
                 rating_priority = True
-            elif mode == "recent":
+            elif mode in ("recent","smart"):
                 rating_priority = False
             cookie_header = self.settings["cookies"] if reuse else "; ".join(cookies)
             same_access = self.settings and all(self.settings.get(key)==value for key,value in (("host",host),("cookies",cookie_header),("proxy",proxy)))
@@ -934,6 +952,9 @@ class Collector:
             self.rate_limit_recovery = None
             self.settings = {"host":host,"cookies":cookie_header,"proxy":proxy,"interval":interval,"refresh_days":days,"skip_existing":skip_existing,"collection_mode":mode,"batch_size":batch_size,"rating_priority":rating_priority,"retry_previous_failures":retry_previous_failures,"auto_resume_rate_limit":auto_resume_rate_limit,**auto_pause}
             self.settings["recent_days"] = recent_days
+            self.settings["smart"] = smart
+            if self.next_sample:
+                self.stop_sample("设置已变更，每日采样已关闭。")
             self.verified = bool(self.verified and same_access)
             self.preview_data = None
             if not same_access:
@@ -957,13 +978,22 @@ class Collector:
 
     def _new_scope(self, query, now):
         mode = self.settings["collection_mode"]
-        if mode == "rating_full":
+        if mode in ("rating_full","smart"):
             return {"scope": ["library"]}
         if mode == "recent":
             return {"scope": ["recent"], "until": [str(now)], "recent_days": [str(self.settings["recent_days"])]}
         return query
 
-    def _eligibility(self, cutoff, mode):
+    def _eligibility(self, cutoff, mode, saved=None):
+        if mode == "smart":
+            criteria = (saved or self.settings)["smart"]
+            now = (saved or {}).get("as_of", cutoff+self.settings["refresh_days"]*86400)
+            eligible, args = policy.ex_filter(criteria, now, self.settings["host"], saved=saved is not None)
+            if saved is None and self.verification_unavailable and criteria["target"] != "failed":
+                eligible = ("("+eligible+") AND NOT (g.gid IN (SELECT value FROM json_each(?)) AND "
+                            + self._matching_failure("g")+")")
+                args = (*args, json.dumps(sorted(self.verification_unavailable)), self.settings["host"])
+            return eligible, args
         if mode == "recent":
             return "1", ()
         if self.settings.get("skip_existing"):
@@ -1078,8 +1108,9 @@ class Collector:
                 raise ValueError("当前没有需要继续验证的已保存任务。")
             if job["host"]!=self.settings["host"]:
                 raise ValueError("请切换回创建任务时使用的源站。")
-            mode=json.loads(job["selection_json"]).get("collection_mode","full")
-            eligible, eligibility_params = self._eligibility(cutoff, mode)
+            selection = json.loads(job["selection_json"])
+            mode=selection.get("collection_mode","full")
+            eligible, eligibility_params = self._eligibility(cutoff, mode, selection)
             target=job["current_round"]+(job["state"]=="awaiting_next")
             _,where,params=self.catalog.collection_plan(json.loads(job["query_json"]))
             cache_source = "main.favorites AS f CROSS JOIN catalog.gallery AS g ON g.gid=f.gid" if mode=="rating_full" else "catalog.gallery AS g JOIN main.favorites AS f ON f.gid=g.gid"
@@ -1092,6 +1123,8 @@ class Collector:
             scope="SELECT g.gid,g.token,("+eligible+") AS needs_collection,0 AS job_id,'' AS task_state FROM catalog.gallery AS g LEFT JOIN main.favorites AS f ON f.gid=g.gid WHERE ("+where+")"
             scope_params=(*eligibility_params,*params)
         skip_previous_failures = mode=="rating_full" and not (retry_failed or self.settings.get("retry_previous_failures",False))
+        if mode == "smart":
+            scope = "SELECT * FROM ("+scope+") WHERE needs_collection=1"
         if skip_previous_failures:
             scope="SELECT * FROM ("+scope+") AS sample WHERE sample.task_state<>'failed' AND NOT "+self._matching_failure("sample")
             scope_params+=(self.settings["host"],)
@@ -1128,7 +1161,7 @@ class Collector:
             row=dict(row)
             # The recent queue refreshes even fresh counts. A successful probe
             # must not add a second measurement before the user confirms it.
-            row["probe_only"] = mode == "recent"
+            row["probe_only"] = mode in ("recent", "smart")
         return row,row["job_id"] if row["needs_collection"] and row["task_state"] in {"pending","failed"} else 0
 
     def verify(self, query, retry_unavailable=False, recover_cooldown=False):
@@ -1257,6 +1290,21 @@ class Collector:
             consequence="它将从待采集队列跳过；" if issue["in_queue"] else "这是已有记录的访问样本，原任务队列和已有收藏数保留；"
             return {**self.status(),"message":f"已确认作品 ID {issue['gid']} 不可访问并记录失败，本次未向源站发送请求。{consequence}请继续验证其他作品，再预估并继续原任务。以后可单独预估重试失败项。"}
 
+    @staticmethod
+    def _sample_used(db):
+        state = dict(db.execute("SELECT key,value FROM collector_state WHERE key IN ('sample_day','sample_used')"))
+        return state.get("sample_used",0) if state.get("sample_day") == policy.today() else 0
+
+    @staticmethod
+    def _smart_sql(where, eligible, criteria, now):
+        order = ("NOT EXISTS(SELECT 1 FROM rating_counts rc WHERE rc.gid=g.gid) DESC,"
+                 " coalesce(f.checked_at,0), g.posted DESC, g.gid DESC")
+        if criteria["target"] == "sample":
+            order = policy.sample_sql(criteria, now, nh=False)[1]
+        return f"""SELECT g.gid,g.token,f.gid IS NULL AS unseen FROM catalog.gallery g
+            LEFT JOIN main.favorites f ON f.gid=g.gid WHERE ({where}) AND ({eligible})
+            ORDER BY {order} LIMIT ?"""
+
     def _plan(self, query, operation, now):
         if not self.settings:
             raise ValueError("请先应用采集设置。")
@@ -1299,12 +1347,24 @@ class Collector:
         candidates=None
         reused_failures=0
         mode=self.settings.get("collection_mode","full") if operation in {"start","next_batch"} else job["collection_mode"]
-        eligible,extra = self._eligibility(now - self.settings["refresh_days"] * 86400, mode)
+        new_task = operation in {"start","next_batch"}
+        saved = None if new_task else job["selection"]
+        eligible,extra = self._eligibility(now - self.settings["refresh_days"] * 86400, mode, saved)
+        criteria = (saved or self.settings).get("smart") if mode == "smart" else None
+        used = 0
         rating_priority=self.settings.get("rating_priority",False) if operation in {"start","next_batch"} else bool(job.get("selection",{}).get("rating_priority",False))
         with self.store.connection() as db:
             db.execute("ATTACH DATABASE ? AS catalog",(self.catalog.path.as_uri()+"?mode=ro",))
-            total = db.execute("SELECT COUNT(*) FROM " + source + " WHERE " + where,params).fetchone()[0]
-            pending,never_seen = db.execute("SELECT COUNT(*),SUM(f.gid IS NULL) FROM " + source + " WHERE ("+where+") AND "+eligible,(*params,*extra)).fetchone()
+            db.execute("BEGIN")
+            if mode == "smart":
+                total, known, pending, never_seen = db.execute(
+                    "SELECT count(*),count(gid),count(*) FILTER (WHERE needed),"
+                    "count(*) FILTER (WHERE needed AND gid IS NULL) FROM (SELECT f.gid,("+eligible+
+                    ") AS needed FROM "+source+" WHERE "+where+" LIMIT -1)", (*extra,*params)).fetchone()
+            else:
+                total = db.execute("SELECT COUNT(*) FROM " + source + " WHERE " + where,params).fetchone()[0]
+                pending,never_seen = db.execute("SELECT COUNT(*),SUM(f.gid IS NULL) FROM " + source + " WHERE ("+where+") AND "+eligible,(*params,*extra)).fetchone()
+                known=db.execute("SELECT COUNT(f.gid) FROM "+source+" WHERE "+where,params).fetchone()[0]
             eligible_total=pending
             skipped=total-pending
             if mode=="rating_full" and operation!="retry" and not self.settings.get("retry_previous_failures",False):
@@ -1312,7 +1372,16 @@ class Collector:
                 pending,never_seen=db.execute("SELECT COUNT(*),SUM(f.gid IS NULL) FROM "+source+" WHERE ("+where+") AND "+request_eligible,(*params,*extra,self.settings["host"])).fetchone()
                 reused_failures=eligible_total-pending
                 eligible_total=pending
-            known=db.execute("SELECT COUNT(f.gid) FROM "+source+" WHERE "+where,params).fetchone()[0]
+            if criteria and criteria["target"] == "sample":
+                used = self._sample_used(db)
+                limit = max(0, criteria["budget"]-used)
+                if pending > limit:
+                    if not new_task:
+                        raise ValueError("今日剩余采样预算不足以继续该队列。请次日继续，或结束后按剩余预算重新预估。")
+                    pending = limit
+                    never_seen = (db.execute("SELECT sum(unseen) FROM ("+
+                        self._smart_sql(where, eligible, criteria, now)+")", (*params,*extra,limit)).fetchone()[0]
+                        if limit else 0)
             if operation in {"start","next_batch"} and mode in {"batch","rounds"}:
                 candidates=self._batch_candidates(db,where,params,eligible,extra,self.settings["batch_size"],rating_priority)
                 pending=len(candidates)
@@ -1320,12 +1389,12 @@ class Collector:
             years={}
             for item in candidates or []:years[item["year"]]=years.get(item["year"],0)+1
         selection=job.get("selection",{}) if job else {}
-        new_task=operation in {"start","next_batch"}
         round_number=1 if new_task else job["current_round"]+(operation=="next_round")
         queue_total=eligible_total if new_task else job["total"]
         round_count=math.ceil(queue_total/self.settings["batch_size"]) if new_task and mode=="rounds" else selection.get("round_count",0)
         deferred=eligible_total-pending if new_task else (job["round_progress"]["remaining"]-(total if operation=="next_round" else 0)) if mode=="rounds" else 0
-        return {"canonical":canonical,"where":where,"params":params,"eligible":eligible,"eligibility_params":extra,"total":total,"pending":pending,"skipped":skipped,"never_seen":never_seen or 0,"refresh_count":pending-(never_seen or 0),"job_id":job["id"] if operation!="start" else None,
+        return {"smart":criteria, "as_of":now, "sample_used":used,
+                "canonical":canonical,"where":where,"params":params,"eligible":eligible,"eligibility_params":extra,"total":total,"pending":pending,"skipped":skipped,"never_seen":never_seen or 0,"refresh_count":pending-(never_seen or 0),"job_id":job["id"] if operation!="start" else None,
                 "collection_mode":mode,"batch_size":self.settings["batch_size"] if operation in {"start","next_batch"} else selection.get("batch_size"),
                 "scope_total":total if operation in {"start","next_batch"} else selection.get("scope_total",job["total"]),
                 "scope_known":known if new_task else None,"eligible_total":eligible_total,"deferred":deferred,"reused_failures":reused_failures,
@@ -1341,7 +1410,7 @@ class Collector:
             if operation in {"start","next_batch"} and not plan["total"]:
                 if plan["collection_mode"] == "recent":
                     raise ValueError(f"本地目录近 {self.settings['recent_days']} 天没有符合条件的作品。请检查目录更新时间和标签黑名单，或扩大天数。")
-                raise ValueError("整个目录没有符合采集规则的作品，请检查目录和标签黑名单。" if plan["collection_mode"]=="rating_full" else "当前搜索没有匹配作品。")
+                raise ValueError("整个目录没有符合采集规则的作品，请检查目录和标签黑名单。" if plan["collection_mode"] in ("rating_full","smart") else "当前搜索没有匹配作品。")
             samples = list(self.response_times)
             response_seconds = sum(samples)/len(samples) if samples else 2.0
             interval = self.settings["interval"]
@@ -1356,6 +1425,7 @@ class Collector:
                 **{key:self.settings[key] for key in DEFAULT_AUTO_PAUSE},
                 "response_seconds":round(response_seconds,3),"response_samples":len(samples),"estimate_basis":"measured" if samples else "assumed",
                 "expires_at":int(time.time())+600,"query":plan["canonical"],"host":self.settings["host"],
+                "smart":plan["smart"], "sample_used":plan["sample_used"],
                 **{key:plan[key] for key in ("collection_mode","batch_size","scope_total","scope_known","eligible_total","deferred","year_breakdown","rating_priority","queue_total","round_count","round_number")},
             }
 
@@ -1363,7 +1433,8 @@ class Collector:
         preview = self.preview_data
         if not preview or not isinstance(preview_id,str) or not secrets.compare_digest(preview["id"],preview_id) or preview["operation"]!=operation:
             raise ValueError("请先预估耗时，再点击确认采集。")
-        if time.monotonic()>preview["expires"] or self.settings!=preview["settings"]:
+        if (time.monotonic()>preview["expires"] or self.settings!=preview["settings"]
+                or preview.get("smart") and policy.today(preview["as_of"]) != policy.today()):
             self.preview_data = None
             raise ValueError("预估已过期或设置已变化，请重新预估。")
         plan = self._plan(query,operation,preview["as_of"])
@@ -1375,24 +1446,34 @@ class Collector:
         self.preview_data = None
         return plan
 
-    def start(self, query, preview_id=None, operation="start"):
+    def start(self, query, preview_id=None, operation="start", *, repeat=False):
         with self.lock:
             if operation not in {"start","next_batch"}:raise ValueError("无效的新任务操作。")
             plan = self._confirmed_plan(query,preview_id,operation)
+            if type(repeat) is not bool or repeat and not (
+                    plan["smart"] and plan["smart"]["target"] == "sample" and self.verified):
+                raise ValueError("开启每日采样前请选择收藏历史采样，并验证访问。")
             canonical,where,params = plan["canonical"],plan["where"],plan["params"]
             now = int(time.time())
             with self.store.connection() as db:
                 db.execute("ATTACH DATABASE ? AS catalog", (self.catalog.path.as_uri()+"?mode=ro",))
                 batched=plan["collection_mode"]=="batch"
                 rounds=plan["collection_mode"]=="rounds"
-                total = plan["queue_total"] if rounds else plan["pending"] if batched else plan["total"]
+                total = plan["queue_total"] if rounds else plan["pending"] if batched or plan["smart"] else plan["total"]
                 selection={key:plan[key] for key in ("collection_mode","batch_size","scope_total","scope_known","eligible_total","deferred","year_breakdown","rating_priority","round_count")}
                 selection.update(scope_skipped=plan["skipped"],**{key:self.settings[key] for key in ("interval","refresh_days","skip_existing","retry_previous_failures",*DEFAULT_AUTO_PAUSE)})
                 if plan["collection_mode"] == "recent":
                     selection["recent_days"] = self.settings["recent_days"]
+                if plan["smart"]:
+                    selection.update(smart=plan["smart"], as_of=plan["as_of"])
                 cursor = db.execute("INSERT INTO jobs(query_json,host,state,total,created_at,updated_at,selection_json) VALUES (?,?,'running',?,?,?,?)", (json.dumps(canonical,ensure_ascii=False),self.settings["host"],total,now,now,json.dumps(selection,ensure_ascii=False)))
                 job_id = cursor.lastrowid
-                if rounds:
+                if plan["smart"]:
+                    sql = self._smart_sql(where, plan["eligible"], plan["smart"], plan["as_of"])
+                    db.execute("""INSERT INTO tasks(job_id,gid,token,priority)
+                        SELECT ?,gid,token,row_number() OVER () FROM ("""+sql+")",
+                        (job_id,*params,*plan["eligibility_params"],plan["pending"]))
+                elif rounds:
                     # Freeze the full queue in SQLite without loading a large Tag into Python memory.
                     sql=self._candidate_sql(where,plan["eligible"],plan["rating_priority"])
                     db.execute("INSERT INTO tasks(job_id,gid,token,priority,round_no) SELECT ?,gid,token,priority,CAST(priority / ? AS INTEGER)+1 FROM ("+sql+")",(job_id,plan["batch_size"],*params,*plan["eligibility_params"]))
@@ -1418,9 +1499,11 @@ class Collector:
                 else:
                     db.execute("INSERT INTO tasks(job_id,gid,token) SELECT ?,g.gid,g.token FROM catalog.gallery AS g LEFT JOIN main.favorites AS f ON f.gid=g.gid WHERE (" + where + ") AND "+plan["eligible"], (job_id,*params,*plan["eligibility_params"]))
                 queued = db.execute("SELECT COUNT(*) FROM tasks WHERE job_id=?", (job_id,)).fetchone()[0]
+                if plan["smart"] and queued != plan["pending"]:
+                    raise ValueError("智能采集范围已变化，未启动任务，请重新预估。")
                 if plan["collection_mode"]=="rating_full" and not self.settings.get("retry_previous_failures",False):
                     self._reuse_failures(db,job_id,self.settings["host"])
-                elif self.verification_unavailable and plan["collection_mode"]!="rating_full":
+                elif self.verification_unavailable and plan["collection_mode"] not in ("rating_full","smart"):
                     db.execute("""UPDATE tasks SET state='failed',
                         attempts=(SELECT attempts FROM collection_failures AS failure WHERE failure.gid=tasks.gid),
                         error=(SELECT error FROM collection_failures AS failure WHERE failure.gid=tasks.gid)
@@ -1431,10 +1514,17 @@ class Collector:
                 pending = db.execute("SELECT COUNT(*) FROM tasks WHERE job_id=? AND state='pending'", (job_id,)).fetchone()[0]
                 failed = queued-pending
                 message="正在采集收藏数。" if pending else "当前待处理作品均已记录失败，可单独预估重试。" if failed else "按当前跳过规则，全部作品均可复用已有数据，无需发送请求。"
+                if plan["smart"] and not pending:
+                    message = "没有符合条件的作品，无需发送请求。" if not plan["eligible_total"] else "今日采样请求预算已用完，未发送请求。"
                 if plan["reused_failures"]:
                     message+=f" 已沿用 {plan['reused_failures']} 条失败记录，未重新请求；可单独预估重试失败项。"
                 db.execute("UPDATE jobs SET cached=?,state=?,message=? WHERE id=?", (total-queued,"running" if pending else "completed_with_errors" if failed else "completed",message,job_id))
                 self.verification_issues={gid:{**issue,"job_id":job_id} for gid,issue in self.verification_issues.items() if db.execute("SELECT 1 FROM tasks WHERE job_id=? AND gid=? AND token=? AND state='pending'",(job_id,gid,issue["token"])).fetchone()}
+            if repeat:
+                self.next_sample = now + policy.DAY
+                self.sample_notice = "已开启每日采样，本次服务停止或采集暂停后关闭。"
+            elif self.next_sample:
+                self.stop_sample("手动启动了其他任务，每日采样已关闭。")
             if pending:
                 self._launch(job_id)
         return self.status()
@@ -1461,8 +1551,32 @@ class Collector:
         self.thread = threading.Thread(target=self._run, args=(job_id,self.settings.copy()), daemon=True, name="favorite-collector")
         self.thread.start()
 
+    def stop_sample(self, reason="已关闭每日采样，当前任务保持原状。"):
+        with self.lock:
+            self.next_sample = 0
+            self.sample_notice = reason
+
+    def run_due_sample(self):
+        """Only a confirmed daily sample can arm this in-memory timer."""
+        with self.lock:
+            if not self.next_sample or time.time() < self.next_sample or self.thread and self.thread.is_alive():
+                return
+            try:
+                job = self.store.latest()
+                if (not self.verified or not job or job["state"] != "completed" or
+                        job["selection"].get("smart",{}).get("target") != "sample"):
+                    self.stop_sample("访问未验证或上次任务未成功完成，每日采样已关闭。")
+                    return
+                preview = self.preview({})
+                self.start({}, preview["preview_id"], repeat=True)
+            except (ValueError, OSError, sqlite3.Error):
+                self.stop_sample("每日采样启动失败，已关闭。请核对访问设置、任务与资料库。")
+                self.diagnostics.record("异常", "每日采样未能启动")
+
     def pause(self, cancel=False, *, cause="手动暂停"):
         with self.lock:
+            if self.next_sample:
+                self.stop_sample("已暂停或结束任务，每日采样已关闭。")
             self.preview_data = None
             self.interrupt.set()
             self.schedule = None
@@ -1618,6 +1732,8 @@ class Collector:
             with self.store.connection() as db:
                 job=db.execute("SELECT * FROM jobs WHERE id=?",(job_id,)).fetchone()
                 selection=json.loads(job["selection_json"])
+                smart = selection.get("smart",{})
+                sampling = smart.get("target") == "sample"
                 rounds=selection.get("collection_mode")=="rounds"
                 round_limit=job["current_round"] if rounds else 1
             while not self.interrupt.is_set():
@@ -1642,6 +1758,12 @@ class Collector:
                         batch=selection.get("collection_mode")=="batch"
                         message=("本批已处理完，有失败项；可以重试或追加下一批。" if failed else "本批采集完成，可查看已记录作品，或预估并追加下一批。") if batch else ("任务已处理完，但有失败项；可以重试失败项。" if failed else "所有待采集项均已成功，收藏数已保存。")
                         has_next=rounds and round_limit<selection["round_count"]
+                        if smart:
+                            message = policy.TARGETS[smart["target"]]+f"已结束，本次保存 {saved:,} 条读数，队列失败 {failed:,} 条。"
+                            if smart["target"] == "metadata":
+                                gaps = db.execute("""SELECT count(*) FROM tasks t LEFT JOIN rating_counts r
+                                    ON r.gid=t.gid WHERE job_id=? AND r.gid IS NULL""",(job_id,)).fetchone()[0]
+                                message += f" 本批仍有 {gaps:,} 部缺评分人数。"
                         if rounds:
                             message=f"第 {round_limit} 轮已处理完。"+("已自动停止，进度已保存；点击“继续下一轮”后才会继续。" if has_next else "全部轮次已处理完，进度已保存。")+(f"有 {failed} 条失败项，可单独重试。" if failed else "")
                         updated=db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=? AND state='running'", ("awaiting_next" if has_next else "completed_with_errors" if failed else "completed",message,int(time.time()),job_id)).rowcount
@@ -1658,6 +1780,18 @@ class Collector:
                     return
                 retry_after = 0
                 try:
+                    if sampling:
+                        with self.store.connection() as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            used = self._sample_used(db)
+                            if used >= smart["budget"]:
+                                db.execute("""UPDATE jobs SET state='paused',updated_at=?,message=?
+                                    WHERE id=? AND state='running'""", (int(time.time()),
+                                    "今日采样请求预算已用完，剩余队列已暂停。可于次日继续。",job_id))
+                                self.diagnostics.record("任务", "今日采样预算已用完，保留断点", job=job_id)
+                                return
+                            db.executemany("INSERT OR REPLACE INTO collector_state VALUES(?,?)",
+                                           (("sample_day",policy.today()), ("sample_used",used+1)))
                     phase = "读取网页"
                     trace = {}
                     self.session_requests += 1
@@ -1752,6 +1886,14 @@ class Collector:
                 logging.getLogger(__name__).error("Collector pause state could not be saved: type=%s sqlite=%s", kind, code or "none")
         finally:
             with self.lock:
+                if self.next_sample:
+                    try:
+                        with self.store.connection() as db:
+                            ok = db.execute("SELECT 1 FROM jobs WHERE id=? AND state='completed'", (job_id,)).fetchone()
+                    except sqlite3.Error:
+                        ok = False
+                    if not ok:
+                        self.stop_sample("采样任务未全部成功，每日采样已关闭。请核对任务。")
                 self.session_elapsed = time.monotonic() - self.session_started
                 self.schedule = None
 

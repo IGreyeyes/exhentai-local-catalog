@@ -5,11 +5,12 @@ import re
 import time
 from urllib.parse import parse_qs, urlencode
 
-from dual_search import RANGES, SITES, SORT
+from dual_search import RANGES, SITES, SORT, UPDATED, update_filters
+from discovery_alerts import drop_filter
 
 
-FIELDS = {"site","tag","tag_mode","title","sort","category","min_rating","include_inactive",
-          "use_blacklist","matching","complete","exclude_tag","exclude_set",*RANGES}
+FIELDS = {"site","tag","tag_mode","title","sort","category","min_rating","include_inactive","folder",
+          "use_blacklist","matching","complete","exclude_tag","exclude_set",*RANGES,*UPDATED}
 SOURCES = {"ex":"E/EX","nh":"N 站","all":"双站全部","both":"双站均收录",
            "ex_only":"E/EX 未匹配","nh_only":"N 站未匹配"}
 RECENT_LIMIT = 15
@@ -29,6 +30,11 @@ def _filters(catalog, raw):
     query["exclude_tag"] = list(s.explicit_excluded_tags)
     query["tag"] = list(s.tags)
     summary = [SOURCES[site],s.title,*s.tags[:3],*s.categories[:2]]
+    if "folder" in query:
+        from personal_library import folder_scope
+        with catalog.cross.connection(empty=True,temp=True) as db:
+            summary.insert(0,"收藏夹 · "+folder_scope(db,query["folder"][0]))
+    summary.extend(update_filters(query,int(time.time()))[2])
     if s.minimum_rating:
         label = "评分" if site == "ex" else "E/EX 评分"
         summary.append(f"{label} ≥ {s.minimum_rating:g}")
@@ -99,6 +105,7 @@ def manage(catalog, payload):
                     raise ValueError("未找到筛选条件，请重新保存。")
                 return {"query":_apply(catalog,row[0])}
             items[:] = [r for r in items if r["id"]!=key]
+            drop_filter(db, key)
             db.execute("DELETE FROM app_settings WHERE key=?", ("search:"+key,))
         elif action == "clear":
             db.execute("DELETE FROM app_settings WHERE key GLOB 'search:r*'")

@@ -57,6 +57,17 @@ def lookup_key(title, pages):
     return zlib.crc32(key.encode(), int(pages))
 
 
+def review_key(title):
+    """Group related editions for *review*. Page differences are checked separately."""
+    if not title:
+        return None
+    if not SIMPLE.fullmatch(title) or any(mark in title for mark in ("第", "ch", "vol", "part", "ep", "话", "話", "卷", "巻", "v")):
+        base = CHAPTER.sub("", REVISION.sub("", title))
+        if base != title:
+            return lookup_key(base, 1) or lookup_key(title, 1)
+    return lookup_key(title, 1)
+
+
 @lru_cache(maxsize=8192)
 def _names(value):
     return frozenset(normalize(s) for s in (value or "").split(",")) - {
@@ -73,6 +84,23 @@ def _credits(tags):
 
 def _versions(title):
     return (tuple(REVISION.findall(title)), tuple(a or b for a, b in CHAPTER.findall(title)))
+
+
+def _differences(a, b):
+    ar, ac = _versions(a)
+    br, bc = _versions(b)
+    if ac != bc:
+        return "chapter"
+    if ar != br:
+        return "revision"
+    if DIGITS.findall(_clean(a)) != DIGITS.findall(_clean(b)):
+        return "number"
+    return ""
+
+
+def _translators(title):
+    return {NON_WORD.sub("", m[1]) for m in CREDIT.finditer(title)
+            if TRANSLATOR.search(m[1]) and not LANGUAGE.fullmatch(m[1])}
 
 
 def _titles(en, jp, title, original):
@@ -98,12 +126,23 @@ def _titles(en, jp, title, original):
               and abs(len(left) - len(right)) <= max(len(left), len(right)) * .15
               and SequenceMatcher(None, left, right, autojunk=False).ratio() >= .88):
             similar = True
+    left_groups = _translators(en) | _translators(jp)
+    right_groups = _translators(title) | _translators(original)
+    if left_groups and right_groups and left_groups.isdisjoint(right_groups):
+        conflict = True
     if direct:
         return "标题一致", False, conflict
     if clean and not conflict:
         return "去除活动名、署名或符号后标题一致", False, False
     if similar and not conflict:
         return "标题相似", False, False
+    if conflict:
+        for a, b in ((en, title), (jp, original)):
+            if not a or not b:
+                continue
+            left, right = (_clean(CHAPTER.sub("", REVISION.sub("", t))) for t in (a, b))
+            if left and left == right:
+                return "同系列标题", False, True
     return "", False, conflict
 
 
@@ -125,17 +164,51 @@ def assess(en, jp, pages, tags, native, *, explain=False):
     strong = eligible and supported and evidence != "标题相似"
     if not explain:
         return bool(evidence), eligible, strong, bool(evidence and conflict and matching_language and creator)
-    details = [evidence or "标题不同", "页数一致" if pages and pages == count else "页数不同或缺失"]
+    issues = []
+    details = [evidence or "标题不同"]
+    if not evidence:
+        issues.append("title")
+    if not pages or not count:
+        issues.append("missing")
+        details.append("缺少页数")
+    elif pages != count:
+        issues.append("pages")
+        details.append(f"相差 {abs(pages-count)} 页")
+    else:
+        details.append("页数一致")
     if conflict:
-        details.append("章节、编号或版本不同")
+        for left, right in ((en,title), (jp,original)):
+            if left and right and left != right and (difference := _differences(left, right)):
+                if difference not in issues:
+                    issues.append(difference)
+                    details.append({"chapter":"章节不同", "number":"编号不同", "revision":"修订版本不同"}[difference])
+        left_groups = _translators(en) | _translators(jp)
+        right_groups = _translators(title) | _translators(original)
+        if left_groups and right_groups and left_groups.isdisjoint(right_groups):
+            issues.append("translator")
+            details.append("翻译组不同")
+    if not matching_language:
+        issues.append("language" if language and languages else "missing")
     details.append("语言一致" if matching_language else
                    "语言不同" if language and languages else "语言信息不全")
     for label, left, right in (("作者", artists, authors), ("社团", groups, circles)):
         if left and right:
             details.append(label + ("一致" if left & right else "不同"))
+            if not left & right:
+                issues.append("artist" if label == "作者" else "circle")
     if not creator and not (artists and authors or groups and circles):
         details.append("缺少共同署名")
-    return {"confidence": "高" if strong else "需核对" if eligible else "低", "evidence": details}
+        issues.append("missing")
+    if set(issues) - {"pages","missing"}:
+        grade = "conflict"
+    elif "missing" in issues:
+        grade = "missing"
+    elif "pages" in issues:
+        grade = "pages"
+    else:
+        grade = "high" if strong else "similar"
+    return {"confidence": "高" if grade == "high" else "需核对" if grade != "conflict" else "低",
+            "grade":grade, "issues":list(dict.fromkeys(issues)), "evidence":details}
 
 
 def evaluate(row, tags, pool):

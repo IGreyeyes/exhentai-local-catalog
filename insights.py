@@ -1,11 +1,9 @@
 """Read-only match review, time series and rankings from observed favorites."""
-import json
 import math
 import time
 
 import dual_search
-from edition_match import assess
-from nh_catalog import normalize
+from match_review import matches
 from observations import history
 
 DAY = 86400
@@ -40,79 +38,6 @@ def quality(cross):
             "nh_updated":n.get("checked_at")}
 
 
-def matches(cross, query):
-    from app import like_literal
-    kind = value(query,"kind","pending")
-    q = value(query,"q").strip()
-    if len(q)>200:
-        raise ValueError("关键词最多 200 个字符。")
-    filters = {
-        "pending":"1", "rejected":"1",
-        "auto":"l.mode='auto'", "manual":"m.nid>0", "blocked":"m.nid=0",
-        "all":"1",
-    }
-    if kind not in filters:
-        raise ValueError("请选择匹配类型。")
-    args = []
-    where = filters[kind]
-    if q:
-        if q.isascii() and q.isdigit():
-            where += " AND g.gid=?"
-            args.append(identifier(q))
-        else:
-            where += " AND (g.title LIKE ? ESCAPE '\\' OR g.title_jpn LIKE ? ESCAPE '\\')"
-            args = ["%"+like_literal(q)+"%"]*2
-    with cross.connection() as db:
-        start = {"pending":"cx.pending","rejected":"(SELECT DISTINCT gid FROM cx.rejected)",
-                 "manual":"cx.manual","blocked":"cx.manual",
-                 "auto":"cx.links"}.get(kind)
-        base = (f"{start} x JOIN gallery g ON g.gid=x.gid" if start else "gallery g")
-        tail = f""" FROM {base}
-          LEFT JOIN cx.pairs p ON p.gid=g.gid
-          LEFT JOIN cx.manual m ON m.gid=g.gid
-          LEFT JOIN cx.links l ON l.gid=g.gid WHERE {where}"""
-        total = db.execute("SELECT count(*)"+tail,args).fetchone()[0]
-        info = page_info(query,total)
-        rows = db.execute("""SELECT g.gid,g.title,g.title_jpn,g.filecount,p.candidates,p.reason,
-            l.nid,l.mode,m.nid AS override"""+tail+" ORDER BY g.gid DESC LIMIT ? OFFSET ?",
-            (*args,info["limit"],(info["page"]-1)*info["limit"])).fetchall()
-        items = []
-        for row in rows:
-            item = dict(row)
-            ids = json.loads(item.pop("candidates") or "[]")
-            denied = {r[0] for r in db.execute("SELECT nid FROM cx.rejected WHERE gid=?",(item["gid"],))}
-            ids = sorted(denied) if kind=="rejected" else [nid for nid in ids if nid not in denied]
-            if kind!="rejected" and item["override"] and item["override"] not in ids:
-                ids.insert(0,item["override"])
-            item["tags"] = [t for t, in db.execute("""SELECT t.name FROM gid_tid gt JOIN tag t ON t.id=gt.tid
-                WHERE gt.gid=? AND (t.name LIKE 'language:%' OR t.name LIKE 'artist:%' OR t.name LIKE 'group:%')""",
-                (item["gid"],))]
-            item["candidates"] = []
-            for nid in ids:
-                other = dual_search.native_info(db,nid)
-                if not other:
-                    if nid in denied:
-                        item["candidates"].append(dict(id=nid,title="当前目录未收录",rejected=True,
-                                                       confidence="待核对",evidence=[]))
-                    continue
-                native = db.execute("SELECT title,jp,pages,lang,artist,circle FROM nh.works WHERE id=?",
-                                    (nid,)).fetchone()
-                other.update(assess(normalize(item["title"]),normalize(item["title_jpn"]),item["filecount"],
-                                    item["tags"],native,explain=True),rejected=nid in denied)
-                item["candidates"].append(other)
-            if kind=="rejected":
-                item["reason"] = "已否决的候选"
-            elif item["override"] is not None:
-                item["reason"] = ("已设为仅搜索" if not item["override"] else
-                                  "手动绑定" if item["nid"] else "手动编号未收录或有重复绑定")
-            elif denied and not ids:
-                item["reason"] = "候选已否决"
-            elif item["reason"]=="自动匹配" and not item["nid"]:
-                item["reason"] = "同一 N 站编号有其他关联，请核对版本"
-            items.append(item)
-    return dict(**info, items=items)
-
-
 def trend(cross, query, now=None):
     now = int(time.time()) if now is None else now
     days = int(value(query,"days","30"))
@@ -145,6 +70,59 @@ def _single(site):
     return f"""SELECT f.gid,l.nid,f.favorite_count AS amount,f.checked_at AS stamp,g.posted
         FROM collected.favorites f JOIN gallery g ON g.gid=f.gid LEFT JOIN cx.links l ON l.gid=f.gid
         WHERE {ACTIVE}"""
+
+
+def _growth(site, days, now):
+    window = days*DAY
+    tolerance = min(DAY,window//4)
+    table, col = ("nh","nid") if site == "nh" else ("collected","gid")
+    sql = f"""WITH latest AS ({_single(site)} AND stamp BETWEEN ? AND ?)
+        SELECT a.gid,a.nid,a.amount-h.amount AS score,h.amount AS baseline,
+            h.stamp AS start,a.stamp AS end
+        FROM latest a JOIN {table}.favorite_history h ON h.id=a.{col}
+        AND h.stamp=(SELECT max(b.stamp) FROM {table}.favorite_history b
+            WHERE b.id=a.{col} AND b.stamp BETWEEN a.stamp-? AND a.stamp-?)"""
+    return sql, (now-tolerance,now,window+tolerance,window)
+
+
+def reading_quality(cross, now=None):
+    """On-demand, same snapshot and baseline windows as the growth ranking."""
+    now = int(time.time()) if now is None else now
+    report = {"at":now, "nh_pending":False}
+    with cross.search_reader(cross.index.quality_gate, True) as db:
+        ready = cross.state["ready"]
+        report["nh_pending"] = bool(not ready and cross.index.info.get("total"))
+        for site in (("ex","nh") if ready else ("ex",)):
+            if site == "ex":
+                source = (("cx.editions g" if ready else "gallery g") + """
+                    LEFT JOIN collected.favorites f ON f.gid=g.gid
+                    LEFT JOIN collected.rating_counts rc ON rc.gid=g.gid""")
+                condition = "1" if ready else ACTIVE
+                amount, stamp, detail = "f.favorite_count", "f.checked_at", "rc.rating_count"
+                issues = "collected.collection_failures"
+            else:
+                source = "cx.native n LEFT JOIN nh.nh_details d ON d.id=n.id"
+                condition = "n.available=1"
+                amount, stamp, detail = "d.favorites", "d.checked_at", "d.uploaded"
+                issues = """(SELECT id FROM nh.nh_issues UNION SELECT id FROM nh.nh_details
+                              WHERE status='unavailable')"""
+            data = dict(db.execute(f"""SELECT count(*) AS total, count({amount}) AS known,
+                count(*) FILTER(WHERE {amount}=0) AS zero, count(*) FILTER(WHERE {detail} IS NULL) AS gaps,
+                count(*) FILTER(WHERE {amount} IS NOT NULL AND {stamp} BETWEEN ? AND ?) AS day,
+                count(*) FILTER(WHERE {amount} IS NOT NULL AND {stamp} BETWEEN ? AND ?) AS week,
+                count(*) FILTER(WHERE {amount} IS NOT NULL AND {stamp}>0 AND {stamp}<?) AS stale,
+                max({stamp}) FILTER(WHERE {amount} IS NOT NULL) AS latest
+                FROM {source} WHERE {condition}""",(now-DAY,now,now-7*DAY,now,now-30*DAY)).fetchone())
+            data["missing"] = data["total"]-data["known"]
+            data["issues"] = db.execute("SELECT count(*) FROM "+issues).fetchone()[0]
+            data["growth"] = {}
+            for days in (1,7,30):
+                sql, params = _growth(site,days,now)
+                data["growth"][str(days)] = dict(db.execute(
+                    "SELECT count(*) AS comparable, count(*) FILTER(WHERE score>0) AS positive FROM ("+sql+")",
+                    params).fetchone())
+            report[site] = data
+    return report
 
 
 def _combined():
@@ -182,14 +160,7 @@ def ranking(cross, query, now=None):
         if board == "combined":
             sql = _combined()
         elif board == "growth":
-            table, col = ("nh","nid") if native else ("collected","gid")
-            sql = f"""WITH latest AS ({base} AND stamp BETWEEN ? AND ?)
-                SELECT a.gid,a.nid,a.amount-h.amount AS score,h.amount AS baseline,
-                    h.stamp AS start,a.stamp AS end
-                FROM latest a JOIN {table}.favorite_history h ON h.id=a.{col}
-                AND h.stamp=(SELECT max(b.stamp) FROM {table}.favorite_history b
-                    WHERE b.id=a.{col} AND b.stamp BETWEEN a.stamp-? AND a.stamp-?)"""
-            params = (now-tolerance,now,window+tolerance,window)
+            sql, params = _growth(site, days, now)
         else:
             sql = "SELECT *,amount AS score FROM ("+base+")"
             if board == "new":

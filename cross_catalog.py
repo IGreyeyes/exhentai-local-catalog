@@ -1,5 +1,6 @@
 """Disposable indexes. The original catalogs and personal overrides remain authoritative."""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 import hashlib
 import json
 import re
@@ -10,19 +11,43 @@ from functools import lru_cache
 from itertools import groupby
 from operator import itemgetter
 
-from edition_match import evaluate, lookup_key as title_key
+from edition_match import evaluate, lookup_key, review_key
 from nh_catalog import normalize
 from translations import NAMESPACE_NAMES
+import review_index
 
 
-INDEX_VERSION = "2"
+INDEX_VERSION = "3"
 BATCH = 10000
+cancel_query = ContextVar("cancel_query", default=None)
+
+
+def query_progress():
+    """Keep the SQL deadline and stop obsolete HTTP work on the same connection."""
+    deadline = time.monotonic() + 30
+    cancelled = cancel_query.get()
+    check_at = 0
+
+    def stop():
+        nonlocal check_at
+        now = time.monotonic()
+        if now > deadline:
+            return True
+        if cancelled is not None and now >= check_at:
+            check_at = now + .025
+            return cancelled()
+        return False
+
+    return stop
 
 SCHEMA = """
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-    CREATE TABLE IF NOT EXISTS editions(gid INTEGER PRIMARY KEY, en INTEGER, jp INTEGER);
+    CREATE TABLE IF NOT EXISTS editions(gid INTEGER PRIMARY KEY, en INTEGER, jp INTEGER, pages INTEGER,
+        exact_en INTEGER, exact_jp INTEGER);
     CREATE TABLE IF NOT EXISTS native(id INTEGER PRIMARY KEY, en INTEGER, jp INTEGER,
-        signature BLOB, category TEXT, available INTEGER, terms TEXT);
+        signature BLOB, category TEXT, available INTEGER, terms TEXT, pages INTEGER,
+        exact_en INTEGER, exact_jp INTEGER);
+    CREATE INDEX IF NOT EXISTS unavailable_native ON native(id) WHERE available=0;
     CREATE TABLE IF NOT EXISTS terms(id INTEGER PRIMARY KEY, name TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS postings(id INTEGER, term INTEGER, PRIMARY KEY(term,id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS pairs(gid INTEGER PRIMARY KEY, nid INTEGER, reason TEXT,
@@ -43,12 +68,12 @@ SCHEMA = """
     CREATE TEMP TABLE dirty(gid INTEGER PRIMARY KEY);
     CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY);
     CREATE TEMP TABLE keys(k INTEGER PRIMARY KEY);
-"""
+""" + review_index.SCHEMA + review_index.TEMP
 INDEXES = (
-    "CREATE INDEX IF NOT EXISTS e_en ON editions(en) WHERE en IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS e_jp ON editions(jp) WHERE jp IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS n_en ON native(en) WHERE en IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS n_jp ON native(jp) WHERE jp IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS e_en ON editions(en,exact_en) WHERE en IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS e_jp ON editions(jp,exact_jp) WHERE jp IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS n_en ON native(en,exact_en) WHERE en IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS n_jp ON native(jp,exact_jp) WHERE jp IS NOT NULL",
 )
 
 
@@ -85,22 +110,25 @@ def rejected_links(store):
             for gid, nid in re.findall(r"^nh_reject:([1-9]\d{0,17}):([1-9]\d{0,11})$", key)}
 
 
-def reconcile(db, manual, rejected, *, all_rows=False):
+def reconcile(db, manual, rejected, *, all_rows=False, old_path=None):
     """Resolve both directions. Never pick an arbitrary winner in a many-to-one match."""
     old = set(db.execute("SELECT gid,nid FROM rejected"))
     if old != rejected:
+        db.executemany("INSERT OR IGNORE INTO touched VALUES(?)", ((g,) for g, _ in old ^ rejected))
         db.executemany("INSERT OR IGNORE INTO affected VALUES(?)", ((n,) for _, n in old ^ rejected))
-        db.execute("DELETE FROM rejected")
-        db.executemany("INSERT INTO rejected VALUES(?,?)", rejected)
+        db.executemany("DELETE FROM rejected WHERE gid=? AND nid=?", old-rejected)
+        db.executemany("INSERT INTO rejected VALUES(?,?)", rejected-old)
     before = dict(db.execute("SELECT gid,nid FROM manual"))
     if before != manual:
         changed = {gid for gid in before.keys() | manual.keys() if before.get(gid) != manual.get(gid)}
+        db.executemany("INSERT OR IGNORE INTO touched VALUES(?)", ((g,) for g in changed))
         db.executemany("INSERT OR IGNORE INTO affected VALUES(?)",
                        ((m[g],) for g in changed for m in (manual, before) if m.get(g)))
         db.executemany("INSERT OR IGNORE INTO affected SELECT nid FROM pairs WHERE gid=? AND nid IS NOT NULL",
                        ((gid,) for gid in changed))
-        db.execute("DELETE FROM manual")
-        db.executemany("INSERT INTO manual VALUES(?,?)", manual.items())
+        db.executemany("DELETE FROM manual WHERE gid=?", ((g,) for g in changed if g not in manual))
+        db.executemany("INSERT OR REPLACE INTO manual VALUES(?,?)", ((g,manual[g]) for g in changed if g in manual))
+    review_index.remember(db, old_path if all_rows else None)
     if all_rows:
         db.execute("DELETE FROM links")
     else:
@@ -118,6 +146,8 @@ def reconcile(db, manual, rejected, *, all_rows=False):
         AND NOT EXISTS(SELECT 1 FROM manual m WHERE m.nid=p.nid)
         AND NOT EXISTS(SELECT 1 FROM rejected r WHERE r.gid=p.gid AND r.nid=p.nid)
         GROUP BY p.nid HAVING COUNT(*)=1 AND min(p.reason)='自动匹配'""")
+    if all_rows or old != rejected or before != manual or db.execute("SELECT 1 FROM affected LIMIT 1").fetchone():
+        db.execute("INSERT OR REPLACE INTO meta VALUES('view_id',hex(randomblob(12)))")
 
 
 def _stats(db, sizes=None):
@@ -130,7 +160,8 @@ def _stats(db, sizes=None):
     if sizes is None:
         sizes = (db.execute("SELECT count(*) FROM editions").fetchone()[0],
                  db.execute("SELECT count(*) FROM native").fetchone()[0])
-    return dict(matched=total, automatic=auto, manual=manual, pending=pending, ex=sizes[0], nh=sizes[1])
+    return dict(matched=total, automatic=auto, manual=manual, pending=pending, ex=sizes[0], nh=sizes[1],
+                **review_index.statistics(db))
 
 
 class IndexCancelled(Exception):
@@ -139,7 +170,9 @@ class IndexCancelled(Exception):
 
 class CrossIndex:
     def __init__(self, catalog, index):
+        from match_batch import ReviewBatch
         self.catalog, self.index = catalog, index
+        self.batch = ReviewBatch(self)
         self.path = index.path.with_name("cross-index.sqlite3")
         self.stage = self.path.with_name("cross-index.build.sqlite3")
         self.cancel = threading.Event()
@@ -148,8 +181,11 @@ class CrossIndex:
         self.monitor = None
         self.last_page = None
         self.search_cache = {}
+        self.cache_lock = threading.Lock()
         self.rank_cache = {}
+        self.review_cache = {}
         self.revision = 0
+        self.view_id = None
         self.closed = False
         self.requested = False
         self.overrides_pending = False
@@ -168,6 +204,8 @@ class CrossIndex:
 
     def reload(self, catalog):
         self.release_reader()
+        self.batch.plan = None
+        self.view_id = None
         self.catalog = catalog
         self.tags = set()
         self.namespaces = {}
@@ -207,10 +245,12 @@ class CrossIndex:
 
     def status(self):
         with self.lock:
-            return dict(self.state)
+            return dict(self.state, view_id=self.view_id)
 
     def start(self, *, rebuild=False):
         with self.lock, self.index.lock:
+            if self.batch.state["busy"]:
+                raise ValueError("正在批量审核，完成后可更新索引。")
             if self.closed or self.state["busy"] or self.index.state["busy"] or self.index.syncing:
                 raise ValueError("跨站索引、目录更新或同步正在运行，请稍后再试。")
             if not self.index.info.get("total"):
@@ -234,17 +274,22 @@ class CrossIndex:
 
     def close(self):
         self.closed = True
+        self.batch.close()
         self.stop()
         if self.thread:
             self.thread.join()
-        self.release_reader()
+        with self.index.pause_searches():
+            self.release_reader()
 
     def release_reader(self):
+        # SQLite data_version values from two different monitors are unrelated.
+        self.revision += 1
         if self.monitor:
             self.monitor.close()
             self.monitor = None
         self.last_page = None
         self.search_cache.clear()
+        self.review_cache.clear()
         self.rank_cache.clear()
 
     def _monitor(self):
@@ -261,8 +306,8 @@ class CrossIndex:
     def version(self):
         # data_version covers the WAL and other writers, including collection,
         # marks and subscriptions. Search history alone has no effect on results.
-        self._monitor()
-        edited = self.monitor.execute("PRAGMA data_version").fetchone()[0]
+        with self.lock:
+            edited = self._monitor().execute("PRAGMA data_version").fetchone()[0]
         def stamp(path):
             try:
                 return path.stat().st_mtime_ns
@@ -291,8 +336,15 @@ class CrossIndex:
         return self.orders
 
     def _ready(self, db, meta):
+        view_id = meta.get("view_id","")
+        if self.state["ready"] and self.view_id == view_id:
+            self.state.update(updated=int(meta["updated"]), phase="done", done=0, total=0,
+                              rechecked=int(meta.get("rechecked",0)))
+            return
+        self.view_id = view_id
         self.revision += 1
-        self.search_cache.clear()
+        with self.cache_lock:
+            self.search_cache.clear()
         self.rank_cache.clear()
         self.last_page = None
         self.orders = None
@@ -301,7 +353,8 @@ class CrossIndex:
         names = {**NAMESPACE_NAMES,"tag":"N 站标签","category":"作品类型"}
         self.namespaces = {key:names.get(key,key) for key in sorted(namespaces)}
         self.state.update(**json.loads(meta["stats"]), ready=True, updated=int(meta["updated"]),
-                          message="索引已就绪。", phase="done", done=0, total=0)
+                          message="索引已就绪。", phase="done", done=0, total=0,
+                          rechecked=int(meta.get("rechecked",0)))
 
     @staticmethod
     def _save(db, **values):
@@ -343,16 +396,20 @@ class CrossIndex:
                 store = self.catalog.favorites
                 with self.lock:
                     self.overrides_pending = False
-                reconcile(db, manual_links(store), rejected_links(store), all_rows=building)
+                reconcile(db, manual_links(store), rejected_links(store), all_rows=building, old_path=self.path)
+                self._progress("正在整理审核队列和失效关联…")
+                review_index.refresh(db, self, building=building)
                 self._progress("正在核对索引统计…")
-                self._save(db, stats=json.dumps(_stats(db, sizes)), updated=int(time.time()))
+                self._save(db, stats=json.dumps(_stats(db, sizes)), updated=int(time.time()), rechecked=count)
                 meta = dict(db.execute("SELECT key,value FROM meta"))
-            with self.lock:
+            with (self.index.pause_searches() if building else nullcontext()), self.lock:
                 # A choice saved while computing the statistics belongs in the
                 # index we publish now, even before the next background tick.
                 if self.overrides_pending:
                     stats = json.loads(meta["stats"])
                     meta["stats"] = json.dumps(self._apply_overrides(target, (stats["ex"], stats["nh"])))
+                    with closing(sqlite3.connect(target)) as applied:
+                        meta.update(applied.execute("SELECT key,value FROM meta WHERE key='view_id'"))
                     self.overrides_pending = False
                 if building:
                     self._progress("正在启用已完成的索引…")
@@ -448,7 +505,7 @@ class CrossIndex:
             batch = []
             for _, nid, en, jp, pages, lang, artist, circle, raw, status in rows:
                 sig = signature((en,jp,pages,lang,artist,circle,raw,status == "unavailable"))
-                keys = (title_key(en,pages),title_key(jp,pages))
+                keys = (review_key(en),review_key(jp))
                 if not building:
                     previous = db.execute("SELECT en,jp,signature,terms FROM native WHERE id=?", (nid,)).fetchone()
                     if previous and previous[2] == sig:
@@ -465,14 +522,15 @@ class CrossIndex:
                     delta += int(not previous)
                     self._keys(db, keys)
                 ids, category = term_list(raw,lang,artist,circle)
-                batch.append((nid, *keys, sig, category, int(status != "unavailable"), ids))
-            db.executemany("INSERT OR REPLACE INTO native VALUES(?,?,?,?,?,?,?)", batch)
+                batch.append((nid, *keys, sig, category, int(status != "unavailable"), ids, pages,
+                              lookup_key(en,pages),lookup_key(jp,pages)))
+            db.executemany("INSERT OR REPLACE INTO native VALUES(?,?,?,?,?,?,?,?,?,?)", batch)
             if building:
                 db.execute("""INSERT INTO postings SELECT n.id,j.value
                     FROM native n,json_each(n.terms) j WHERE n.id>?""", (last,))
             else:
                 db.executemany("INSERT INTO postings SELECT ?,value FROM json_each(?)",
-                               ((row[0],row[-1]) for row in batch))
+                               ((row[0],row[6]) for row in batch))
             last = rows[-1][0]
             done += len(rows)
             if building:
@@ -492,8 +550,10 @@ class CrossIndex:
         done = int(meta.get("done_e",0))
         while rows := cursor.fetchmany(BATCH):
             self._progress("正在索引 E/EX 标题与页数…", done, self.catalog.info.get("gallery_count", 0))
-            db.executemany("INSERT INTO editions VALUES(?,?,?)", (
-                (gid, title_key(normalize(en),pages),title_key(normalize(jp),pages)) for gid,en,jp,pages in rows))
+            titles = ((gid,normalize(en),normalize(jp),pages) for gid,en,jp,pages in rows)
+            db.executemany("INSERT INTO editions VALUES(?,?,?,?,?,?)", (
+                (gid,review_key(en),review_key(jp),pages,lookup_key(en,pages),lookup_key(jp,pages))
+                for gid,en,jp,pages in titles))
             done += len(rows)
             self._save(db, last_e=rows[-1][0], done_e=done)
         self._save(db, editions_done=1)
@@ -505,23 +565,37 @@ class CrossIndex:
         db.execute("CREATE TEMP TABLE pool(gid INTEGER,nid INTEGER,PRIMARY KEY(gid,nid)) WITHOUT ROWID")
         source = "editions e" if building else "dirty d CROSS JOIN editions e ON e.gid=d.gid"
         for col in ("en", "jp"):
-            # Cap common names before joining, so a generic title cannot produce
-            # a quadratic cross product. Every candidate is checked against the source.
+            # Keep the original, chapter- and page-specific lookup for crowded
+            # series. The broader review key must not suppress an exact match.
             if building:
+                db.execute(f"""CREATE TEMP TABLE crowded_{col}(k INTEGER PRIMARY KEY)""")
+                db.execute(f"""INSERT INTO crowded_{col}
+                    SELECT {col} FROM native WHERE {col} IS NOT NULL GROUP BY {col} HAVING count(*)>50""")
                 db.execute(f"""INSERT OR IGNORE INTO pool
                     SELECT e.gid,n.id FROM native n CROSS JOIN editions e ON e.{col}=n.{col}
                     WHERE n.{col} IS NOT NULL AND n.available AND e.gid>?
-                    AND n.{col} NOT IN (SELECT {col} FROM native WHERE {col} IS NOT NULL
-                        GROUP BY {col} HAVING count(*)>50)""", (resume,))
-            else:
+                    AND (abs(e.pages-n.pages)<=1 OR NOT coalesce(e.pages,0) OR NOT coalesce(n.pages,0))
+                    AND n.{col} NOT IN (SELECT k FROM crowded_{col})""", (resume,))
                 db.execute(f"""INSERT OR IGNORE INTO pool
-                    SELECT e.gid,n.id FROM {source} CROSS JOIN native n ON n.{col}=e.{col}
-                    WHERE n.available AND e.{col} IS NOT NULL
-                    AND NOT EXISTS(SELECT 1 FROM native WHERE {col}=e.{col} LIMIT 1 OFFSET 50)""")
+                    SELECT e.gid,n.id FROM crowded_{col} a CROSS JOIN native n ON n.{col}=a.k
+                    CROSS JOIN editions e ON e.{col}=a.k AND e.exact_{col}=n.exact_{col}
+                    WHERE n.available AND e.gid>? AND NOT EXISTS(
+                        SELECT 1 FROM native WHERE {col}=a.k AND exact_{col}=n.exact_{col} LIMIT 1 OFFSET 50)""",
+                    (resume,))
+            else:
+                for narrow in (False,True):
+                    match = (f"n.exact_{col}=e.exact_{col}" if narrow else
+                             "(abs(e.pages-n.pages)<=1 OR NOT coalesce(e.pages,0) OR NOT coalesce(n.pages,0))")
+                    cap = f" AND exact_{col}=e.exact_{col}" if narrow else ""
+                    db.execute(f"""INSERT OR IGNORE INTO pool
+                        SELECT e.gid,n.id FROM {source} CROSS JOIN native n ON n.{col}=e.{col} AND {match}
+                        WHERE n.available AND e.{col} IS NOT NULL
+                        AND NOT EXISTS(SELECT 1 FROM native WHERE {col}=e.{col}{cap} LIMIT 1 OFFSET 50)""")
         if not building:
             db.execute("""INSERT OR IGNORE INTO affected
                 SELECT nid FROM pairs WHERE gid IN (SELECT gid FROM dirty) AND nid IS NOT NULL""")
             db.execute("DELETE FROM pairs WHERE gid IN (SELECT gid FROM dirty)")
+            db.execute("DELETE FROM evidence WHERE gid IN (SELECT gid FROM dirty)")
         # An attached N database would stay read-locked through the entire index
         # transaction, including reconciliation and statistics. Finish each N
         # query on its own connection before doing CPU work or writing the index.
@@ -537,7 +611,7 @@ class CrossIndex:
                     (SELECT json_group_array(t.name) FROM src_e.gid_tid gt JOIN src_e.tag t ON t.id=gt.tid
                      WHERE gt.gid=c.gid AND (t.name LIKE 'artist:%' OR t.name LIKE 'group:%'
                         OR t.name LIKE 'language:%')) AS tags,
-                    p.nid,n.signature
+                    p.nid,n.signature,g.posted
                 FROM chunk c CROSS JOIN src_e.gallery g ON g.gid=c.gid
                 CROSS JOIN pool p ON p.gid=c.gid CROSS JOIN native n ON n.id=p.nid
                 ORDER BY c.gid,p.nid""", (last, BATCH)).fetchall()
@@ -547,7 +621,7 @@ class CrossIndex:
                 """SELECT id,title,jp,pages,lang,artist,circle FROM works
                    WHERE id IN (SELECT value FROM json_each(?))""",
                 (json.dumps(list({r[5] for r in rows})),))}
-            batch = []
+            batch, evidence = [], []
             feed = {gid:(nid,proof) for gid,nid,proof in n.execute(
                 "SELECT gid,nid,proof FROM feed_pairs WHERE gid IN (SELECT value FROM json_each(?))",
                 (json.dumps(list({r[0] for r in rows})),))} if use_feed else {}
@@ -556,16 +630,18 @@ class CrossIndex:
                 row = candidates[0]
                 title = row[1:4]
                 tags = _tag_tuple(row[4])
-                pool = [(r[5],native[r[5]]) for r in candidates]
+                pool = [(r[5],native[r[5]]) for r in candidates if r[5] in native]
                 proof = signature((INDEX_VERSION,title,tags,[(r[5],r[6]) for r in candidates])).hex()
-                if len(pool)==1 and feed.get(gid)==(row[5],proof):
+                if len(pool)==len(candidates)==1 and feed.get(gid)==(row[5],proof):
                     nid,reason,ids = row[5],"自动匹配",[row[5]]
                 else:
                     nid,reason,ids = evaluate(title,tags,pool)
                 if ids:
                     batch.append((gid, nid, reason, json.dumps(ids), proof))
+                    evidence.extend(review_index.evidence(gid,i,title,tags,native[i],row[7]) for i in ids)
                 done += 1
             db.executemany("INSERT INTO pairs VALUES(?,?,?,?,?)", batch)
+            db.executemany("INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?,?)", evidence)
             last = rows[-1][0]
             if building:
                 self._save(db, compared=last)
@@ -576,6 +652,7 @@ class CrossIndex:
 
     def override_changed(self):
         with self.lock:
+            self.batch.plan = None
             if self.state["busy"] and self.state["phase"] != "done":
                 self.overrides_pending = True
                 self.request()
@@ -588,15 +665,29 @@ class CrossIndex:
 
     def _apply_overrides(self, path, sizes):
         with closing(sqlite3.connect(path, timeout=10)) as db, db:
-            db.execute("CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY)")
+            db.executescript(review_index.TEMP + """
+                CREATE TEMP TABLE affected(nid INTEGER PRIMARY KEY);
+                CREATE TEMP TABLE dirty(gid INTEGER PRIMARY KEY);
+            """)
             reconcile(db, manual_links(self.catalog.favorites), rejected_links(self.catalog.favorites))
+            review_index.refresh(db, self, track=False)
             summary = _stats(db, sizes)
             db.execute("INSERT OR REPLACE INTO meta VALUES('stats',?)", (json.dumps(summary),))
+            current = db.execute("SELECT value FROM meta WHERE key='view_id'").fetchone()[0]
+        if path == self.path and not self.state["busy"]:
+            self.view_id = current
         return summary
 
     @contextmanager
     def connection(self, *, empty=False, temp=False):
         with self.lock, self._reader(empty, temp) as db:
+            yield db
+
+    @contextmanager
+    def search_reader(self, gate, empty):
+        # Search connections only write to TEMP. File swaps wait for the
+        # relevant gate, so there is no need to hold the index management lock.
+        with gate, self._reader(empty, True) as db:
             yield db
 
     @contextmanager
@@ -621,12 +712,11 @@ class CrossIndex:
                     CREATE TABLE nh.nh_covers(id INTEGER PRIMARY KEY,path);
                     CREATE TABLE cx.terms(id INTEGER PRIMARY KEY,name);
                     CREATE TABLE cx.postings(id,term);
-                    CREATE TABLE nh.nh_details(id INTEGER PRIMARY KEY,favorites,uploaded);
+                    CREATE TABLE nh.nh_details(id INTEGER PRIMARY KEY,favorites,uploaded,checked_at);
                 """)
             db.execute("PRAGMA temp_store=MEMORY")
             if not temp:
                 db.execute("PRAGMA query_only=ON")
-            deadline = time.monotonic()+30
-            db.set_progress_handler(lambda: int(time.monotonic()>deadline), 20000)
+            db.set_progress_handler(query_progress(), 10000)
             db.execute("BEGIN")
             yield db

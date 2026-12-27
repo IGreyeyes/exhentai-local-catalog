@@ -84,7 +84,15 @@
     }
     function tagButton(part){
       const button=node("button",part.matched?"matched":"",part.name);button.type="button";button.title=`${part.groupName}：${part.name}\n${part.tag}\n${options.tagHint}`;
-      button.onclick=()=>options.onTag(part.tag);return button;
+      button.onclick=()=>options.onTag(part.tag);
+      if(part.namespace==="artist"||part.namespace==="group"){
+        const pair=node("span","creator-chip"),home=node("a","",part.name);
+        home.href="/creator?tag="+encodeURIComponent(part.tag);
+        home.title="查看"+(part.namespace==="artist"?"作者":"社团")+"主页 · "+part.tag;
+        button.textContent="+";button.setAttribute("aria-label",options.tagHint+" "+part.name);
+        pair.append(home,button);return pair;
+      }
+      return button;
     }
     function groupedTags(item){
       const groups=new Map();

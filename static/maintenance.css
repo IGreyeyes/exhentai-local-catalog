@@ -139,6 +139,13 @@
 .catalog-download-steps {margin:12px 0 20px;list-style:none;padding-left:0}
 .catalog-download-steps li {display:flex;align-items:baseline;gap:10px}
 .catalog-download-guide {padding-bottom:2px;border-bottom:1px solid var(--line);margin-bottom:16px}
+#rating-index {background:var(--aside);border:1px solid var(--line);padding:16px;border-radius:10px;margin:14px 0 22px}
+#rating-index h3 {margin:0;font-size:15px}
+.rating-head,.rating-actions {display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.rating-head {justify-content:space-between}
+#rating-progress {width:100%;height:6px;margin-top:8px}
+#rating-note {color:var(--text);overflow-wrap:anywhere}
+#rating-note.error {color:var(--accent)}
 .catalog-backup-info p+p {margin-top:6px}
 .catalog-feedback.running strong {color:var(--blue)}
 .catalog-last-result strong {color:var(--positive)}

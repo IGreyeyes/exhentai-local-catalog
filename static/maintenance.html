@@ -290,6 +290,19 @@
         </section>
         <section class="maintenance-card maintenance-section" id="catalog-section" aria-labelledby="catalog-title">
           <div class="maintenance-heading"><div><h2 id="catalog-title">更新作品目录</h2><p id="catalog-current" class="field-hint"></p></div></div>
+          <section id="rating-index" aria-labelledby="rating-index-title">
+            <div class="rating-head">
+              <h3 id="rating-index-title">平均评分索引</h3>
+              <div class="rating-actions">
+                <button class="button secondary" id="rating-check" disabled>检查索引</button>
+                <button class="button primary" id="rating-build" hidden>补建索引</button>
+                <button class="button secondary" id="rating-cancel" hidden>取消补建</button>
+              </div>
+            </div>
+            <p class="field-hint">为旧目录加快评分排序，无需下载目录。补建期间会暂停 E/EX 采集并暂时占用目录，可在提交前取消。</p>
+            <progress id="rating-progress" aria-label="索引补建阶段" max="4" hidden></progress>
+            <p id="rating-note" class="field-hint" role="status"></p>
+          </section>
           <div id="catalog-online" hidden>
             <div class="maintenance-row">
               <h3>服务器在线更新</h3>

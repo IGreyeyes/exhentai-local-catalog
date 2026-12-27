@@ -1,6 +1,6 @@
 """Read-only client. No upload identity or legacy endpoint is used."""
 import hashlib
-from contextlib import closing
+from contextlib import closing, nullcontext
 import sqlite3
 import shutil
 import errno
@@ -401,7 +401,7 @@ class Subscription:
             n_changed = any(m["channel"].startswith("nh_") for _,m in extra)
             result = previous
             updated = dict(states)
-            with self.gate:
+            with self.gate, (self.index.pause_searches() if self.index else nullcontext()):
                 self._progress("merge","正在检查本地资料…")
                 if n_changed and self.index:
                     with self.index.lock:

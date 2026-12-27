@@ -77,6 +77,8 @@ class DualTests(unittest.TestCase):
         self.addCleanup(catalog.cross.close)
         result=catalog.search({"site":["ex"]})
         self.assertEqual(result["total"],3)
+        pages=catalog.search({"site":["ex"],"sort":["pages"]},part="page")
+        self.assertEqual([item["filecount"] for item in pages["items"]],[32,30,28])
         self.assertEqual(catalog.search({"ex_max":["20"]})["total"],1)
         self.assertRaises(ValueError,catalog.search,{"site":["nh"]})
         self.assertRaises(ValueError,catalog.collection_plan,{"site":["ex"]})

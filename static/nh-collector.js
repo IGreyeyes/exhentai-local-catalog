@@ -11,6 +11,36 @@
   const endpoint = "/api/nh/collector";
   let state, token, timer, revision = 0, pending = false, dirty = false, recentKey;
   let windowsDirty = false;
+  const smart=window.smartCollection(true);
+  let preview;
+  function discardPreview(message="") {
+    if (preview) note("task-note",message);
+    preview=null;
+    $("smart-preview").hidden=true;
+    $("smart-repeat").checked=false;
+  }
+  function showPreview(plan) {
+    preview=plan;
+    $("smart-title").textContent=smart.describe(plan.criteria)+" · "+(plan.method==="list"?"按列表分页":"按作品编号");
+    const sample=plan.criteria.target==="sample";
+    const duration=plan.estimated_seconds;
+    const eta=duration<60 ? duration+" 秒" : duration<3600 ? Math.ceil(duration/60)+" 分钟" : (duration/3600).toFixed(1)+" 小时";
+    const rows=[["本地目录",fmt(plan.total)+" 部"],["符合条件 / 跳过",fmt(plan.eligible)+" / "+fmt(plan.skipped)+" 部"],
+      ["列表扫描",plan.list_requests==null?"此目标需读取详情":fmt(plan.list_requests)+" 次"],
+      ["逐部补查",fmt(plan.detail_requests)+" 次"],
+      ["预计请求 / 耗时",fmt(plan.requests)+" 次 · 约 "+eta]];
+    if (sample) rows.push(["今日已用 / 本次暂缓",fmt(plan.sample_used)+" 次 / "+fmt(plan.deferred)+" 部"]);
+    $("smart-estimate").replaceChildren(...rows.map(([text,value])=>{
+      const box=document.createElement("div"),label=document.createElement("dt"),n=document.createElement("dd");
+      label.textContent=text;n.textContent=value;box.append(label,n);return box;
+    }));
+    $("smart-basis").textContent="按已保存间隔 "+plan.interval+" 秒、单次响应约 2 秒估算，不含限流和重试。"+
+      (plan.method==="list"?"页数参考上次列表或本地目录，实际以源站为准。只更新选中的作品，缺漏可再按编号补查。":"");
+    $("sample-repeat").hidden=!sample;
+    $("smart-repeat").checked=false;
+    $("smart-preview").hidden=false;
+    note("task-note",plan.pending?"预估完成，确认后开始。":plan.deferred?"今日采样预算已用完。":"没有符合条件的作品，无需请求。","ok");
+  }
   const windowName = days => "刷新近 " + days + " 天";
   function note(id, message="", tone="") {
     const el = $(id);
@@ -28,11 +58,15 @@
     const kind = $("kind").value;
     const total = state.catalog.total || 0;
     const custom = kind === "recent";
+    const intelligent = kind==="smart";
+    smart.show(intelligent, pending||$("kind").disabled);
+    $("start-label").textContent=intelligent?"预估请求量":"开始采集";
     const days = $("recent-days");
     $("recent-range").hidden = !custom;
     days.disabled = !custom || $("kind").disabled;
     const valid = !custom || days.validity.valid;
     const hints = {
+      smart:state.scheduled?"请先关闭定时采集，再预估新任务。":"预估只检查本地。列表和逐部补查均可用时，自动选择预计请求较少的方式。",
       incremental:"从最新一页往前检查，连续两页没有新作品后停止。同步保存本次读到的收藏数。",
       history:"从第一页到末页逐页补齐作品和收藏数，每页最多 100 部。全量任务可能耗时较长，可随时暂停。",
       week:"从最新一页开始刷新收藏数，遇到 7 天前的作品时处理完当前页后停止。",
@@ -44,8 +78,13 @@
     $("kind-hint").textContent = !total && kind !== "history"
       ? "首次使用请先导入历史目录，也可选择「历史补全」从头建库。" : hints[kind];
     $("kind-hint").dataset.tone = valid ? "" : "error";
-    $("start").disabled = !valid || pending || state.busy || state.catalog.busy || !!state.error ||
+    $("start").disabled = !valid || pending || state.busy || state.catalog.busy || state.verifying || state.catalog.syncing || !!state.error ||
+      (intelligent && state.scheduled) || !!state.sample_timer ||
       (!total && kind !== "history") || (kind === "dates" && !state.catalog.missing_dates);
+    $("smart-confirm").disabled=$("start").disabled||!preview||(!preview.pending&&!$("smart-repeat").checked);
+    $("smart-repeat").disabled=$("smart-cancel").disabled=pending;
+    $("smart-confirm").textContent=preview&&!preview.pending?
+      (preview.criteria.target==="sample"?"确认开启每日采样":"无需采集"):"确认开始采集";
   }
   function archive(c) {
     const summary = c.last ? "历史文件至 " + c.last : "尚未导入历史目录";
@@ -83,18 +122,22 @@
     const extra=[];
     if(job.duplicates)extra.push("跳过跨页重复 "+fmt(job.duplicates)+" 部");
     if(job.reused)extra.push("复用列表 "+fmt(job.reused)+" 次");
-    if(s.busy&&job.remaining!=null)extra.push((job.batch?"本批":"")+"剩余 "+fmt(job.remaining)+(job.kind==="dates"?" 部":" 页"));
+    const targeted = job.kind==="smart";
+    const dates = job.kind === "dates"||targeted&&job.method==="detail";
+    if(s.busy&&job.remaining!=null)extra.push((job.batch?"本批":"")+"剩余 "+fmt(job.remaining)+(dates?" 部":" 页"));
+    if(targeted&&job.criteria.target==="sample")extra.push("今日已用 "+fmt(s.sample_used)+" 次");
     $("nh-run-rate").textContent = [window.shelf.rate(job,job.requests),...extra].join(" · ");
-    const dates = job.kind === "dates";
     const page = dates ? job.completed : job.next_page - 1;
-    const title = job.days ? windowName(job.days) : labels[job.kind];
+    const title = targeted?smart.describe(job.criteria)+(dates?" · 按编号":" · 列表"):job.days ? windowName(job.days) : labels[job.kind];
     $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + title + (job.automatic ? " · 定时" : "");
-    $("page-count").textContent = (job.pages ? fmt(page) + " / " + fmt(job.pages) : fmt(page)) +
+    const total=targeted&&dates?job.planned:job.pages;
+    $("page-count").textContent = (total ? fmt(page) + " / " + fmt(total) : fmt(page)) +
       (dates ? " 部" : job.kind === "history" ? " 页" : " 页（全站）");
     const progress = $("progress");
     progress.hidden = !s.busy && !paused;
-    meter(progress, job.batch ? job.completed : page, job.batch || job.pages);
-    const numbers = dates ? [["已处理",job.scanned],["暂不可用",job.unavailable]]
+    meter(progress, job.batch ? job.completed : page, job.batch || total);
+    const numbers = targeted ? [["计划",job.planned],["已核对",job.scanned],["读到收藏数",job.observed],["未补齐",job.unresolved]]
+      : dates ? [["已处理",job.scanned],["暂不可用",job.unavailable]]
       : [["已读取",job.scanned],["新增作品",job.added],["读到收藏数",job.observed]];
     $("job-stats").replaceChildren(...numbers.map(([title,n])=>{
       const label=document.createElement("span"), number=document.createElement("strong");
@@ -118,10 +161,12 @@
   function render(s) {
     state = s;
     note("connection", s.error, "error");
+    note("n-log-warning",s.diagnostic_warning,"error");
     archive(s.catalog);
     renderJob(s);
     $("schedule").setAttribute("aria-pressed", String(s.scheduled));
-    $("schedule").textContent = s.scheduled ? "关闭定时采集" : "开启定时采集";
+    $("schedule").textContent = s.sample_timer ? "关闭每日采样" : s.scheduled ? "关闭定时采集" : "开启定时采集";
+    $("windows").hidden=!!s.sample_timer;
     $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || !s.catalog.total || s.catalog.busy || s.busy ||
       ["paused","failed"].includes(s.job?.phase) || !!s.error));
     if (!windowsDirty) {
@@ -133,7 +178,8 @@
     $("save-windows").disabled = locked || !windowsDirty;
     $("batch-label").textContent = "每 6 小时 · " + fmt(s.batch) + " 页";
     const [kind,due] = Object.entries(s.due).sort((a,b)=>a[1]-b[1])[0];
-    $("next-run").textContent = s.scheduled ? (s.busy ? "当前任务结束后将检查其他到期任务。" :
+    $("next-run").textContent = s.sample_timer ? "仅执行每日采样 · "+fmt(s.sample_used)+" / "+fmt(s.sample_timer.budget)+" 次 · 下次 "+stamp(s.next_sample) :
+      s.scheduled ? (s.busy ? "当前任务结束后将检查其他到期任务。" :
       "下次" + (s.windows[kind] ? windowName(s.windows[kind]) : labels[kind]) + (due*1000 <= Date.now() ? "即将开始。" : "将于 " + stamp(due) + " 开始。")) +
       "历史补全从第 " + fmt(s.history_page) + " 页继续。" :
       "默认关闭。开启后按顺序执行到期任务，暂停或重启服务后需重新开启。";
@@ -205,18 +251,19 @@
   }
   async function send(area, working, data, url=endpoint) {
     if (pending) return;
-    if (dirty && (["start","resume","verify"].includes(data.action) || data.enabled)) {
+    if (dirty && (["start","resume","verify","preview","confirm"].includes(data.action) || data.enabled)) {
       note(area,"访问设置有改动，请先保存设置。","unknown");
       return;
     }
     clearTimeout(timer);
+    discardPreview();
     ++revision;
     pending = true;
     render(state);
     note(area,working);
     let result, response;
     try {
-      response = await fetch(url, {method:"POST", signal:AbortSignal.timeout(data.action==="verify"?28000:15000),
+      response = await fetch(url, {method:"POST", signal:AbortSignal.timeout(data.action==="preview"?60000:data.action==="verify"?28000:15000),
         headers:{"Content-Type":"application/json","X-Catalog-Token":token}, body:JSON.stringify(data)});
       result = await response.json();
     } catch {
@@ -230,7 +277,16 @@
       render(state);
     } else if (result) {
       if (url === endpoint) {
-        if (data.action === "verify") {
+        if(data.action==="preview"){
+          showPreview(result);
+          render(state);
+          later();
+          return;
+        } else if(data.action==="confirm"){
+          note(area,"智能采集任务已确认。","ok");
+          if(result.sample_timer)note("schedule-note","已开启每日采样。","ok");
+          previousSchedule=result.scheduled;
+        } else if (data.action === "verify") {
           const v = result.verification;
           note(area,v?.message || "结果暂时无法确认，请重新验证。",v?.ok?"ok":"error");
         } else if (data.action === "configure") {
@@ -256,10 +312,22 @@
   }
   $("archive").onclick = () => send("archive-note","正在启动历史目录导入…",{},"/api/nh/update");
   $("cancel-archive").onclick = () => send("archive-note","正在请求取消…",{},"/api/nh/cancel");
-  $("kind").onchange = showHint;
+  $("kind").onchange = ()=>{discardPreview("已切换任务，原预估已取消。");showHint()};
+  $("smart-options").oninput=()=>{discardPreview("条件已修改，请重新预估。");showHint()};
+  $("smart-repeat").onchange=showHint;
+  $("smart-cancel").onclick=()=>discardPreview("已取消采集，未向源站发送请求。");
+  $("smart-confirm").onclick=()=>{
+    if(preview)send("task-note","正在确认并保存智能采集队列…",
+      {action:"confirm",preview_id:preview.preview_id,repeat:$("smart-repeat").checked});
+  };
   $("recent-days").oninput = showHint;
   $("start").onclick = () => {
     const data = {action:"start",kind:$("kind").value};
+    if(data.kind==="smart"){
+      if(smart.valid())send("task-note","正在分析本地资料缺口…",
+        {action:"preview",criteria:smart.values(),direct:!$("smart-direct").disabled&&$("smart-direct").checked});
+      return;
+    }
     if (data.kind === "recent") data.days = $("recent-days").valueAsNumber;
     send("task-note","正在启动采集…",data);
   };
@@ -290,6 +358,7 @@
   $("schedule").onclick = () => send("schedule-note","正在更新定时采集…",{action:"schedule",enabled:!state.scheduled});
   $("settings").oninput = () => {
     dirty = true;
+    discardPreview("访问设置已修改，请保存后重新预估。");
     note("settings-note","有未保存的更改。");
   };
   function save(clear) {
@@ -300,6 +369,35 @@
   $("settings").onsubmit = e => { e.preventDefault(); save(false); };
   $("verify-access").onclick = () => send("verify-note","正在验证作品列表权限…",{action:"verify"});
   $("clear-key").onclick = () => save(true);
+  let before="";
+  async function logs(more=false){
+    $("n-log-panel").hidden=false;
+    const buttons=["n-log-refresh","n-log-type","n-log-more"];
+    for(const id of buttons)$(id).disabled=true;
+    note("n-log-result","正在读取本地日志…");
+    try{
+      const params=new URLSearchParams({category:$("n-log-type").value,before:more?before:""});
+      const result=await get("/api/nh/diagnostics?"+params);
+      if(!more)$("n-log-items").replaceChildren();
+      for(const event of result.events){
+        const item=document.createElement("li"),title=document.createElement("b"),info=document.createElement("small");
+        title.textContent=event.category+" · "+event.title;
+        info.textContent=[stamp(event.at),event.reason,event.status?"HTTP "+event.status:"",
+          event.elapsed==null?"":"等待 "+(event.elapsed/1000).toFixed(2)+" 秒",
+          event.attempt?"尝试 "+event.attempt+" 次":"",event.until?"至 "+stamp(event.until):""].filter(Boolean).join(" · ");
+        item.append(title,info);$("n-log-items").append(item);before=String(event.id);
+      }
+      $("n-log-refresh").textContent="刷新日志";
+      $("n-log-more").hidden=!result.more;
+      const count=$("n-log-items").childElementCount;
+      note("n-log-result",count?"已显示 "+fmt(count)+" 条记录。":"暂无此类记录。","ok");
+    }catch{
+      if(!more){$("n-log-items").replaceChildren();$("n-log-more").hidden=true}
+      note("n-log-result","未能读取日志，请检查本地服务和日志目录权限后重试。","error");
+    }finally{for(const id of buttons)$(id).disabled=false}
+  }
+  $("n-log-refresh").onclick=$("n-log-type").onchange=()=>logs();
+  $("n-log-more").onclick=()=>logs(true);
   document.addEventListener("visibilitychange",()=>{if (!document.hidden) poll()});
   poll();
 })();

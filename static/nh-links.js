@@ -9,6 +9,28 @@
     return n;
   };
   let token, catalog = {}, mode, info, notice, directory, timer, refreshPage;
+  const recentEdits=new Map();
+  let lastFeedback;
+
+  async function refreshChoices(gid,message,batch){
+    if(batch)recentEdits.set(gid,batch);else recentEdits.delete(gid);
+    const y=window.scrollY;
+    const drawer=document.querySelector(".side-drawer[open]");
+    if(drawer?.dataset.refreshOnClose)drawer.dataset.refreshOnClose="manual";
+    drawer?.close();
+    await refreshPage?.();
+    document.dispatchEvent(new Event("catalog:binding"));
+    const card=document.querySelector('.saved-card[data-gid="'+gid+'"]');
+    const tile=card?.classList.contains("book-tile");
+    const anchor=card?.querySelector(tile?".saved-cover":".saved-content")||notice;
+    const text=message||"个人匹配选择已保存。";
+    lastFeedback?.remove();
+    lastFeedback=make("div",tile?"review-saved":"nh-feedback",tile&&!text.includes("跳过")?text.split("。")[0]:text);
+    lastFeedback.setAttribute("role","status");
+    lastFeedback.title=text;
+    anchor.append(lastFeedback);
+    window.scrollTo(0,y);
+  }
 
   async function post(action, body = {}) {
     let r, result;
@@ -203,6 +225,28 @@
   }
 
   function decorate(card, item, dest, detail) {
+    if(detail&&catalog.available&&item.gid<0&&item.nid&&window.matchReview){
+      const area=make("div","single-cover"),progress=make("span","nh-feedback");
+      progress.setAttribute("role","status");
+      const find=window.matchReview.button("查看 E/EX 候选",async()=>{
+        find.disabled=true;progress.textContent="正在查找两站关联…";progress.classList.remove("error");
+        try{
+          const matches=await window.catalogTrends.get("/api/cross/matches?kind=all&field=nid&q="+item.nid+"&limit=1");
+          if(!matches.total)progress.textContent="本地暂无 E/EX 候选。";
+          else if(matches.total===1){
+            progress.textContent="已找到 1 部 E/EX 作品。";
+            const gid=matches.items[0].gid;
+            window.matchReview.open(gid,{nid:item.nid,previousBatch:recentEdits.get(gid),
+              onChange:(text,batch)=>refreshChoices(gid,text,batch)});
+          }else{
+            const link=make("a","","查看 "+matches.total+" 部 E/EX 候选");
+            link.href="/matches?nid="+item.nid;progress.replaceChildren(link);
+          }
+        }catch(e){progress.classList.add("error");progress.textContent=e.message}
+        finally{find.disabled=false}
+      });
+      area.append(find,progress);card.querySelector(".saved-content").append(area);
+    }
     if(detail && item.nid && item.native && (!item.native.has_cover || item.display_site!=="nh")){
       const area=make("div","single-cover"),btn=make("button","button secondary",
         item.native.has_cover?"查看 N 站封面":"获取这部作品的 N 站封面");
@@ -286,6 +330,7 @@
       status.textContent = "正在保存…";
       try {
         const saved = await post("bind", {gid:item.gid,id});
+        if(saved.batch)recentEdits.set(item.gid,saved.batch);
         if(saved.summary){
           delete entry.id;delete entry.override;
           Object.assign(entry,saved.summary.nh);
@@ -317,8 +362,9 @@
           if(!dialog.dataset.refreshOnClose){
             dialog.dataset.refreshOnClose="1";
             dialog.addEventListener("close",()=>{
+              const manual=dialog.dataset.refreshOnClose==="manual";
               delete dialog.dataset.refreshOnClose;
-              refresh();
+              if(!manual)refresh();
             },{once:true});
           }
           const trend=dialog.querySelector(".inline-trend");
@@ -353,9 +399,13 @@
     };
     block.onclick = () => change(0);
     reset.onclick = () => change(null);
-    const review=make("a","","查看候选");
-    review.href="/matches?gid="+item.gid;
-    box.append(note, search, review, input, save, block, reset, status);
+    const review=window.matchReview.button("对比与纠错",()=>{
+      window.matchReview.open(item.gid,{nid:item.nid,previousBatch:recentEdits.get(item.gid),
+        onChange:(text,batch)=>refreshChoices(item.gid,text,batch)});
+    });
+    const all=make("a","","审核中心");
+    all.href="/matches?gid="+item.gid;
+    box.append(note, search, review, all, input, save, block, reset, status);
     show();
     card.querySelector(".saved-content").append(box);
   }

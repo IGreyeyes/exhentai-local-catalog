@@ -9,6 +9,9 @@ import time
 
 from prepare_database import DEFAULT_DATABASE, inspect_database
 
+RATING_INDEX = """gallery(CAST(rating AS REAL) DESC, gid DESC)
+    WHERE removed=0 AND replaced=0 AND expunged=0"""
+
 
 def initialize(path=DEFAULT_DATABASE, progress=None, step=None):
     inspect_database(path)
@@ -21,14 +24,15 @@ def initialize(path=DEFAULT_DATABASE, progress=None, step=None):
         if check != ["ok"]:
             raise ValueError(f"SQLite integrity check failed: {check}")
         db.execute("PRAGMA cache_size=-65536")
-        for index, (name, sql) in enumerate((
-            ("tag lookup", "CREATE INDEX IF NOT EXISTS local_tid_gid ON gid_tid(tid, gid)"),
-            ("publication order", "CREATE INDEX IF NOT EXISTS local_posted_gid ON gallery(posted DESC, gid DESC)"),
-        ), start=3):
-            print(f"Preparing {name} index...", flush=True)
-            if step: step(index, "建立标签查询索引" if name=="tag lookup" else "建立发布时间索引")
-            if progress: progress("建立标签查询索引" if name=="tag lookup" else "建立发布时间索引")
-            db.execute(sql)
+        for index, name, message, definition in (
+            (3, "local_tid_gid", "建立标签查询索引", "gid_tid(tid, gid)"),
+            (4, "local_posted_gid", "建立发布时间索引", "gallery(posted DESC, gid DESC)"),
+            (4, "local_active_rating", "建立平均评分索引", RATING_INDEX),
+        ):
+            print(f"Preparing {name}...", flush=True)
+            if step: step(index, message)
+            if progress: progress(message)
+            db.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {definition}")
             db.commit()
         print("Updating query planner statistics...", flush=True)
         if step: step(5, "更新统计并清点作品记录")

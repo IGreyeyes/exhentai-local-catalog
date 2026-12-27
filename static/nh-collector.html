@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/nh-collector.css">
   <script src="/workspace.js" defer></script>
   <script src="/shelf.js" defer></script>
+  <script src="/smart-collection.js" defer></script>
   <script src="/nh-collector.js" defer></script>
   <link rel="stylesheet" href="/dual.css">
 </head>
@@ -68,6 +69,7 @@
                 <div class="n-start">
                   <select id="kind" aria-label="任务类型" disabled>
                     <option value="incremental">增量更新</option>
+                    <option value="smart">智能补缺与采样</option>
                     <option value="history">历史补全</option>
                     <option value="week">刷新近 7 天</option>
                     <option value="month">刷新近 30 天</option>
@@ -75,9 +77,20 @@
                     <option value="dates">补齐上传时间</option>
                   </select>
                   <label class="n-days" id="recent-range" hidden>近 <input id="recent-days" aria-label="手动刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" value="14" required> 天</label>
-                  <button class="button primary" id="start" disabled><span data-symbol="play"></span>开始采集</button>
+                  <button class="button primary" id="start" disabled><span data-symbol="play"></span><span id="start-label">开始采集</span></button>
                 </div>
+                <div class="smart-options" id="smart-options" hidden></div>
                 <p id="kind-hint" class="n-help"></p>
+                <div id="smart-preview" hidden>
+                  <h3 id="smart-title"></h3>
+                  <dl class="n-plan" id="smart-estimate"></dl>
+                  <p id="smart-basis" class="n-help"></p>
+                  <label class="checkbox sample-repeat" id="sample-repeat" hidden><input type="checkbox" id="smart-repeat">每天按此预算采样，暂停或重启后关闭</label>
+                  <div class="n-actions">
+                    <button id="smart-confirm" class="button primary">确认开始采集</button>
+                    <button id="smart-cancel" class="button secondary">暂不采集</button>
+                  </div>
+                </div>
               </div>
               <div id="job" hidden>
                 <div class="n-head"><strong id="job-name"></strong><span id="page-count"></span></div>
@@ -110,6 +123,24 @@
                 <thead><tr><th scope="col">编号</th><th scope="col">作品标题</th><th scope="col">收藏数</th></tr></thead>
                 <tbody></tbody>
               </table>
+            </section>
+            <section class="n-box" aria-labelledby="n-log-title">
+              <div class="n-head">
+                <h2 id="n-log-title"><span data-symbol="history"></span>采集诊断</h2>
+                <button class="button secondary" id="n-log-refresh">查看日志</button>
+              </div>
+              <p class="n-help">仅保留本机最近 5,000 条事件。可核对中断阶段、断点、等待和自动恢复情况。</p>
+              <p class="n-note" id="n-log-warning" data-tone="error" role="status"></p>
+              <div id="n-log-panel" hidden>
+                <select id="n-log-type" aria-label="N 站日志分类">
+                  <option value="">所有事件</option>
+                  <option>任务</option><option>断点</option><option>网络</option><option>限流恢复</option>
+                  <option>资料库</option><option>验证</option><option>异常</option>
+                </select>
+                <p id="n-log-result" class="n-note" role="status"></p>
+                <ol id="n-log-items"></ol>
+                <button class="button secondary" id="n-log-more" hidden>加载更早的记录</button>
+              </div>
             </section>
           </div>
           <div class="n-column">

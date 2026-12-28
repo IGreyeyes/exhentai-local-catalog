@@ -116,7 +116,7 @@
     text("publish-bandwidth",u.active+" / "+c.slots+" 个下载 · "+(u.speed*8/1e6).toFixed(2)+" / "+c.mbps+" Mbps");
     text("publish-traffic","今日 "+u.hits+" 次请求 · "+bytes(u.day)+" · 本月 "+(u.month/1e9).toFixed(2)+" / "+c.budget+" GB"+
       (u.month>=c.warn*1e9?" · 已达到流量预警线":""));
-    text("publish-message",s.message+(s.running?" "+num(s.processed)+" 条":""));
+    text("publish-message",s.message+(s.running && s.processed?" "+num(s.processed)+" 条":""));
     text("publish-key",s.public_key);
     text("publish-preview",s.preview?"待发布：成功 "+num(s.preview.successes)+" · 失败 "+num(s.preview.failures)+" · 撤回 "+num(s.preview.removed):"");
     ui("publish-now").disabled=ui("publish-preview-button").disabled=s.running;

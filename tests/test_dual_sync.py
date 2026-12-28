@@ -14,12 +14,13 @@ from nacl.signing import SigningKey
 
 from cross_catalog import CrossIndex, manual_links
 from nh_catalog import NHIndex, bind
-from nh_collector import NHCollector
+from nh_collector import NHCollector, new_job, read_state
 from subscription import DEFAULTS, Subscription
 from sync_publisher import Publisher
 from sync_pack import verify
 import sync_channels
 from test_nh_catalog import example, mock_source
+from test_nh_collector import page, row, tag_list
 
 
 class DualFeedTests(unittest.TestCase):
@@ -85,6 +86,194 @@ class DualFeedTests(unittest.TestCase):
 
     def package(self,name):
         return self.publisher.root/self.publisher.data["channels"][name]["full"]["sha256"]
+
+    def test_history_can_commit_tags_and_page_while_auto_publisher_packs(self):
+        # Keep the publisher inside the former long read transaction until the
+        # collector has committed. Only the next release should see this page.
+        worker = NHCollector(self.index)
+        self.addCleanup(worker.close)
+        worker.configure(dict(interval=5, batch=50))
+        job = new_job("history", 2303, 0, False)
+        job.update(phase="paused", completed=2302, pages=2303)
+        worker._persist(job=job)
+        packing, release = threading.Event(), threading.Event()
+        write = sync_channels.write
+
+        def hold(path, name, rows, progress):
+            result = write(path, name, rows, progress)
+            if name == "nh_catalog":
+                packing.set()
+                release.wait(12)
+            return result
+
+        def fetch(path, *_):
+            worker.last_request = 0
+            if path.startswith("tags/"):
+                self.publisher.start("auto")
+                if not packing.wait(6):
+                    raise RuntimeError("publisher did not start")
+                return tag_list([89177])
+            return page(row(98100, 15, tag_ids=[89177]), pages=2303)
+
+        previous = {name:self.package(name) for name in sync_channels.LABELS}
+        with (patch.object(sync_channels, "write", hold), patch("nh_api.fetch", side_effect=fetch) as api,
+              patch("nh_collector.DB_WAIT_LIMIT", 1)):
+            try:
+                worker.start()
+                self.assertTrue(packing.wait(7), self.publisher.message)
+                worker.thread.join(4)
+                self.assertTrue(self.publisher.running)
+                state = worker.status()["job"]
+                self.assertEqual((state["phase"], state["completed"]), ("completed", 2303), state)
+                self.assertEqual([call.args[0] for call in api.call_args_list],
+                                 ["galleries?page=2303&per_page=100", "tags/ids?ids=89177"])
+                with closing(sqlite3.connect(self.index.path)) as db:
+                    self.assertEqual(read_state(db)["job"]["next_page"], 2304)
+                    self.assertEqual(db.execute("SELECT count(*) FROM nh_tags WHERE id=89177").fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT amount FROM favorite_history WHERE id=98100").fetchall(), [(15,)])
+            finally:
+                release.set()
+                self.publisher.worker.join(6)
+        self.assertTrue(self.publisher.data["last_auto"], self.publisher.message)
+        self.assertEqual(previous, {name:self.package(name) for name in previous})
+        self.cross.start()
+        self.cross.thread.join(10)
+        self.publish()
+        self.run_sync()
+        with closing(sqlite3.connect(self.local.path)) as db:
+            self.assertEqual(db.execute("SELECT favorites FROM nh_details WHERE id=98100").fetchone(), (15,))
+            self.assertEqual(db.execute("SELECT amount FROM favorite_history WHERE id=98100").fetchall(), [(15,)])
+
+    def test_preview_and_publication_read_private_snapshot_including_wal(self):
+        original = self.publisher.manifest()
+        paths = []
+        source = sync_channels.source_rows
+
+        def inspect(db, name, now):
+            if name == "nh_counts":
+                paths.append(Path(next(r[2] for r in db.execute("PRAGMA database_list") if r[1]=="nh")))
+            yield from source(db, name, now)
+
+        with closing(sqlite3.connect(self.index.path)) as live:
+            live.execute("PRAGMA journal_mode=WAL")
+            live.execute("PRAGMA wal_autocheckpoint=0")
+            with live:
+                live.execute("UPDATE nh_details SET favorites=0,checked_at=? WHERE id=72", (self.stamp,))
+            self.assertTrue(Path(str(self.index.path)+"-wal").stat().st_size)
+            with patch.object(sync_channels, "source_rows", inspect):
+                self.publisher.start("preview")
+                self.publisher.worker.join(6)
+                self.assertEqual(self.publisher.manifest(), original)
+                self.assertEqual(self.publisher.preview["channels"]["nh_counts"]["records"], 1)
+                self.assertEqual(self.publisher.status()["message"], "已刷新待发布统计。")
+                self.publish()
+            self.assertEqual(live.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertIsNone(self.publisher.status()["preview"])
+        self.assertEqual(len(set(paths)), 2)
+        for path in paths:
+            self.assertNotEqual(path, self.index.path)
+            self.assertFalse(path.is_relative_to(self.publisher.root))
+            self.assertFalse(path.parent.exists())
+        self.assertIn([72, 0, 0, self.stamp], list(sync_channels.read(self.package("nh_counts"), "nh_counts")))
+
+    def test_writer_between_snapshot_steps_commits_and_channels_agree(self):
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("CREATE TABLE padding AS SELECT zeroblob(5*1024*1024)")
+        writes = []
+        progress = self.publisher._progress
+
+        def during_copy(n):
+            progress(n)
+            if "创建 N 站发布快照" in self.publisher.message and not writes:
+                with closing(sqlite3.connect(self.index.path, timeout=0)) as db, db:
+                    db.execute("UPDATE nh_details SET favorites=811, checked_at=? WHERE id=72", (self.stamp,))
+                writes.append(72)
+
+        with patch.object(self.publisher, "_progress", during_copy):
+            self.publish()
+        self.assertEqual(writes, [72])
+        self.assertIn([72, 0, 811, self.stamp], list(sync_channels.read(self.package("nh_counts"), "nh_counts")))
+        self.assertIn([72, self.stamp, 811], list(sync_channels.read(self.package("nh_history"), "nh_history")))
+
+    def test_repeated_writes_cannot_starve_snapshot_or_hold_collector_on_timeout(self):
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("CREATE TABLE padding AS SELECT zeroblob(8*1024*1024)")
+        progress = self.publisher._progress
+        for limit in (0, sync_channels.SNAPSHOT_READ_LIMIT):
+            before = self.publisher.manifest()
+            writes, messages = [], []
+
+            def change_twice(n):
+                progress(n)
+                message = self.publisher.message
+                if "快照" in message:
+                    messages.append(message)
+                    if len(writes) < 2:
+                        value = 500 + limit + len(writes)
+                        with closing(sqlite3.connect(self.index.path, timeout=0)) as db, db:
+                            db.execute("UPDATE nh_details SET favorites=?,checked_at=? WHERE id=72",
+                                       (value, self.stamp + value))
+                        writes.append(value)
+
+            with (patch.object(sync_channels, "SNAPSHOT_READ_LIMIT", limit),
+                  patch.object(self.publisher, "_progress", change_twice)):
+                self.publisher.start("publish")
+                self.publisher.worker.join(6)
+            self.assertEqual(len(writes), 2)
+            self.assertTrue(any("采集写入可能短暂等待" in m for m in messages))
+            self.assertFalse(self.publisher.running)
+            if not limit:
+                self.assertIn("快照超时", self.publisher.message)
+                self.assertEqual(self.publisher.manifest(), before)
+            else:
+                self.assertIn("已发布", self.publisher.message)
+                value = writes[-1]
+                self.assertIn([72, 0, value, self.stamp + value],
+                              list(sync_channels.read(self.package("nh_counts"), "nh_counts")))
+            with closing(sqlite3.connect(self.index.path, timeout=0)) as writer, writer:
+                writer.execute("BEGIN EXCLUSIVE")
+            self.assertFalse(list(self.index.path.parent.glob(".nh-publish-*")))
+
+    def test_snapshot_failure_or_interruption_preserves_feed_and_removes_temporary_files(self):
+        original = self.publisher.manifest()
+        self.sender.favorites.save(15, 25, "exhentai.org")
+
+        def check(mode, reason):
+            self.publisher.start(mode)
+            self.publisher.worker.join(6)
+            status = self.publisher.status()
+            self.assertFalse(status["running"])
+            self.assertIn(reason, status["message"])
+            self.assertNotIn("mock-private", status["message"])
+            self.assertIsNone(status["preview"])
+            self.assertEqual(self.publisher.manifest(), original)
+            self.assertFalse(self.publisher.data["last_auto"])
+            self.assertFalse(list(self.index.path.parent.glob(".nh-publish-*")))
+            self.assertFalse(list(self.publisher.root.glob("*.tmp")))
+
+        with patch("sync_channels.shutil.disk_usage") as disk:
+            disk.return_value.free = 0
+            check("auto", "空间不足")
+        with patch("sync_channels.tempfile.TemporaryDirectory", side_effect=PermissionError("mock-private")):
+            check("preview", "权限")
+        with closing(sqlite3.connect(self.index.path)) as writer, patch.object(sync_channels, "SNAPSHOT_TIMEOUT", 0.3):
+            writer.execute("BEGIN EXCLUSIVE")
+            check("publish", "快照超时")
+        with patch.object(sync_channels, "write", side_effect=sqlite3.OperationalError("mock-private")):
+            check("preview", "统计未完成")
+        with patch.object(self.publisher, "busy", side_effect=lambda: "快照" in self.publisher.message):
+            check("auto", "维护")
+        self.run_sync()
+        self.publish()
+        self.assertNotEqual(self.publisher.manifest(), original)
+
+    def test_ex_history_only_does_not_touch_native_catalog(self):
+        self.publisher.configure(dict(self.config, share_nh=False))
+        with patch.object(sync_channels, "_nh_snapshot") as snapshot:
+            self.publisher.start("preview")
+            self.publisher.worker.join(6)
+            self.assertIn("已刷新", self.publisher.message)
+            snapshot.assert_not_called()
 
     def test_private_discovery_stays_local_and_signed_changes_trigger_alerts(self):
         import discovery

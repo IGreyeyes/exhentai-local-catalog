@@ -1,21 +1,26 @@
-"""Additional signed feed components for 1.7. No private library files are copied."""
+"""Additional signed feed components. Only explicitly selected fields are shared."""
 from compression import zstd
-from contextlib import closing
+from contextlib import ExitStack, closing
 import itertools
 import json
+from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
 import time
 
 from covers import nh_thumbnail
 from nh_api import integer
-from nh_catalog import normalize, prepare_tables, title_indexes
+from nh_catalog import normalize, prepare_tables, storage_message, title_indexes
 from sync_pack import digest
 
 LABELS = {"ex_history":"E/EX 历史", "nh_catalog":"N 站目录", "nh_counts":"N 站收藏数",
           "nh_matches":"自动匹配", "nh_history":"N 站历史"}
 MAX_LINE = 256 * 1024
 MAX_ROWS = 150_000_000
+SNAPSHOT_TIMEOUT = 120
+SNAPSHOT_READ_LIMIT = 20  # Well below the collector's 60-second local retry window.
 
 
 def visible(config, name):
@@ -133,23 +138,78 @@ def delta(before, after):
         old = next(before,None)
 
 
+def _nh_snapshot(owner, stack):
+    """Make one private copy for all N channels, outside the download directory."""
+    source = owner.cross.index.path
+    owner._progress(0)
+    owner.message = "正在创建 N 站发布快照…"
+    deadline = time.monotonic() + SNAPSHOT_TIMEOUT
+    copied = restarts = 0
+
+    def progress(status, remaining, total):
+        nonlocal copied, restarts, deadline
+        owner._progress(0)
+        if status == sqlite3.SQLITE_DONE:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError("N 站发布快照超时，原发布版本保留。请稍后重试。")
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            owner.message = "N 站资料库正忙，正在重试创建发布快照…"
+        elif status == sqlite3.SQLITE_OK and total:
+            # A commit on another connection restarts SQLite's incremental copy.
+            # If writes outpace the disk, pin a read view just for the remaining
+            # copy, never for validation, compression or delta generation.
+            if total - remaining <= copied:
+                restarts += 1
+                if restarts == 2:
+                    deadline = min(deadline, time.monotonic() + SNAPSHOT_READ_LIMIT)
+                    live.execute("BEGIN")
+                    live.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            copied = total - remaining
+            owner.message = f"正在创建 N 站发布快照（{copied*100//total}%）…"
+            if live.in_transaction:
+                owner.message += "资料库持续更新，采集写入可能短暂等待。"
+
+    try:
+        # Keep the same working margin as a library backup for ongoing writes.
+        free = shutil.disk_usage(source.parent).free
+        required = source.stat().st_size + 100*1024**2
+        if free < required:
+            raise ValueError(f"创建 N 站发布快照的磁盘空间不足，预计需要 {required/1024**2:,.1f} MiB，"
+                             f"剩余 {free/1024**2:,.1f} MiB。请释放空间后重试。")
+        folder = stack.enter_context(tempfile.TemporaryDirectory(dir=source.parent, prefix=".nh-publish-"))
+        snapshot = Path(folder) / "snapshot.sqlite3"
+        # Normally release the source lock between steps. Always close the
+        # source before attaching the finished copy to the packing connection.
+        with (closing(sqlite3.connect(source.as_uri()+"?mode=ro", uri=True, timeout=0.2)) as live,
+              closing(sqlite3.connect(snapshot)) as copy):
+            live.backup(copy, pages=512, progress=progress, sleep=0.05)
+        return snapshot
+    except (OSError, sqlite3.Error) as error:
+        raise ValueError("创建 N 站发布快照失败。" + storage_message(error)) from None
+
+
 def publish(owner, preview=False):
     channels = dict(owner.data.get("channels",{}))
     config = owner.data["config"]
     if not config.get("share_nh") and not config.get("share_history"):
         return channels, {}
     details = {}
-    now = int(time.time())
-    with owner.store().connection() as db:
+    with ExitStack() as stack:
+        sources = ()
         if config.get("share_nh"):
             if not owner.cross or not owner.cross.state["ready"] or owner.cross.state["busy"] or owner.cross.requested:
                 raise ValueError("请等待跨站索引就绪后再发布 N 站数据。")
-            for key,path in (("nh",owner.cross.index.path),("cx",owner.cross.path)):
-                db.execute(f"ATTACH DATABASE ? AS {key}",(path.as_uri()+"?mode=ro",))
-        db.execute("BEGIN")
+            sources = (("nh", _nh_snapshot(owner, stack)), ("cx", owner.cross.path))
+        # Close the attachments before removing the snapshot, including on Windows.
+        db = stack.enter_context(owner.store().connection())
+        for key, path in sources:
+            db.execute(f"ATTACH DATABASE ? AS {key}", (path.as_uri()+"?mode=ro",))
+        now = int(time.time())
         for name, label in LABELS.items():
             if not visible(config,name):
                 continue
+            owner._progress(0)
             owner.message = f"正在整理{label}…"
             old = channels.get(name)
             target = owner.root/(name+".tmp")

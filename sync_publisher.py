@@ -100,6 +100,7 @@ class Publisher:
         with self.lock:
             if self.running or self.busy() or self.stop.is_set():
                 raise ValueError("正在发布或维护中，请稍后重试。")
+            self.preview = None
             self.running, self.processed, self.message = True, 0, "正在整理同步包…"
             self.worker = threading.Thread(target=self._work,args=(mode,version),daemon=True)
             self.worker.start()
@@ -110,7 +111,16 @@ class Publisher:
             result = self._publish(mode,version)
         except Exception as error:
             self.retry_at = time.monotonic()+1800
-            result = "发布未完成：" + (str(error) if type(error) is ValueError else "请检查资料库、磁盘空间和发布目录权限。")
+            action = "待发布统计未完成" if mode == "preview" else "发布未完成"
+            reason = str(error) if type(error) is ValueError else "请检查资料库、磁盘空间和发布目录权限。"
+            result = action + "。" + reason
+            # A failed snapshot can leave the already-built E/EX package here.
+            for name in ("full.tmp", "delta.tmp"):
+                try:
+                    (self.root/name).unlink(missing_ok=True)
+                except OSError:
+                    result += "未能清理临时包，请检查发布目录权限。"
+                    break
         finally:
             with self.lock:
                 self.message = result
@@ -140,8 +150,8 @@ class Publisher:
             changes["channels"], extra = sync_channels.publish(self,mode=="preview")
         if old and full["sha256"] == old["sha256"]:
             full_path.unlink()
-            self.preview = dict(records=0,successes=0,failures=0,removed=0,channels=extra)
             if mode == "preview":
+                self.preview = dict(records=0,successes=0,failures=0,removed=0,channels=extra)
                 return "已刷新待发布统计。"
             with self.lock:
                 self._save(**changes)
@@ -157,6 +167,7 @@ class Publisher:
                     correction=mode=="rollback" or bool(old and old["correction"]))
         deltas = self.data["deltas"]
         if old:
+            self._progress(0)
             self.message = "正在比较已发布的数据…"
             previous = self.root/old["sha256"]
             if digest(previous) != old["sha256"]:
@@ -164,9 +175,8 @@ class Publisher:
             patch = write_pack(patch_path,differences(read_pack(previous),read_pack(full_path)),self._progress)
             patch.update(base=new-1,version=new,correction=mode=="rollback")
             deltas = [*deltas,patch][-30:]
-        self.preview = patch if old else full
         if mode=="preview":
-            self.preview = dict(self.preview, channels=extra)
+            self.preview = dict(patch if old else full, channels=extra)
             full_path.unlink()
             patch_path.unlink(missing_ok=True)
             return "已刷新待发布统计。"

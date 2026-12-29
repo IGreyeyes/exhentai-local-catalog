@@ -68,19 +68,21 @@
     const hints = {
       smart:state.scheduled?"请先关闭定时采集，再预估新任务。":"预估只检查本地。列表和逐部补查均可用时，自动选择预计请求较少的方式。",
       incremental:"从最新一页往前检查，连续两页没有新作品后停止。同步保存本次读到的收藏数。",
-      history:"从第一页到末页逐页补齐作品和收藏数，每页最多 100 部。全量任务可能耗时较长，可随时暂停。",
+      history:"每页最多 100 部，先保存作品和收藏数，待补标签跨页合并。全量任务可能耗时较长，可随时暂停。",
+      tags:"只查询排队的标签名称，每批最多 100 个编号。沿用请求间隔，不重复读取作品列表。",
       week:"从最新一页开始刷新收藏数，遇到 7 天前的作品时处理完当前页后停止。",
       month:"从最新一页开始刷新收藏数，遇到 30 天前的作品时处理完当前页后停止。",
       recent:valid ? "从最新一页开始，" + windowName(days.valueAsNumber) + "的作品和收藏数。处理完跨过时间范围的整页后停止。"
         : "请填写 1～3650 之间的整数天数。",
-      dates:"还需核对 " + fmt(state.catalog.missing_dates || 0) + " 部作品。每部单独请求一次详情，已知日期会跳过。"
+      dates:"已采作品还缺 " + fmt(state.catalog.missing_dates || 0) + " 个上传时间。每部单独请求一次详情，建议先在上方批量回填。"
     };
     $("kind-hint").textContent = !total && kind !== "history"
       ? "首次使用请先导入历史目录，也可选择「历史补全」从头建库。" : hints[kind];
     $("kind-hint").dataset.tone = valid ? "" : "error";
     $("start").disabled = !valid || pending || state.busy || state.catalog.busy || state.verifying || state.catalog.syncing || !!state.error ||
       (intelligent && state.scheduled) || !!state.sample_timer ||
-      (!total && kind !== "history") || (kind === "dates" && !state.catalog.missing_dates);
+      (!total && kind !== "history") || (kind === "dates" && !state.catalog.missing_dates) ||
+      (kind === "tags" && !state.catalog.queued_tags);
     $("smart-confirm").disabled=$("start").disabled||!preview||(!preview.pending&&!$("smart-repeat").checked);
     $("smart-repeat").disabled=$("smart-cancel").disabled=pending;
     $("smart-confirm").textContent=preview&&!preview.pending?
@@ -91,11 +93,18 @@
     $("archive-summary").textContent = c.total
       ? summary + " · 使用 N 站 API 单独采集，不改变 E/EX 记录。"
       : "建议先从 GitHub 导入月度目录，为目录和索引预留数 GB 空间。仅采集作品信息和收藏数。";
-    $("archive-label").textContent = c.busy ? "正在导入…" : c.last ? "更新历史目录" : "导入历史目录";
-    $("archive").disabled = pending || c.busy || state.busy;
+    $("archive-label").textContent = c.busy && !c.dates_only ? "正在导入…" : c.last ? "更新历史目录" : "导入历史目录";
+    $("archive").disabled = pending || c.busy || state.busy || state.verifying || c.syncing;
+    $("repair-dates").disabled = $("archive").disabled || !c.total;
+    $("repair-dates").textContent = c.busy && c.dates_only ? "正在回填…" : "批量回填上传时间";
+    $("date-hint").hidden = !c.total;
+    $("date-hint").textContent = (c.missing_dates ? "已采作品中有 " + fmt(c.missing_dates) +
+      " 部缺少上传时间。" : "") + "批量回填从 GitHub 月度目录补全本地作品，只填空值，保留采集断点，不逐部请求详情。";
     $("cancel-archive").hidden = !c.busy;
+    $("cancel-archive").textContent = c.dates_only ? "取消回填" : "取消导入";
     $("cancel-archive").disabled = pending || c.phase === "cancelling";
     $("archive-progress").hidden = !c.busy;
+    $("archive-progress").setAttribute("aria-label", c.dates_only ? "上传时间回填进度" : "历史目录导入进度");
     if (c.busy) meter($("archive-progress"), c.done, c.months);
     const total = c.total || 0, known = c.known || 0, pct = total ? known/total*100 : 0;
     $("total").textContent = fmt(total);
@@ -118,25 +127,33 @@
     $("kind").disabled = pending || s.busy || s.catalog.busy;
     showHint();
     $("job").hidden = !job;
+    const queued = s.catalog.queued_tags || 0;
+    $("tag-queue").textContent = "待补标签 " + fmt(queued) + " 个" +
+      (queued ? " · 旧标签保留，按编号跨页去重" : " · 已缓存的名称会复用");
+    $("retry-tags").hidden = !queued || paused || s.busy;
+    $("retry-tags").disabled = pending || s.catalog.busy || s.catalog.syncing || s.verifying || !!s.error || !!s.sample_timer;
+    note("tag-warning",job?.tag_warning || "", "unknown");
     if (!job) return;
     const extra=[];
     if(job.duplicates)extra.push("跳过跨页重复 "+fmt(job.duplicates)+" 部");
     if(job.reused)extra.push("复用列表 "+fmt(job.reused)+" 次");
     const targeted = job.kind==="smart";
+    const tags = job.kind === "tags";
     const dates = job.kind === "dates"||targeted&&job.method==="detail";
-    if(s.busy&&job.remaining!=null)extra.push((job.batch?"本批":"")+"剩余 "+fmt(job.remaining)+(dates?" 部":" 页"));
+    if(s.busy&&job.remaining!=null)extra.push((job.batch?"本批":"")+"剩余 "+fmt(job.remaining)+(job.final_tags?" 个标签":dates?" 部":" 页"));
     if(targeted&&job.criteria.target==="sample")extra.push("今日已用 "+fmt(s.sample_used)+" 次");
-    $("nh-run-rate").textContent = [window.shelf.rate(job,job.requests),...extra].join(" · ");
-    const page = dates ? job.completed : job.next_page - 1;
+    $("nh-run-rate").textContent = [tags ? "本次请求 "+fmt(job.requests)+" 次" : window.shelf.rate(job,job.requests),...extra].join(" · ");
+    const page = tags ? job.scanned : dates ? job.completed : job.next_page - 1;
     const title = targeted?smart.describe(job.criteria)+(dates?" · 按编号":" · 列表"):job.days ? windowName(job.days) : labels[job.kind];
     $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + title + (job.automatic ? " · 定时" : "");
-    const total=targeted&&dates?job.planned:job.pages;
+    const total=tags||targeted&&dates?job.planned:job.pages;
     $("page-count").textContent = (total ? fmt(page) + " / " + fmt(total) : fmt(page)) +
-      (dates ? " 部" : job.kind === "history" ? " 页" : " 页（全站）");
+      (tags ? " 个标签" : dates ? " 部" : job.kind === "history" ? " 页" : " 页（全站）");
     const progress = $("progress");
     progress.hidden = !s.busy && !paused;
     meter(progress, job.batch ? job.completed : page, job.batch || total);
     const numbers = targeted ? [["计划",job.planned],["已核对",job.scanned],["读到收藏数",job.observed],["未补齐",job.unresolved]]
+      : tags ? [["已查询",job.scanned],["已补齐",job.tags_resolved||0]]
       : dates ? [["已处理",job.scanned],["暂不可用",job.unavailable]]
       : [["已读取",job.scanned],["新增作品",job.added],["读到收藏数",job.observed]];
     $("job-stats").replaceChildren(...numbers.map(([title,n])=>{
@@ -145,13 +162,17 @@
       label.append(title,number);
       return label;
     }));
+    const counts = job.request_counts || {};
+    $("request-counts").textContent = counts.list == null ? "旧版任务未分项统计请求" :
+      "请求次数 · 列表 " + fmt(counts.list) + "　标签 " + fmt(counts.tags) + "　详情 " + fmt(counts.detail) +
+      "　其中重试 " + fmt(counts.retries) + (job.unclassified ? "　升级前未分类 " + fmt(job.unclassified) : "");
     const wait = Math.ceil(s.wait_until - Date.now()/1000);
     const suffix = wait > 0 && !waiting ? " 还需等待 " + fmt(wait) + " 秒。" : "";
     const msg = $("job-message");
     if (msg.textContent !== job.message + suffix) msg.textContent = job.message + suffix;
     msg.dataset.phase = job.checkpoint_unsaved ? "failed" : phase;
     if (job.phase === "failed" && !job.checkpoint_unsaved) {
-      note("db-recovery", dates ? "断点已保存，可继续原任务。" :
+      note("db-recovery", job.final_tags ? "断点已保存，继续时只补排队标签。" : dates ? "断点已保存，可继续原任务。" :
         "断点已保存，下次从第 " + fmt(job.next_page) + " 页继续。");
     } else {
       note("db-recovery", job.recovery, "ok");
@@ -316,6 +337,8 @@
     later();
   }
   $("archive").onclick = () => send("archive-note","正在启动历史目录导入…",{},"/api/nh/update");
+  $("repair-dates").onclick = () => send("archive-note","正在启动上传时间回填…",{},"/api/nh/repair-dates");
+  $("retry-tags").onclick = () => send("task-note","正在读取待补标签队列…",{action:"start",kind:"tags"});
   $("cancel-archive").onclick = () => send("archive-note","正在请求取消…",{},"/api/nh/cancel");
   $("kind").onchange = ()=>{discardPreview("已切换任务，原预估已取消。");showHint()};
   $("smart-options").oninput=()=>{discardPreview("条件已修改，请重新预估。");showHint()};

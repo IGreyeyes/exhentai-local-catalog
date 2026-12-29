@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>服务器运行状态 · ExCatalog</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/client-updates.css">
+  <link rel="stylesheet" href="/workspace.css">
+  <link rel="stylesheet" href="/shelf.css">
+  <link rel="stylesheet" href="/server-status.css">
+  <script src="/workspace.js" defer></script>
+  <script src="/shelf.js" defer></script>
+  <script src="/server-status.js" defer></script>
+</head>
+<body class="monitor-page">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="ExCatalog 首页">ExCatalog</a>
+      <div class="nav-caption">资料库</div>
+      <a class="nav-item" href="/"><span></span>综合搜索</a>
+      <a class="nav-item" href="/records"><span></span>已记录</a>
+      <a class="nav-item nav-collector" href="/#collector-panel"><span></span>E/EX 采集</a>
+      <a class="nav-item" href="/maintenance"><span></span>资料库维护</a>
+      <a class="nav-item nav-network" href="/maintenance#network-section"><span></span>网络代理</a>
+      <a class="nav-item nav-changelog" href="/changelog"><span></span>更新日志</a>
+      <a class="nav-item nav-contact" href="/contact"><span></span>联系我们</a>
+    </aside>
+    <main id="main-content" tabindex="-1">
+      <header class="topbar"><span><strong>服务器运行状态</strong></span><div class="topbar-actions"></div></header>
+      <div class="main-content monitor">
+        <div class="m-head m-intro">
+          <div><h1>双站采集</h1><p id="service-summary">正在连接当前服务…</p></div>
+          <div class="m-actions"><small id="freshness"></small><button class="button secondary" id="refresh-status">刷新状态</button></div>
+        </div>
+        <p id="connection-note" role="status"></p>
+        <p id="refresh-note" role="status"></p>
+        <div id="notices" aria-live="polite"></div>
+        <div class="m-grid">
+          <section class="m-panel" aria-labelledby="ex-heading">
+            <div class="m-head"><h2 id="ex-heading"><span data-symbol="cloud-download"></span>E/EX 采集</h2><a href="/#collector-panel">管理任务 →</a></div>
+            <div id="ex-task" class="m-task"></div>
+          </section>
+          <section class="m-panel" aria-labelledby="nh-heading">
+            <div class="m-head"><h2 id="nh-heading"><span data-symbol="layers"></span>N 站采集</h2><a href="/nh-collector">管理任务 →</a></div>
+            <div id="nh-task" class="m-task"></div>
+          </section>
+          <section class="m-panel" aria-labelledby="space-heading">
+            <div class="m-head"><h2 id="space-heading"><span data-symbol="database-backup"></span>存储与备份</h2><a href="/maintenance#backup-section">管理备份 →</a></div>
+            <div id="disk-usage" class="m-task"></div>
+            <dl id="storage-metrics" class="m-rows"></dl>
+            <p id="backup-note" class="m-sub"></p>
+          </section>
+          <section class="m-panel" aria-labelledby="publish-heading">
+            <div class="m-head"><h2 id="publish-heading"><span data-symbol="cloud"></span>订阅发布</h2><a href="/maintenance#cloud-sync-section">在线同步 →</a></div>
+            <dl id="publish-metrics" class="m-rows"></dl>
+            <p id="publish-current" class="m-sub"></p>
+            <div id="preview-controls" hidden>
+              <button class="button secondary" id="preview-publish">统计待发布量</button>
+              <p class="m-sub">按各分项统计变更记录。同一部作品可能涉及多个分项。统计会创建临时快照，不会发布。</p>
+            </div>
+            <p id="preview-note" role="status"></p>
+          </section>
+        </div>
+        <section class="m-panel m-policy" aria-labelledby="policy-title">
+          <div class="m-head"><h2 id="policy-title"><span data-symbol="settings-2"></span>网络恢复与中断通知</h2></div>
+          <form id="policy-form">
+            <fieldset id="policy-fields" disabled>
+              <div class="m-options">
+                <label><input type="checkbox" id="recover-ex"> E/EX 延迟恢复</label>
+                <label><input type="checkbox" id="recover-nh"> N 站延迟恢复</label>
+                <label>每次等待 <input id="minutes" aria-label="恢复间隔分钟数" type="number" min="1" max="120" required> 分钟</label>
+                <label>最多再试 <input id="attempts" aria-label="额外恢复次数" type="number" min="1" max="5" required> 次</label>
+              </div>
+              <p class="m-sub">普通重试用完后，只对临时网络故障和服务端 5xx 错误延迟重试当前请求。遵守请求间隔、限流和每日预算。可随时在采集页暂停。重启后需手动核对并继续。</p>
+              <div class="m-notify">
+                <label><input id="notify" type="checkbox"> 采集异常中断时发送 Webhook 通知</label>
+                <p class="m-sub" id="notify-hint"></p>
+              </div>
+              <div class="m-actions"><button id="save-policy" class="button primary" type="submit">保存设置</button><p id="policy-note" role="status"></p></div>
+            </fieldset>
+          </form>
+          <p id="settings-warning"></p>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="/release-notes.js"></script>
+  <script src="/platform.js"></script>
+</body>
+</html>

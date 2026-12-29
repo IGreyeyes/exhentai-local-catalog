@@ -399,7 +399,7 @@ class CollectorTests(unittest.TestCase):
         self.assertIsNone(job["eta"])
         self.assertNotIn("samples",job)
 
-    def test_resume_after_interrupted_tag_request_reuses_validated_list(self):
+    def test_resume_after_interrupted_tag_request_uses_only_persisted_queue(self):
         def fetch(path,*args):
             if path.startswith("tags/"):
                 raise HTTPError(path,403,"",{},None)
@@ -415,8 +415,26 @@ class CollectorTests(unittest.TestCase):
             other.thread.join(6)
         self.assertEqual(api.call_count,1)
         self.assertTrue(api.call_args.args[0].startswith("tags/"))
-        self.assertEqual(other.job["reused"],1)
+        self.assertEqual(other.job["next_page"],2)
+        self.assertEqual(self.fx.query("SELECT amount FROM favorite_history WHERE id=81"),[(22,)])
+        self.assertEqual(self.fx.query("SELECT count(*) FROM nh_tag_queue"),[(0,)])
         self.assertEqual(other.job["phase"],"completed")
+
+    def test_legacy_interrupted_tag_request_still_reuses_validated_list(self):
+        self.fx.collector._load()
+        job=nh_collector.new_job("history",1,0,False)
+        pending=collector.page(collector.row(81,22))
+        pending.update(at=int(time.time()),page=1)
+        job.update(phase="failed",pending=pending,requests=4)
+        self.fx.collector._persist(job=job)
+        with patch.object(nh_api,"fetch",side_effect=collector.source) as api:
+            self.fx.collector.start()
+            self.fx.collector.thread.join(6)
+        self.assertEqual(api.call_count,1)
+        self.assertTrue(api.call_args.args[0].startswith("tags/"))
+        job=self.fx.collector.status()["job"]
+        self.assertEqual((job["reused"],job["phase"],job["unclassified"]),(1,"completed",4))
+        self.assertEqual(self.fx.query("SELECT amount FROM favorite_history WHERE id=81"),[(22,)])
 
     def test_eta_is_bounded_to_remaining_batch_and_excludes_pause(self):
         c = self.fx.collector

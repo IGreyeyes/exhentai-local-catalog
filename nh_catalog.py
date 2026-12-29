@@ -1,6 +1,7 @@
 """Optional N index shared by the GitHub archive importer and the API collector."""
 from contextlib import closing, contextmanager
 import csv
+from datetime import UTC, datetime
 import errno
 import hashlib
 import io
@@ -17,6 +18,7 @@ from favorites import collection_error_details
 from network_settings import network_urlopen
 import observations
 import link_history
+import nh_tags
 
 
 REPOSITORY = "van-geaux/nh-metadata-archive"
@@ -27,7 +29,7 @@ MONTH = r"by_month/(\d{4}-(?:0[1-9]|1[012]))\.csv"
 FIELDS = ("ID", "EN_TITLE", "JP_TITLE", "PAGES", "LANGUAGE", "ARTIST", "GROUP_NAME")
 TARGETS = ("source", "exhentai.org", "e-hentai.org", "nhentai.net")
 MODES = ("auto", "search")
-ARCHIVE_VERSION = 2
+ARCHIVE_VERSION = 3
 
 
 def storage_message(error):
@@ -94,6 +96,7 @@ def prepare_tables(db):
         END;
     """)
     observations.install(db, nh=True)
+    nh_tags.install(db)
 
 
 def title_indexes(db):
@@ -185,7 +188,25 @@ def read_manifest(fetch):
     return revision, dict(sorted(months.items()))
 
 
-def csv_rows(data, month, check):
+def upload_time(value):
+    """The archive exports UPLOAD_DATE in UTC. FORMATTED_DATE can be UTC+7."""
+    value = value.strip()
+    if re.fullmatch(r"[0-9]{1,12}", value):
+        stamp = int(value)
+    elif re.fullmatch(r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?", value):
+        try:
+            moment = datetime.fromisoformat(value)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            stamp = int((moment - datetime(1970, 1, 1, tzinfo=UTC)).total_seconds())
+        except (ValueError, OverflowError):
+            return None
+    else:
+        return None
+    return stamp if 0 < stamp <= 253402300799 else None
+
+
+def archive_rows(data, month, check):
     reader = csv.DictReader(io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline=""))
     if not set(FIELDS).issubset(reader.fieldnames or ()):
         raise ValueError(f"{month} 月度文件字段不完整。")
@@ -196,19 +217,21 @@ def csv_rows(data, month, check):
         if None in row or None in row.values() or not re.fullmatch(r"[1-9]\d{0,11}", row["ID"]) or not row["PAGES"].isdigit():
             raise ValueError(f"{month} 第 {reader.line_num} 行格式异常。")
         count += 1
-        nid = int(row["ID"])
+        yield int(row["ID"]), row, upload_time(row.get("UPLOAD_DATE", ""))
+    if not count:
+        raise ValueError(f"{month} 月度文件没有作品。")
+
+
+def csv_rows(data, month, check):
+    for nid, row, uploaded in archive_rows(data, month, check):
         work = (nid, normalize(row["EN_TITLE"]), normalize(row["JP_TITLE"]),
                 int(row["PAGES"]), row["LANGUAGE"], row["ARTIST"], row["GROUP_NAME"], month)
         tags = {kind: [s.strip() for s in row.get(field, "").split(",") if s.strip()]
                 for kind, field in (("language", "LANGUAGE"), ("artist", "ARTIST"), ("group", "GROUP_NAME"),
                                     ("parody", "PARODY"), ("character", "CHARACTER"), ("category", "CATEGORY"),
                                     ("tag", "TAGS")) if row.get(field)}
-        stamp = row.get("UPLOAD_DATE", "").strip()
-        uploaded = int(stamp) if re.fullmatch(r"[1-9]\d{0,10}", stamp) else None
         yield work, (nid, row["EN_TITLE"], row["JP_TITLE"],
                      json.dumps(tags, ensure_ascii=False, separators=(",", ":")), uploaded)
-    if not count:
-        raise ValueError(f"{month} 月度文件没有作品。")
 
 
 def metadata(path):
@@ -217,7 +240,9 @@ def metadata(path):
         revision, count, last = db.execute("SELECT revision,total,last FROM info").fetchone()
         result = {"available": True, "revision": revision, "total": count, "last": last,
                   "extended": db.execute("PRAGMA user_version").fetchone()[0] >= ARCHIVE_VERSION,
-                  "known": 0, "checked_at": None, "missing_dates": 0, "has_details": False}
+                  "known": 0, "checked_at": None, "missing_dates": 0, "queued_tags": 0, "has_details": False}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='nh_tag_queue'").fetchone():
+            result["queued_tags"] = db.execute("SELECT count(*) FROM nh_tag_queue").fetchone()[0]
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='nh_details'").fetchone():
             result["has_details"] = True
             result["known"] = db.execute("SELECT count(*) FROM nh_details WHERE favorites IS NOT NULL").fetchone()[0]
@@ -269,7 +294,7 @@ class NHIndex:
                 self.info = metadata(self.path)
                 with closing(sqlite3.connect(self.path)) as db:
                     if db.execute("""SELECT count(*) FROM sqlite_master
-                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes')""").fetchone()[0] < 3:
+                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes','nh_tag_queue')""").fetchone()[0] < 4:
                         prepare_tables(db)
                         title_indexes(db)
                         db.commit()
@@ -305,7 +330,7 @@ class NHIndex:
                     item.pop("nh", None)
                 self.refresh()
 
-    def start(self):
+    def start(self, *, dates_only=False):
         with self.lock:
             if self.closed or self.state["busy"]:
                 raise ValueError("服务正在关闭或已有 N 站目录任务运行。")
@@ -313,8 +338,12 @@ class NHIndex:
                 raise ValueError("跨站索引正在更新，请稍后再试或先取消索引任务。")
             if self.collecting or self.verifying or self.syncing:
                 raise ValueError("请先暂停 N 站采集，等当前请求结束后再更新历史目录。")
+            if dates_only and not self.info.get("total"):
+                raise ValueError("请先准备 N 站目录。")
             self.cancel.clear()
-            self.state.update(busy=True, phase="running", message="正在读取 GitHub 月份清单…", done=0, months=0)
+            self.state.update(busy=True, phase="running", message="正在核对本地缺失日期…" if dates_only
+                              else "正在读取 GitHub 月份清单…", done=0, months=0,
+                              dates_only=dates_only, repaired=0, remaining_dates=None)
             self.thread = threading.Thread(target=self._run, name="nh-catalog", daemon=True)
             self.thread.start()
             return self.status()
@@ -365,6 +394,68 @@ class NHIndex:
                     raise
                 self.cancel.wait(1+attempt)
 
+    def _month(self, revision, month, blob):
+        data = self._fetch(f"{RAW}/{revision}/by_month/{month}.csv", 96 << 20)
+        digest = hashlib.sha1(f"blob {len(data)}\0".encode(), usedforsecurity=False)
+        digest.update(data)
+        if blob and blob != digest.hexdigest():
+            raise ValueError(f"{month} 月度文件校验未通过。")
+        return data, digest.hexdigest()
+
+    def _repair_dates(self):
+        # Do not replace the catalog, change its source revision, or touch the collector cursor.
+        with closing(sqlite3.connect(self.path)) as db:
+            gaps = dict(db.execute("""SELECT coalesce(w.month,''),count(*) FROM works w
+                LEFT JOIN nh_details d ON d.id=w.id WHERE d.uploaded IS NULL
+                AND d.status IS NOT 'unavailable' GROUP BY 1"""))
+            remaining = sum(gaps.values())
+            self._progress("正在读取 GitHub 月份清单…", remaining_dates=remaining)
+            if not remaining:
+                return "有效作品的上传时间均已齐全，无需下载。"
+            revision, months = read_manifest(self._fetch)
+            # API-only and subscription records may have no month. Search all files in that case.
+            if "" not in gaps:
+                months = {m: sha for m, sha in months.items() if m in gaps}
+            db.execute("""CREATE TABLE IF NOT EXISTS nh_date_repair(
+                month TEXT PRIMARY KEY, source TEXT NOT NULL)""")
+            saved = dict(db.execute("SELECT month,source FROM nh_date_repair"))
+            repaired = 0
+            for step, (month, blob) in enumerate(months.items(), 1):
+                self._progress(f"正在按编号回填 {month}，已补 {repaired:,} 部…",
+                               months=len(months), done=step-1)
+                if saved.get(month) == (blob or revision):
+                    continue
+                data, _ = self._month(revision, month, blob)
+                dates = []
+                for nid, row, stamp in archive_rows(data, month, self._check):
+                    if "UPLOAD_DATE" not in row:
+                        raise ValueError(f"{month} 月度文件缺少上传时间字段，请稍后重试。")
+                    if stamp:
+                        dates.append((stamp, nid))
+                self._check()
+                with db:
+                    # Old eight-column archives do not necessarily have a corresponding details row.
+                    changed = db.executemany("""INSERT INTO nh_details(id,english,japanese,uploaded,status)
+                        SELECT w.id,w.title,w.jp,?,'archive' FROM works w
+                        LEFT JOIN nh_details d ON d.id=w.id
+                        WHERE w.id=? AND d.uploaded IS NULL AND d.status IS NOT 'unavailable'
+                        ON CONFLICT(id) DO UPDATE SET uploaded=excluded.uploaded""", dates).rowcount
+                    db.execute("INSERT OR REPLACE INTO nh_date_repair VALUES(?,?)", (month, blob or revision))
+                    self._check()
+                repaired += changed
+                remaining -= changed
+                with self.lock:
+                    self.state.update(done=step, repaired=repaired, remaining_dates=remaining)
+                if not remaining:
+                    break
+            with db:
+                db.execute("DELETE FROM nh_date_repair")
+                if not remaining and db.execute("PRAGMA user_version").fetchone()[0] == 2:
+                    db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
+            return (f"已按编号回填 {repaired:,} 部，保留已有日期。"
+                    + (f"仍缺 {remaining:,} 部，可用「智能补缺与采样」预估逐部补查。" if remaining
+                       else "有效作品的上传时间均已齐全。"))
+
     def _build(self, revision, months, stage):
         self._progress("正在准备 N 站目录…", months=len(months))
         with closing(sqlite3.connect(stage.as_uri(), timeout=5, uri=True)) as db:
@@ -377,7 +468,7 @@ class NHIndex:
                 with db:
                     for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state",
                                   "nh_covers", "favorite_history", "nh_dirty", "feed_pairs", "feed_only",
-                                  "nh_smart_queue", "nh_issues"):
+                                  "nh_smart_queue", "nh_issues", "nh_tag_queue", "nh_tag_pending"):
                         db.execute("DELETE FROM " + table)
                     db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
@@ -395,12 +486,7 @@ class NHIndex:
                 reuse = self.info.get("extended") and blob and db.execute(
                     "SELECT 1 FROM old.imports WHERE month=? AND blob=?", (month, blob)).fetchone()
                 if not reuse:
-                    data = self._fetch(f"{RAW}/{revision}/by_month/{month}.csv", 96 << 20)
-                    digest = hashlib.sha1(f"blob {len(data)}\0".encode(), usedforsecurity=False)
-                    digest.update(data)
-                    if blob and blob != digest.hexdigest():
-                        raise ValueError(f"{month} 月度文件校验未通过。")
-                    blob = digest.hexdigest()
+                    data, blob = self._month(revision, month, blob)
                 with db:
                     if month in cached:
                         remove_month(month)
@@ -418,6 +504,9 @@ class NHIndex:
             db.set_progress_handler(lambda: int(self.cancel.is_set()), 20000)
             with db:
                 if self.info.get("has_details"):
+                    db.execute("""UPDATE nh_details AS a SET uploaded=d.uploaded FROM old.nh_details d
+                        WHERE a.id=d.id AND d.status='archive' AND d.uploaded IS NOT NULL
+                        AND d.uploaded IS NOT a.uploaded""")
                     # The archive can be months behind the API. Keep every live observation,
                     # even for a changed or removed CSV month, and fill any missing dates.
                     db.execute("""INSERT OR REPLACE INTO works
@@ -430,6 +519,9 @@ class NHIndex:
                         FROM old.nh_details d LEFT JOIN nh_details a ON a.id=d.id
                         WHERE d.status<>'archive'""")
                     db.execute("INSERT INTO nh_tags SELECT * FROM old.nh_tags")
+                    if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_tag_queue'").fetchone():
+                        db.execute("INSERT INTO nh_tag_pending SELECT * FROM old.nh_tag_pending WHERE id IN (SELECT id FROM works)")
+                        db.execute("INSERT INTO nh_tag_queue SELECT * FROM old.nh_tag_queue WHERE tag_id IN (SELECT tag_id FROM nh_tag_pending)")
                     db.execute("INSERT INTO nh_state SELECT * FROM old.nh_state")
                     if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_smart_queue'").fetchone():
                         db.execute("INSERT INTO nh_smart_queue SELECT * FROM old.nh_smart_queue")
@@ -449,28 +541,31 @@ class NHIndex:
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("新目录未通过完整性检查。")
 
-    def _run(self):
-        try:
-            revision, months = read_manifest(self._fetch)
+    def _update_archive(self):
+        revision, months = read_manifest(self._fetch)
+        self._check()
+        if revision == self.info.get("revision") and self.info.get("extended"):
+            return "N 站历史目录已是当前公开版本。"
+        stage = self.path.with_suffix(".partial")
+        self._build(revision, months, stage)
+        info = metadata(stage)
+        with self.pause_searches(), self.lock:
             self._check()
-            if revision == self.info.get("revision") and self.info.get("extended"):
-                message = "N 站历史目录已是当前公开版本。"
-            else:
-                stage = self.path.with_suffix(".partial")
-                self._build(revision, months, stage)
-                info = metadata(stage)
-                with self.pause_searches(), self.lock:
-                    self._check()
-                    stage.replace(self.path)
-                    self.info = info
-                    self.revision += 1
-                    self.on_replace()
-                message = "已更新 N 站历史目录。跨站索引将在后台更新。"
+            stage.replace(self.path)
+            self.info = info
+            self.revision += 1
+            self.on_replace()
+        return "已更新 N 站历史目录。跨站索引将在后台更新。"
+
+    def _run(self):
+        dates_only = self.state["dates_only"]
+        try:
+            message = self._repair_dates() if dates_only else self._update_archive()
             phase = "success"
         except Exception as exc:
             phase = "failed"
             if self.cancel.is_set() or isinstance(exc, Cancelled):
-                phase, message = "cancelled", "已取消。下次下载可复用已完成的月份。"
+                phase, message = "cancelled", "已取消回填。" if dates_only else "已取消。下次可复用已完成的月份。"
             elif isinstance(exc, HTTPError):
                 message = f"GitHub 返回 HTTP {exc.code}，请稍后重试。"
             elif isinstance(exc, (ValueError, csv.Error)) and not isinstance(exc, UnicodeError):
@@ -479,7 +574,21 @@ class NHIndex:
                 message = storage_message(exc)
             else:
                 message = "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。"
+        if dates_only:
+            if phase != "success":
+                if self.state["repaired"]:
+                    message += f" 已回填 {self.state['repaired']:,} 部，下次可复用已完成的月份。"
+                else:
+                    message += " 本次未写入新的日期。"
+            if self.state["repaired"]:
+                try:
+                    info = metadata(self.path)
+                    with self.lock:
+                        self.info = info
+                        self.revision += 1
+                except (sqlite3.Error, OSError) as exc:
+                    phase, message = "failed", message + "缺口统计暂无法确认。" + storage_message(exc)
         with self.lock:
             self.state.update(busy=False, phase=phase, message=message)
-        if phase == "success":
+        if phase == "success" or self.state["repaired"]:
             self.on_change()

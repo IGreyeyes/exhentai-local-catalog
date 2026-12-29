@@ -39,18 +39,24 @@ def install(db, *, nh=False):
     # Seed once from the original timestamps, never from the time of migration.
     table, column, item = ("nh_details", "favorites", "id") if nh else ("favorites", "favorite_count", "gid")
     install_versions(db, nh)
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='observe_update'").fetchone():
+    trigger = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='observe_update'").fetchone()
+    if trigger and (not nh or "UPDATE OF" in trigger[0].upper()):
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS favorite_history(
             id INTEGER NOT NULL, stamp INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>=0),
             PRIMARY KEY(id,stamp)) WITHOUT ROWID""")
-        db.execute(f"""INSERT OR IGNORE INTO favorite_history
-            SELECT {item},checked_at,{column} FROM {table}
-            WHERE checked_at>0 AND {column} IS NOT NULL""")
+        if trigger:
+            # A date repair or deferred tag lookup must not replay an old observation.
+            db.execute("DROP TRIGGER observe_update")
+        else:
+            db.execute(f"""INSERT OR IGNORE INTO favorite_history
+                SELECT {item},checked_at,{column} FROM {table}
+                WHERE checked_at>0 AND {column} IS NOT NULL""")
         for event in ("insert", "update"):
-            db.execute(f"""CREATE TRIGGER IF NOT EXISTS observe_{event} AFTER {event} ON {table}
+            when = "UPDATE OF favorites,checked_at" if nh and event=="update" else event
+            db.execute(f"""CREATE TRIGGER IF NOT EXISTS observe_{event} AFTER {when} ON {table}
                 WHEN NEW.checked_at>0 AND NEW.{column} IS NOT NULL
                 BEGIN
                     INSERT INTO favorite_history VALUES(NEW.{item},NEW.checked_at,NEW.{column})

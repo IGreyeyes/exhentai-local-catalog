@@ -295,7 +295,8 @@ def verify_desktop(report_path, fixture_root=None):
                 if report["renderer"] != "edgechromium":
                     raise AssertionError("Embedded renderer is not WebView2")
                 for page, selector in (("/", "#search-form"), ("/tags", "#tag-list"), ("/records", "#records-list"),
-                                       ("/nh-collector", "#task-title"), ("/matches", "#match-kind"),
+                                       ("/nh-collector", "#task-title"), ("/server-status", "#policy-form"),
+                                       ("/matches", "#match-kind"),
                                        ("/ranking?board=combined", "#rank-list"), ("/trends?nid=21", "#chart"),
                                        ("/contact", "#contact-qq-qr"),
                                        ("/maintenance", "#favorites-export")):
@@ -333,6 +334,22 @@ def verify_desktop(report_path, fixture_root=None):
                         if collector != {"selected":"page", "scheduled":"false", "mode":"incremental", "overflow":False}:
                             raise AssertionError(collector)
                         report["checks"].append("N collector disabled by default in packaged WebView2")
+                    if page == "/server-status":
+                        monitor = promise("""new Promise((resolve,reject)=>{
+                            let tries=0;
+                            const timer=setInterval(()=>{
+                                if(document.querySelector('#nh-task .m-state')){
+                                    clearInterval(timer);
+                                    resolve({selected:document.querySelector('a[href="/server-status"]').getAttribute('aria-current'),
+                                        enabled:document.querySelector('#recover-ex').checked || document.querySelector('#recover-nh').checked,
+                                        disk:!!document.querySelector('#disk-usage progress'),
+                                        overflow:document.documentElement.scrollWidth>innerWidth+1});
+                                }else if(++tries>100){clearInterval(timer);reject(new Error('Server status did not load'));}
+                            },50);
+                        })""")
+                        if monitor != {"selected":"page", "enabled":False, "disk":True, "overflow":False}:
+                            raise AssertionError(monitor)
+                        report["checks"].append("Server status and disabled recovery defaults in packaged WebView2")
                     if page == "/tags":
                         promise("""new Promise((resolve,reject)=>{
                             let tries=0;

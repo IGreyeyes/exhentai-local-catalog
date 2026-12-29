@@ -90,12 +90,13 @@ def listing(data, page):
 
 def tags(data, requested):
     if not isinstance(data, list) or len(data) > len(requested):
-        raise SourceError("N 站标签列表格式异常，本页未写入。")
+        raise SourceError("N 站标签列表格式异常，已保留待补标签。")
     result = {}
     for tag in data:
         if (not isinstance(tag, dict) or not integer(tag.get("id")) or tag["id"] not in requested
-                or not isinstance(tag.get("type"), str) or not isinstance(tag.get("name"), str)):
-            raise SourceError("N 站标签信息异常，本页未写入。")
+                or tag["id"] in result or not isinstance(tag.get("type"), str) or not tag["type"].strip()
+                or tag["type"] == "unresolved" or not isinstance(tag.get("name"), str) or not tag["name"].strip()):
+            raise SourceError("N 站标签信息异常，已保留待补标签。")
         result[tag["id"]] = (tag["type"], tag["name"])
     return result
 

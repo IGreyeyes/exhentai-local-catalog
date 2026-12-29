@@ -42,6 +42,8 @@ class Publisher:
         self.worker = None
         self.retry_at = 0
         self.preview = None
+        self.preview_at = None
+        self.operation = ""
         self.downloads = Distribution(self,port)
         threading.Thread(target=self._schedule,daemon=True).start()
 
@@ -77,6 +79,28 @@ class Publisher:
                         public_key=bytes(self.key.verify_key).hex(),preview=self.preview,
                         usage=self.downloads.usage())
 
+    def monitor_status(self):
+        """A small snapshot with no signing material, private paths or download addresses."""
+        with self.lock:
+            now = datetime.now(ZONE)
+            config = self.data["config"]
+            due = None
+            if config["automatic"]:
+                hour, minute = map(int, config["at"].split(":"))
+                scheduled = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                if self.data["last_auto"] == str(now.date()):
+                    scheduled += timedelta(days=1)
+                due = max(int(scheduled.timestamp()), int(now.timestamp()+max(0, self.retry_at-time.monotonic())))
+            last = max([p["time"] for p in self.data["history"]]
+                       + [c["full"]["time"] for c in self.data.get("channels", {}).values()], default=None)
+            pending = None
+            if self.preview is not None:
+                pending = {"E/EX 读数": self.preview["records"]}
+                pending.update({sync_channels.LABELS[k]: v["records"] for k,v in self.preview["channels"].items()})
+            return dict(available=True, enabled=config["enabled"], automatic=config["automatic"],
+                        at=config["at"], next_at=due, last=last, pending=pending, preview_at=self.preview_at,
+                        operation=self.operation, running=self.running, message=self.message, processed=self.processed)
+
     def manifest(self):
         with self.lock:
             data = self.data
@@ -101,6 +125,8 @@ class Publisher:
             if self.running or self.busy() or self.stop.is_set():
                 raise ValueError("正在发布或维护中，请稍后重试。")
             self.preview = None
+            self.preview_at = None
+            self.operation = mode
             self.running, self.processed, self.message = True, 0, "正在整理同步包…"
             self.worker = threading.Thread(target=self._work,args=(mode,version),daemon=True)
             self.worker.start()
@@ -123,6 +149,8 @@ class Publisher:
                     break
         finally:
             with self.lock:
+                if self.preview is not None:
+                    self.preview_at = int(time.time())
                 self.message = result
                 self.running = False
 

@@ -60,6 +60,13 @@ def mock_source(url, limit):
     return files[url.rsplit("/",1)[1][:-4]]
 
 
+def dated_source(url, limit):
+    files = {month: data.replace(b"GROUP_NAME\n", b"GROUP_NAME,UPLOAD_DATE,FORMATTED_DATE\n")
+             .replace(b",Circle\n", b",Circle,2016-03-01 02:57:10,2016-03-01 09:57:10\n")
+             for month, data in [("2026-01", JAN), ("2026-02", FEB)]}
+    return manifest(files) if url == nh.TREE else files[url.rsplit("/", 1)[1][:-4]]
+
+
 class NHTests(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()
@@ -92,6 +99,90 @@ class NHTests(unittest.TestCase):
             db.execute("INSERT INTO works SELECT 100,title,jp,pages,lang,artist,circle,month FROM works WHERE id=72")
             self.assertNotIn("id",nh.match({**item,"tags":["artist:blue","language:japanese"]},db))
         self.assertEqual(nh.normalize("A&amp;B"),"a&b")
+
+    def test_upload_date_is_utc_and_does_not_use_formatted_date_or_local_timezone(self):
+        for stamp in ("1456801030", "2016-03-01 02:57:10", "2016-03-01T02:57:10Z",
+                      "2016-03-01 09:57:10+07:00", " 2016-03-01T02:57:10.123 "):
+            self.assertEqual(nh.upload_time(stamp), 1456801030)
+        for stamp in ("", "0", "-2", "2016-02-30 22:00:01", "1955-01-01 00:00:00",
+                      "2016-03-01", "2016-03-01T00:01:00+01:99", "2025-01-01 26:00:00", "1456801030000", "253402300800"):
+            self.assertIsNone(nh.upload_time(stamp))
+        self.update(dated_source)
+        with closing(sqlite3.connect(self.index.path)) as db:
+            self.assertEqual(db.execute("SELECT DISTINCT uploaded FROM nh_details").fetchall(),[(1456801030,)])
+
+    def repair(self, fetch=dated_source, phase="success"):
+        with patch.object(self.index, "_fetch", side_effect=fetch):
+            self.index.start(dates_only=True)
+            self.index.thread.join(8)
+        result = self.index.status()
+        self.assertEqual(result["phase"], phase, result)
+        return result
+
+    def test_repair_same_revision_preserves_collector_data_and_only_fills_local_ids(self):
+        self.update()
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("PRAGMA user_version=2")
+            db.execute("UPDATE nh_details SET status='active',favorites=0,checked_at=234,updated_at=234 WHERE id=71")
+            db.execute("UPDATE nh_details SET uploaded=123 WHERE id=72")
+            db.execute("DELETE FROM works WHERE id=73")
+            db.execute("DELETE FROM nh_details WHERE id=73")
+            db.execute("UPDATE info SET total=2")
+            db.execute("INSERT INTO nh_smart_queue VALUES(1,71)")
+            db.execute("INSERT INTO nh_state VALUES('job',?)", (json.dumps({"phase":"paused","next_page":2612}),))
+            db.execute("DELETE FROM nh_dirty")
+            db.execute("""CREATE TRIGGER protect_readings BEFORE UPDATE ON favorite_history
+                BEGIN SELECT raise(ABORT,'a date is not a reading'); END""")
+        self.index.refresh()
+        urls = []
+        result = self.repair(lambda url, n: urls.append(url) or dated_source(url, n))
+        self.assertEqual((result["repaired"], result["remaining_dates"], result["missing_dates"]), (1,0,0))
+        self.assertTrue(result["extended"])
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(self.repair(lambda *_: self.fail("nothing to download"))["repaired"], 0)
+        with closing(sqlite3.connect(self.index.path)) as db:
+            self.assertEqual(db.execute("SELECT id,uploaded FROM nh_details ORDER BY id").fetchall(), [(71,1456801030),(72,123)])
+            self.assertEqual(db.execute("SELECT * FROM favorite_history").fetchall(), [(71,234,0)])
+            self.assertEqual(db.execute("SELECT * FROM nh_smart_queue").fetchall(),[(1,71)])
+            self.assertEqual(db.execute("SELECT * FROM nh_dirty").fetchall(),[])
+            self.assertEqual(json.loads(db.execute("SELECT value FROM nh_state WHERE key='job'").fetchone()[0])["next_page"],2612)
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0],"ok")
+
+    def test_partial_repair_keeps_committed_month_and_resumes_without_reloading_it(self):
+        self.update()
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("UPDATE works SET month=''")
+            db.execute("DELETE FROM nh_details WHERE id=71")
+        def interrupt(url, size):
+            if url.endswith("02.csv"):
+                self.index.stop()
+            return dated_source(url, size)
+        partial = self.repair(interrupt, "cancelled")
+        self.assertEqual((partial["repaired"], partial["remaining_dates"]), (2,1))
+        def damaged(url,size):
+            self.assertFalse(url.endswith("01.csv"))
+            return dated_source(url,size) if url==nh.TREE else b"bad"
+        self.assertIn("校验",self.repair(damaged,"failed")["message"])
+        self.index.close()
+        self.index = nh.NHIndex(self.root/"data",None)
+        self.addCleanup(self.index.close)
+        def resume(url,size):
+            self.assertFalse(url.endswith("01.csv"))
+            return dated_source(url,size)
+        self.assertEqual(self.repair(resume)["repaired"],1)
+        with closing(sqlite3.connect(self.index.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM nh_details WHERE uploaded=1456801030").fetchone()[0],3)
+
+    def test_old_importer_rebuilds_same_revision_but_keeps_known_dates(self):
+        self.update(dated_source)
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("PRAGMA user_version=2")
+            db.execute("UPDATE nh_details SET uploaded=CASE WHEN id=71 THEN 42 END")
+        self.index.refresh()
+        self.update(dated_source)
+        with closing(sqlite3.connect(self.index.path)) as db:
+            self.assertEqual(db.execute("SELECT uploaded FROM nh_details ORDER BY id").fetchall(),
+                             [(42,), (1456801030,), (1456801030,)])
 
     def test_network_and_quota_fallback(self):
         def fetch(url, _):

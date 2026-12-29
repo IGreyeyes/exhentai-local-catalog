@@ -49,6 +49,7 @@ import personal_library
 import recommendations
 from cross_catalog import CrossIndex, cancel_query, query_progress
 from nh_collector import NHCollector
+from server_status import ServerMonitor
 from release_history import ReleaseHistory
 from runtime_paths import library_lock, library_root, resource_root
 
@@ -1047,6 +1048,7 @@ class Server(ThreadingHTTPServer):
         self.catalog_schedule_check = 0
         self.sample_worker = None
         self.alerts = discovery_alerts.AlertWorker(self.cross)
+        self.monitor = ServerMonitor(self)
 
     def _run_due_sample(self):
         with self.catalog_gate:
@@ -1160,6 +1162,7 @@ class Server(ThreadingHTTPServer):
         self.alerts.wake()
         self.collector.catalog=catalog
         self.collector.store=catalog.favorites
+        self.monitor.reload()
         self.collector.preview_data=None
         if hasattr(self, "cloud_sync"):
             self.cloud_sync.reload()
@@ -1361,6 +1364,8 @@ class Handler(BaseHTTPRequestHandler):
                             "publish_error": self.server.publish_error})
             elif request.path == "/api/publish" and self.server.publisher:
                 self.reply(self.server.publisher.status())
+            elif request.path == "/api/server-status":
+                self.reply(self.server.monitor.status())
             elif request.path == "/api/release-history":
                 self.reply(self.server.release_history.info())
             elif request.path == "/api/maintenance":
@@ -1453,6 +1458,9 @@ class Handler(BaseHTTPRequestHandler):
                 files["/nh-links.js"] = ("nh-links.js", "text/javascript")
                 files["/nh-collector"] = files["/nh-collector/"] = ("nh-collector.html", "text/html")
                 files["/nh-collector.js"] = ("nh-collector.js", "text/javascript")
+                files["/server-status"] = files["/server-status/"] = ("server-status.html", "text/html")
+                files["/server-status.js"] = ("server-status.js", "text/javascript")
+                files["/server-status.css"] = ("server-status.css", "text/css")
                 files["/smart-collection.js"] = ("smart-collection.js", "text/javascript")
                 files["/nh-collector.css"] = ("nh-collector.css", "text/css")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
@@ -1546,7 +1554,18 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path.startswith("/api/discovery/"):
+            if self.path == "/api/server-status":
+                with self.server.catalog_gate:
+                    if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                        raise ValueError("正在维护资料库或停止服务，请稍后再试。")
+                    if set(payload) == {"settings"}:
+                        result = self.server.monitor.configure(payload["settings"])
+                    elif payload == {"action":"preview"} and self.server.publisher:
+                        self.server.publisher.start("preview")
+                        result = self.server.publisher.monitor_status()
+                    else:
+                        raise ValueError("运行设置或发布操作无效。")
+            elif self.path.startswith("/api/discovery/"):
                 section = self.path.removeprefix("/api/discovery/")
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
@@ -1644,7 +1663,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = {"pause": collector.pause, "resume": collector.start, "end": collector.end}[action]()
                     else:
                         raise ValueError("N 站采集操作或参数不正确。")
-            elif self.path in {"/api/nh/update", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
+            elif self.path in {"/api/nh/update", "/api/nh/repair-dates", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:
                         raise ValueError("服务正在停止，请重新启动后再操作。")
@@ -1678,9 +1697,10 @@ class Handler(BaseHTTPRequestHandler):
                     elif payload:
                         raise ValueError("目录操作不接受额外参数。")
                     else:
-                        if self.path == "/api/nh/update" and self.server.cross.state["busy"]:
+                        if self.path != "/api/nh/cancel" and self.server.cross.state["busy"]:
                             raise ValueError("跨站索引正在更新，请稍后再试或先取消索引任务。")
-                        result = index.start() if self.path == "/api/nh/update" else index.stop()
+                        result = (index.stop() if self.path == "/api/nh/cancel" else
+                                  index.start(dates_only=self.path == "/api/nh/repair-dates"))
             elif self.path == "/api/tags/exclusions":
                 with self.server.catalog_gate:
                     result = self.server.catalog.edit_exclusions(payload)

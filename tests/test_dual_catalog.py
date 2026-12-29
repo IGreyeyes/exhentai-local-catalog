@@ -329,6 +329,10 @@ class DualTests(unittest.TestCase):
                 try:
                     self.assertTrue(at_stats.wait(6))
                     self.bind(1, choice)
+                    with self.cross.connection() as db:
+                        current = dual_search.enrich(db, {"gid":1})["nh"]
+                    self.assertEqual(current.get("override"), choice)
+                    self.assertEqual(current.get("id"), 71)
                 finally:
                     resume.set()
                     self.cross.thread.join(6)
@@ -337,6 +341,15 @@ class DualTests(unittest.TestCase):
                     item = dual_search.enrich(db, {"gid": 1})
                     self.assertEqual(item["nh"].get("override"), choice)
                     self.assertEqual(item["nh"]["id"], 71)
+
+    def test_restoring_auto_during_index_update_does_not_bypass_another_manual_choice(self):
+        self.bind(1,0)
+        self.bind(2,71)
+        nh.bind(self.catalog,dict(gid=1,id=None))
+        with self.cross.connection() as db:
+            choice = dual_search.enrich(db,{"gid":1})["nh"]
+        self.assertNotIn("override",choice)
+        self.assertNotIn("id",choice)
 
     def test_trends_use_observation_times_and_rank_only_real_increases(self):
         with self.catalog.favorites.connection() as db:

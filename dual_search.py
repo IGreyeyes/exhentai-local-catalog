@@ -881,10 +881,11 @@ def native_info(db, nid):
 
 def enrich(db, item, *, nid=None, prefer_n=False):
     gid = item["gid"]
-    link = db.execute("""SELECT l.nid,l.mode,m.nid,p.reason,p.candidates,p.nid FROM (SELECT ? gid) g
+    link = db.execute("""SELECT l.nid,l.mode,m.nid,p.reason,p.candidates,p.nid,s.value FROM (SELECT ? gid) g
             LEFT JOIN cx.links l USING(gid) LEFT JOIN cx.manual m USING(gid)
-            LEFT JOIN cx.pairs p USING(gid)""", (gid,)).fetchone()
-    mapped, mode, manual, reason, candidates, automatic = link
+            LEFT JOIN cx.pairs p USING(gid)
+            LEFT JOIN collected.app_settings s ON s.key='nh_link:'||g.gid""", (gid,)).fetchone()
+    mapped, mode, manual, reason, candidates, automatic, saved = link
     if gid > 0:
         nid = mapped
         entry = {"reason": reason or "尚未匹配到相同版本"}
@@ -900,6 +901,23 @@ def enrich(db, item, *, nid=None, prefer_n=False):
                 "SELECT 1 FROM cx.dismissed WHERE gid=?", (gid,)).fetchone():
             candidates = None
             entry["reason"] = "候选已否决"
+        # A background refresh may still expose the previous link snapshot. Use
+        # the saved choice for navigation now, keeping counts and marks on that
+        # snapshot until the index publishes both sides of the relationship.
+        choice = int(saved) if saved and re.fullmatch(r"\d{1,12}", saved) else None
+        if choice != manual:
+            entry = {"reason": "选择已保存，正在等待跨站索引更新"}
+            if choice is not None:
+                entry["override"] = choice
+                if automatic:
+                    entry["id"] = automatic
+            elif automatic and reason == "自动匹配" and not db.execute("""
+                    SELECT 1 FROM cx.pairs WHERE nid=? AND gid<>?
+                    UNION ALL SELECT 1 FROM collected.app_settings
+                        WHERE key GLOB 'nh_link:*' AND value=?
+                    UNION ALL SELECT 1 FROM collected.app_settings WHERE key=? LIMIT 1""",
+                    (automatic, gid, str(automatic), f"nh_reject:{gid}:{automatic}")).fetchone():
+                entry.update(id=automatic, reason="自动匹配")
         item["nh"] = entry
     elif not nid:
         nid = -gid

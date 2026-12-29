@@ -43,11 +43,13 @@
             </div>
             <div class="n-actions">
               <button class="button secondary" id="archive" disabled><span data-symbol="archive"></span><span id="archive-label">导入历史目录</span></button>
+              <button class="button secondary" id="repair-dates" disabled>批量回填上传时间</button>
               <button class="button secondary" id="cancel-archive" hidden>取消导入</button>
             </div>
           </div>
           <progress id="archive-progress" aria-label="历史目录导入进度" hidden></progress>
           <p class="n-note" id="archive-note" role="status"></p>
+          <p class="n-help" id="date-hint" hidden></p>
           <dl class="n-metrics">
             <div><dt>已收录作品</dt><dd id="total">—</dd></div>
             <div><dt>已有收藏数</dt><dd id="known">—</dd></div>
@@ -75,6 +77,7 @@
                     <option value="month">刷新近 30 天</option>
                     <option value="recent">自定义刷新天数</option>
                     <option value="dates">补齐上传时间</option>
+                    <option value="tags">补齐排队标签</option>
                   </select>
                   <label class="n-days" id="recent-range" hidden>近 <input id="recent-days" aria-label="手动刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" value="14" required> 天</label>
                   <button class="button primary" id="start" disabled><span data-symbol="play"></span><span id="start-label">开始采集</span></button>
@@ -96,6 +99,7 @@
                 <div class="n-head"><strong id="job-name"></strong><span id="page-count"></span></div>
                 <progress id="progress" aria-label="本次任务进度"></progress>
                 <div id="job-stats"></div><p id="nh-run-rate" class="run-rate"></p>
+                <p id="request-counts"></p>
                 <p id="job-message" role="status"></p>
                 <p id="db-recovery" class="n-note" role="status"></p>
                 <div class="n-actions">
@@ -111,6 +115,11 @@
                   </div>
                 </div>
               </div>
+              <div class="n-queue">
+                <span id="tag-queue"></span>
+                <button class="button secondary" type="button" id="retry-tags" hidden>单独补标签</button>
+              </div>
+              <p id="tag-warning" class="n-note" data-tone="unknown" role="status"></p>
               <p class="n-note" id="task-note" role="status"></p>
             </section>
             <section class="n-box" aria-labelledby="recent-title">

@@ -41,7 +41,9 @@ def verify(program_directory=None):
         raise AssertionError(first_run)
     with tempfile.TemporaryDirectory(prefix="excatalog-desktop-check-",dir=PROJECT / "logs") as directory:
         for expected_search in ("thumbnails","compact"):
-            result = subprocess.run([str(exe), "--verify-desktop", str(report_path), directory], env=environment, creationflags=subprocess.CREATE_NO_WINDOW, timeout=45)
+            # Background WebView2 throttles timers across the full multi-page run.
+            # Individual navigation and JavaScript checks retain their own deadlines.
+            result = subprocess.run([str(exe), "--verify-desktop", str(report_path), directory], env=environment, creationflags=subprocess.CREATE_NO_WINDOW, timeout=75)
             report = json.loads(report_path.read_text(encoding="utf-8"))
             expected = "thumbnails"
             if result.returncode or not report.get("passed") or not report.get("frozen") or report.get("initial_rendered_view") != expected or report.get("initial_search_rendered_view") != expected_search:
@@ -277,6 +279,23 @@ def verify(program_directory=None):
                     if marker not in response.read():
                         raise AssertionError('Packaged rate-limit controls or feedback are missing')
             report['rate_limit_recovery'] = 'disabled default, opt-in setting, no implicit collection and recovery feedback assets passed'
+            monitor = get('/api/server-status')
+            settings = monitor['settings']
+            if any(settings[key] for key in ('notify', 'recover_ex', 'recover_nh')):
+                raise AssertionError('A new profile must not activate retries or notifications')
+            if not monitor['resources']['disk'] or monitor['publication']['available']:
+                raise AssertionError('Local status did not load or exposed an unexpected publisher')
+            post('/api/server-status', {'settings':dict(settings, recover_nh=True, attempts=1, minutes=2)}, token)
+            if not get('/api/server-status')['settings']['recover_nh'] or get('/api/nh/collector')['busy']:
+                raise AssertionError('Saving recovery preferences must not start collection')
+            post('/api/server-status', {'settings':settings}, token)
+            for asset, marker in (('server-status', b'id="policy-fields"'), ('server-status.js', b'drawTask'),
+                                  ('server-status.css', b'm-panel'), ('nh-collector', b'id="retry-tags"'),
+                                  ('nh-collector.js', b'/api/nh/repair-dates')):
+                with opener.open(base+'/'+asset,timeout=10) as response:
+                    if marker not in response.read():
+                        raise AssertionError('Missing monitor or queue controls in packaged client')
+            report['server_status']='local metrics, opt-in, offline defaults and date/tag controls passed'
             for asset, marker in (('collector.js', b'renderVerificationElapsed'), ('', b'id="collector-verification-elapsed"')):
                 with opener.open(base+'/'+asset, timeout=10) as response:
                     if marker not in response.read():

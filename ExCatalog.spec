@@ -11,6 +11,7 @@ static_names = """
     dual.css insights.css insights.html insights.js trends.js review.js review-dialog.js review.css
     discovery.css discovery.html discovery.js library-tools.js
     nh-collector.css nh-collector.html nh-collector.js nh-links.js platform.js qq-group-qr.png smart-collection.js
+    server-status.css server-status.html server-status.js
     readme/quick-start.png readme/search-guide.png records.css records.html records.js release-history.json
     release-notes.js service.js shelf.css shelf.js style.css tag-exclusions.js tag-suggestions.js
     tags.css tags.html tags.js workspace.css workspace.js

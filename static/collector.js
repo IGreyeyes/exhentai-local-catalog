@@ -449,7 +449,8 @@
       }
       const cooling=!autoRecovering&&state.cooldown_until>Date.now()/1000?` 冷却剩余约 ${Math.ceil((state.cooldown_until-Date.now()/1000)/60)} 分钟。`:"";
       const jobMessage=job.message===state.rate_limit_recovery?.message?"":job.message;
-      ui("collector-job-message").textContent=jobMessage+cooling;
+      const retry = Math.ceil((state.network_retry_at || 0)-Date.now()/1000);
+      ui("collector-job-message").textContent=jobMessage+cooling+(retry>0?" 约 "+number(retry)+" 秒后重试。":"");
       renderErrors(job);
     }
     renderSchedule();renderRateLimitRecovery();updateControls();

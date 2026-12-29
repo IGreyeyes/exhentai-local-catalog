@@ -206,7 +206,7 @@ class CollectorTests(unittest.TestCase):
             self.assertNotIn(secret, json.dumps([state, events]))
             self.assertNotIn(secret.encode(), self.index.path.read_bytes())
 
-    def test_empty_tags_stop_after_three_attempts_and_resume_from_pending_page(self):
+    def test_empty_tags_keep_committed_readings_and_can_be_repaired_after_restart(self):
         def empty_tags(path, *args):
             if path.startswith("tags/"):
                 self.collector.recovery = "先前的资料库恢复提示"
@@ -218,24 +218,29 @@ class CollectorTests(unittest.TestCase):
             self.collector.start("history")
             self.collector.thread.join(5)
         job = self.collector.status()["job"]
-        self.assertEqual((job["phase"], job["next_page"], job["requests"]), ("failed", 1, 4))
+        self.assertEqual((job["phase"], job["next_page"], job["requests"]), ("completed", 2, 4))
         self.assertNotIn("recovery", job)
-        for part in ("第 1 页", "标签", "空", "3 次", "继续采集"):
-            self.assertIn(part, job["message"])
-        self.assertNotIn("API Key", job["message"])
-        self.assertEqual(self.query("SELECT count(*) FROM works"), [(0,)])
+        for part in ("标签", "空", "3 次"):
+            self.assertIn(part, job["tag_warning"])
+        self.assertNotIn("API Key", job["tag_warning"])
+        self.assertEqual(job["request_counts"], dict(list=1,tags=3,detail=0,retries=2))
+        self.assertEqual(self.query("SELECT count(*) FROM works"), [(3,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tag_queue"), [(2,)])
+        before = self.query("SELECT * FROM favorite_history ORDER BY id")
         other = NHCollector(nh.NHIndex(self.data, None))
         self.addCleanup(other.index.close)
         self.addCleanup(other.close)
         with patch.object(nh_api, "fetch", side_effect=source) as requests:
             other.tick()
             self.assertFalse(requests.called)
-            self.assertEqual(other.status()["job"]["phase"], "failed")
-            other.start()
+            self.assertEqual(other.status()["job"]["phase"], "completed")
+            other.start("tags")
             other.thread.join(5)
         self.assertEqual(other.status()["job"]["phase"], "completed")
         self.assertEqual(requests.call_count, 1)
         self.assertTrue(requests.call_args.args[0].startswith("tags/"))
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tag_queue"), [(0,)])
+        self.assertEqual(self.query("SELECT * FROM favorite_history ORDER BY id"), before)
         self.assertEqual(self.query("SELECT count(*) FROM works"), [(3,)])
 
     def test_pause_during_invalid_json_backoff_stops_the_next_request(self):
@@ -351,15 +356,17 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.query("SELECT id FROM works WHERE id>73"), [(90,)])
         other = NHCollector(nh.NHIndex(self.data, None))
         self.addCleanup(other.close)
-        with patch.object(nh_api, "fetch", side_effect=fetch) as mocked:
+        with patch.object(nh_api, "fetch", side_effect=fetch) as mocked, patch.object(other.cancel, "wait", return_value=False):
             other.tick()
             self.assertFalse(mocked.called)
             self.assertEqual(other.status()["job"]["next_page"], 2)
             self.assertRaises(ValueError, other.start, "incremental")
             other.start()
             other.thread.join(5)
-            self.assertEqual(mocked.call_count, 1)
-            self.assertIn("page=2&", mocked.call_args.args[0])
+            self.assertEqual(mocked.call_count, 2)
+            self.assertIn("page=2&", mocked.call_args_list[0].args[0])
+            self.assertEqual(mocked.call_args_list[1].args[0], "tags/ids?ids=12,15")
+            self.assertFalse(other.status()["busy"])
         self.assertEqual(other.status()["job"]["scanned"], 2)
         self.assertEqual(other.status()["catalog"]["total"], 5)
 
@@ -386,6 +393,85 @@ class CollectorTests(unittest.TestCase):
                 self.assertEqual(self.collector.end()["job"]["phase"], "cancelled")
         self.assertEqual(self.query("SELECT count(*) FROM nh_details WHERE status='active'"), [(0,)])
 
+    def test_tags_merge_across_pages_and_flush_once_at_end(self):
+        seen = []
+        def fetch(path,*args):
+            if path.startswith("tags/"):
+                seen.append(tuple(map(int,path.split("=")[1].split(","))))
+                return source(path,*args)
+            number = int(parse_qs(urlsplit(path).query)["page"][0])
+            return page(row(1000+number, number, tag_ids=[12,number+100,number+100]), pages=103)
+        state = self.collect("history", fetch)
+        self.assertEqual([len(g) for g in seen],[100,4])
+        self.assertEqual(sorted(sum(seen,())), [12,*range(101,204)])
+        self.assertEqual(state["job"]["request_counts"],dict(list=103,tags=2,detail=0,retries=0))
+        self.assertEqual(state["job"]["requests"],105)
+        self.assertEqual(self.query("SELECT count(*) FROM works WHERE artist='Blue'"),[(103,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tag_pending"),[(0,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_dirty"),[(103,)])
+        self.assertEqual(self.query("SELECT count(*) FROM favorite_history"),[(103,)])
+
+    def test_tag_failure_mid_list_defers_only_tags_and_preserves_old_names_until_complete(self):
+        self.archive()
+        def fetch(path,*args):
+            if path.startswith("tags/"):
+                raise TimeoutError("private")
+            number = int(parse_qs(urlsplit(path).query)["page"][0])
+            return page(row(70+number, number, tag_ids=list(range(101,201))), pages=3)
+        state = self.collect("history", fetch)
+        self.assertEqual(state["job"]["completed"],3)
+        self.assertEqual(state["job"]["request_counts"],dict(list=3,tags=3,detail=0,retries=2))
+        self.assertEqual(state["catalog"]["queued_tags"],100)
+        self.assertNotIn("private",json.dumps(state))
+        self.assertEqual(self.query("SELECT artist FROM works WHERE id=71"),[("Blue",)])
+        old = json.loads(self.query("SELECT tags FROM nh_details WHERE id=71")[0][0])
+        self.assertEqual(old["artist"],["Blue"])
+        self.assertIn("chinese",old["language"])
+        self.assertEqual(len(old["unresolved"]),100)
+        self.archive(lambda url,n: manifest({"2026-01":JAN},"f"*40) if url==nh.TREE else JAN)
+        self.assertEqual(self.index.info["queued_tags"],100)
+        partial = self.collect("tags",lambda *_: tag_list(range(101,200)))
+        self.assertEqual(partial["catalog"]["queued_tags"],1)
+        self.assertEqual(partial["job"]["requests"],1)
+        self.assertIn("Blue",self.query("SELECT tags FROM nh_details WHERE id=71")[0][0])
+        now = self.collect("tags",lambda *_: [{"type":"artist","name":"Harbor","id":200}])
+        self.assertEqual(now["catalog"]["queued_tags"],0)
+        self.assertEqual(self.query("SELECT count(*) FROM works WHERE artist='Harbor'"),[(3,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_details WHERE tags LIKE '%unresolved%'"),[(0,)])
+        self.assertEqual(self.query("SELECT count(*) FROM favorite_history"),[(3,)])
+
+    def test_new_list_replaces_obsolete_pending_assignments_and_omissions_do_not_loop(self):
+        def partial(path, *_):
+            if path.startswith("tags/"):
+                return []
+            return page(row(89,tag_ids=[10,11,12]))
+        state = self.collect("history",partial)
+        self.assertEqual(state["catalog"]["queued_tags"],3)
+        self.assertEqual(state["job"]["requests"],2)
+        def refresh(path,*args):
+            if path.startswith("tags/"):
+                self.assertEqual(path,"tags/ids?ids=15")
+                return source(path,*args)
+            return page(row(89,tag_ids=[15]))
+        self.assertEqual(self.collect("history",refresh)["catalog"]["queued_tags"],0)
+        self.assertEqual(self.query("SELECT lang FROM works"),[("chinese",)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tag_pending"),[(0,)])
+
+    def test_legacy_unresolved_names_migrate_once_without_losing_named_tags(self):
+        self.archive()
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("DROP TABLE nh_tag_pending")
+            db.execute("DROP TABLE nh_tag_queue")
+            db.execute("UPDATE nh_details SET tags=?,updated_at=25,status='active' WHERE id=71",
+                       (json.dumps({"artist":["Blue"],"unresolved":[15]}),))
+        self.index.refresh()
+        self.assertEqual(self.index.info["queued_tags"],1)
+        self.assertEqual(self.collect("tags")["job"]["requests"],1)
+        info=json.loads(self.query("SELECT tags FROM nh_details WHERE id=71")[0][0])
+        self.assertEqual(info,{"artist":["Blue"],"language":["chinese"]})
+        self.index.refresh()
+        self.assertEqual(self.index.info["queued_tags"],0)
+
     def test_tag_cache_batches_and_interrupted_page(self):
         self.archive()
         received = []
@@ -400,10 +486,13 @@ class CollectorTests(unittest.TestCase):
         state = self.collect(fetch=fetch, expect="failed")
         self.assertIn("403", state["job"]["message"])
         self.assertNotIn("API Key", state["job"]["message"])
-        self.assertEqual(state["job"]["next_page"], 1)
-        self.assertEqual(self.query("SELECT count(*) FROM works WHERE id=81"), [(0,)])
+        self.assertEqual(state["job"]["next_page"], 2)
+        self.assertEqual(state["job"]["final_tags"], "complete")
+        self.assertEqual(self.query("SELECT count(*) FROM works WHERE id=81"), [(1,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tag_queue"), [(127,)])
         self.assertEqual(self.query("SELECT count(*) FROM nh_tags"), [(100,)])
         self.collect(None, fetch=fetch)
+        self.assertEqual(self.query("SELECT count(*) FROM favorite_history WHERE id=81"), [(1,)])
         self.assertEqual(received, [100, 100, 100, 27])
         self.collect(fetch=fetch)
         self.assertEqual(len(received), 4)

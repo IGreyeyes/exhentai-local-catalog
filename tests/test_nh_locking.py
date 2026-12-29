@@ -56,7 +56,7 @@ class LockTests(unittest.TestCase):
 
         self.api.side_effect = fetch
         self.worker.start()
-        return self.waiting("读取" if exclusive else "保存第 301 页")
+        return self.waiting("保存排队标签" if tags else "读取" if exclusive else "保存第 301 页")
 
     def waiting(self, stage):
         deadline = time.monotonic() + 6
@@ -103,7 +103,9 @@ class LockTests(unittest.TestCase):
     def test_tag_commit_retries_without_fetching_another_list_or_tag_batch(self):
         state = self.start_history(tags=True)
         self.assertIn("标签", state["job"]["message"])
-        self.assertEqual(collector.read_state(self.reader)["job"]["next_page"], 301)
+        self.assertEqual(collector.read_state(self.reader)["job"]["next_page"], 302)
+        self.assertEqual(self.reader.execute("SELECT count(*) FROM nh_tag_queue").fetchone()[0], 32)
+        self.assertEqual(self.reader.execute("SELECT total FROM info").fetchone()[0], 200)
         self.assertEqual(self.reader.execute("SELECT count(*) FROM nh_tags").fetchone()[0], 0)
         self.assert_complete(3)
         self.assertEqual(self.reader.execute("SELECT count(*) FROM nh_tags").fetchone()[0], 32)

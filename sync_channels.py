@@ -272,9 +272,9 @@ def _catalog(db, rows):
     db.execute("""INSERT INTO nh.nh_details(id,english,japanese,tags,uploaded,status)
         SELECT id,english,japanese,tags,uploaded,status FROM nh_incoming WHERE 1
         ON CONFLICT(id) DO UPDATE SET english=excluded.english,japanese=excluded.japanese,
-        tags=excluded.tags,uploaded=coalesce(excluded.uploaded,uploaded),status=excluded.status
+        tags=excluded.tags,uploaded=coalesce(uploaded,excluded.uploaded),status=excluded.status
         WHERE updated_at IS NULL AND (english,japanese,tags,uploaded,status) IS NOT
-            (excluded.english,excluded.japanese,excluded.tags,coalesce(excluded.uploaded,uploaded),excluded.status)""")
+            (excluded.english,excluded.japanese,excluded.tags,coalesce(uploaded,excluded.uploaded),excluded.status)""")
     db.execute("""UPDATE nh.nh_details AS d SET uploaded=i.uploaded FROM nh_incoming i
         WHERE d.id=i.id AND i.uploaded IS NOT NULL AND d.uploaded IS NULL AND d.updated_at IS NOT NULL""")
     db.executemany("INSERT OR IGNORE INTO nh.nh_covers VALUES(?,?)",

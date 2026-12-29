@@ -40,6 +40,10 @@
 #windows button {min-height:32px;padding:5px 10px;font-size:12px}
 #windows .n-days input {height:32px}
 #job {margin-top:16px}
+.n-queue {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
+  margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+.n-queue .button {font-size:12px;min-height:30px;padding:4px 10px}
+#request-counts {font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #smart-options,#smart-preview {margin:12px 0}
 #smart-preview {border-left:3px solid var(--positive);padding:4px 0 4px 16px}
 #smart-preview h3 {font-size:15px}

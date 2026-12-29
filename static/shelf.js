@@ -87,7 +87,8 @@
   sidebar.querySelector(".nav-caption").textContent="作品浏览";
   links[1].after(pageLink("/ranking","chart-no-axes-column","热门排行"),
     pageLink("/trends","trending-up","收藏数趋势"));
-  nCollector.after(pageLink("/matches","folder-sync","跨站匹配"),
+  nCollector.after(pageLink("/server-status","monitor","服务器运行状态"),
+    pageLink("/matches","folder-sync","跨站匹配"),
     pageLink("/maintenance#cloud-sync-section","cloud","在线同步","nav-sync"));
   const stateNames={planned:"待看",reading:"在看",watched:"看过",ignored:"不看"};
   const stateIcons={planned:"bookmark",reading:"book-open",watched:"heart",ignored:"circle-slash"};
@@ -151,7 +152,7 @@
     railStatus.replaceChildren(line);
     if(job?.total){
       const meter=make("progress"),summary=make("div","rail-line");
-      meter.max=job.total;meter.value=job.cached+job.succeeded+job.failed;
+      meter.max=job.total;meter.value=job.done??(job.cached+job.succeeded+job.failed);
       meter.setAttribute("aria-label","采集进度");
       summary.append(meter.value.toLocaleString()+" / "+meter.max.toLocaleString(),make("span","",Math.floor(meter.position*100)+"%"));
       railStatus.append(meter,summary);
@@ -235,7 +236,7 @@
     collector.querySelector("summary").onclick=e=>e.preventDefault();
     addEventListener("hashchange",route);
     addEventListener("popstate",route);route();
-  }else{
+  }else if(!document.body.classList.contains("monitor-page")){
     async function poll(){
       if(!document.hidden&&!window.catalogStopped){
         try{

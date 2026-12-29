@@ -19,7 +19,7 @@ from subscription import DEFAULTS, Subscription
 from sync_publisher import Publisher
 from sync_pack import verify
 import sync_channels
-from test_nh_catalog import example, mock_source
+from test_nh_catalog import dated_source, example, mock_source
 from test_nh_collector import page, row, tag_list
 
 
@@ -109,10 +109,10 @@ class DualFeedTests(unittest.TestCase):
         def fetch(path, *_):
             worker.last_request = 0
             if path.startswith("tags/"):
-                self.publisher.start("auto")
-                if not packing.wait(6):
-                    raise RuntimeError("publisher did not start")
                 return tag_list([89177])
+            self.publisher.start("auto")
+            if not packing.wait(6):
+                raise RuntimeError("publisher did not start")
             return page(row(98100, 15, tag_ids=[89177]), pages=2303)
 
         previous = {name:self.package(name) for name in sync_channels.LABELS}
@@ -338,6 +338,29 @@ class DualFeedTests(unittest.TestCase):
             self.assertTrue(db.execute("SELECT path FROM nh_covers WHERE id=71").fetchone()[0].endswith("105/thumb.webp"))
             self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0],"ok")
         self.run_sync("current")
+
+    def test_date_repair_delivers_signed_delta_without_overwriting_local_timestamps(self):
+        self.run_sync()
+        with closing(sqlite3.connect(self.local.path)) as db, db:
+            db.execute("UPDATE nh_details SET uploaded=456 WHERE id=71")
+            db.execute("UPDATE nh_details SET updated_at=123,status='active',english='My copy' WHERE id=72")
+        self.index._fetch=dated_source
+        self.index.start(dates_only=True)
+        self.index.thread.join(8)
+        self.assertEqual(self.index.status()["repaired"],3)
+        self.cross.tick()
+        self.cross.thread.join(8)
+        self.assertTrue(self.cross.state["ready"])
+        self.publish()
+        changes=self.run_sync("ready","check")["remote"]["channels"]
+        self.assertTrue(changes["nh_catalog"]["delta"])
+        self.assertEqual(changes["nh_counts"]["size"],0)
+        self.run_sync()
+        with closing(sqlite3.connect(self.local.path)) as db:
+            self.assertEqual(db.execute("SELECT uploaded FROM nh_details WHERE id<100 ORDER BY id").fetchall(),
+                             [(456,), (1456801030,), (1456801030,)])
+            self.assertEqual(db.execute("SELECT english FROM nh_details WHERE id=72").fetchone()[0],"My copy")
+            self.assertEqual(db.execute("SELECT count(*) FROM favorite_history WHERE id=71").fetchone()[0],2)
 
     def test_independent_sources_and_one_count_only_delta(self):
         self.client.configure(dict(self.options,ex_enabled=False))

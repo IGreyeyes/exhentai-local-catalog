@@ -17,7 +17,7 @@ import nh_api
 import nh_catalog as nh
 from app import Server
 from maintenance import LibraryMaintenance
-from nh_collector import NHCollector, DAY
+from nh_collector import NHCollector, DAY, new_job
 from test_nh_catalog import example, mock_source, manifest, JAN, FEB, REV
 
 
@@ -58,7 +58,7 @@ class MockAPI(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode())
+        self.wfile.write(data if isinstance(data, bytes) else json.dumps(data).encode())
 
     def log_message(self, *args):
         pass
@@ -121,13 +121,17 @@ class CollectorTests(unittest.TestCase):
             proxy.server_close()
             thread.join(4)
 
-    def test_actual_http_api_headers_metadata_and_no_secrets(self):
-        self.archive()
+    def api_server(self, reply=source):
         server = ThreadingHTTPServer(("127.0.0.1", 0), MockAPI)
-        server.requests, server.redirect, server.reply = [], False, source
+        server.requests, server.redirect, server.reply = [], False, reply
         self.addCleanup(server.server_close)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
+        return server
+
+    def test_actual_http_api_headers_metadata_and_no_secrets(self):
+        self.archive()
+        server = self.api_server()
         key = "test-session-key-160"
         self.collector.configure({"interval": 2, "batch": 3, "key": key})
         with patch.object(nh_api, "BASE", f"http://127.0.0.1:{server.server_port}/api/v2/"):
@@ -160,6 +164,114 @@ class CollectorTests(unittest.TestCase):
         self.assertFalse(restored["has_key"])
         self.assertEqual(restored["interval"], 2)
         self.assertEqual(restored["batch"], 3)
+
+    def test_malformed_tag_replies_retry_only_that_batch_and_commit_once(self):
+        self.collector.configure({"interval": 5, "batch": 50, "key": "test-only-key"})
+        job = new_job("history", 2612, 0, False)
+        job.update(phase="failed", completed=2611)
+        self.collector._persist(job=job)
+        replies = iter([b"  <html>test-private-body</html>", b'[{"id":', tag_list([101])])
+
+        def reply(path, *args):
+            if path.startswith("galleries?"):
+                return page(row(81, 0, tag_ids=list(range(1, 102))), pages=2612)
+            if path.endswith("=101"):
+                return next(replies)
+            return source(path, *args)
+
+        server = self.api_server(reply)
+        with patch.object(nh_api, "BASE", f"http://127.0.0.1:{server.server_port}/api/v2/"):
+            self.collector.start()
+            self.collector.thread.join(5)
+        state = self.collector.status()
+        job = state["job"]
+        self.assertEqual(job["phase"], "completed", job)
+        self.assertEqual((job["completed"], job["next_page"], job["requests"]), (2612, 2613, 5))
+        self.assertEqual((job["scanned"], job["observed"]), (1, 1))
+        self.assertEqual(self.query("SELECT count(*) FROM favorite_history"), [(1,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_tags"), [(101,)])
+        self.assertEqual(len(server.requests), 5)
+        self.assertIn("page=2612&", server.requests[0][0])
+        self.assertEqual([p for p, _ in server.requests[2:]], ["/api/v2/tags/ids?ids=101"]*3)
+        self.assertTrue(all("Authorization" not in h for _, h in server.requests[1:]))
+        waits = [c.args[0] for c in self.fake_wait.call_args_list]
+        self.assertIn(5, waits)
+        self.assertIn(10, waits)
+        self.assertIn("重试成功", job["recovery"])
+        self.assertEqual(job["recovery"], self.collector.status()["job"]["recovery"])
+        events = self.collector.diagnostics.page("网络")["events"]
+        self.assertEqual([(e["status"], e["attempt"]) for e in events], [(None, 3), (200, 2), (200, 1)])
+        self.assertIn("网页", events[-1]["reason"])
+        for secret in ("test-only-key", "test-private-body"):
+            self.assertNotIn(secret, json.dumps([state, events]))
+            self.assertNotIn(secret.encode(), self.index.path.read_bytes())
+
+    def test_empty_tags_stop_after_three_attempts_and_resume_from_pending_page(self):
+        def empty_tags(path, *args):
+            if path.startswith("tags/"):
+                self.collector.recovery = "先前的资料库恢复提示"
+                return b" "
+            return source(path, *args)
+
+        server = self.api_server(empty_tags)
+        with patch.object(nh_api, "BASE", f"http://127.0.0.1:{server.server_port}/api/v2/"):
+            self.collector.start("history")
+            self.collector.thread.join(5)
+        job = self.collector.status()["job"]
+        self.assertEqual((job["phase"], job["next_page"], job["requests"]), ("failed", 1, 4))
+        self.assertNotIn("recovery", job)
+        for part in ("第 1 页", "标签", "空", "3 次", "继续采集"):
+            self.assertIn(part, job["message"])
+        self.assertNotIn("API Key", job["message"])
+        self.assertEqual(self.query("SELECT count(*) FROM works"), [(0,)])
+        other = NHCollector(nh.NHIndex(self.data, None))
+        self.addCleanup(other.index.close)
+        self.addCleanup(other.close)
+        with patch.object(nh_api, "fetch", side_effect=source) as requests:
+            other.tick()
+            self.assertFalse(requests.called)
+            self.assertEqual(other.status()["job"]["phase"], "failed")
+            other.start()
+            other.thread.join(5)
+        self.assertEqual(other.status()["job"]["phase"], "completed")
+        self.assertEqual(requests.call_count, 1)
+        self.assertTrue(requests.call_args.args[0].startswith("tags/"))
+        self.assertEqual(self.query("SELECT count(*) FROM works"), [(3,)])
+
+    def test_pause_during_invalid_json_backoff_stops_the_next_request(self):
+        server = self.api_server(lambda *_: b'{')
+        waiting = []
+
+        def pause(delay):
+            waiting.append(self.collector.status())
+            self.collector.pause()
+            return True
+
+        self.fake_wait.side_effect = pause
+        with patch.object(nh_api, "BASE", f"http://127.0.0.1:{server.server_port}/api/v2/"):
+            self.collector.start("history")
+            self.collector.thread.join(5)
+        self.assertIn("作品列表", waiting[0]["job"]["message"])
+        self.assertIn("重试", waiting[0]["job"]["message"])
+        self.assertGreater(waiting[0]["wait_until"], 0)
+        self.assertEqual(len(server.requests), 1)
+        state = self.collector.status()
+        self.assertEqual(state["job"]["phase"], "paused")
+        self.assertEqual(state["wait_until"], 0)
+        self.assertEqual(state["job"]["next_page"], 1)
+
+    def test_valid_json_with_wrong_structure_and_manual_checks_are_not_retried(self):
+        server = self.api_server(lambda *_: None)
+        with patch.object(nh_api, "BASE", f"http://127.0.0.1:{server.server_port}/api/v2/"):
+            self.collector.start("history")
+            self.collector.thread.join(5)
+            job = self.collector.status()["job"]
+            self.assertEqual((job["phase"], job["requests"]), ("failed", 1))
+            self.assertIn("结构", job["message"])
+            self.collector.last_request = 0
+            server.reply = lambda *_: b""
+            self.assertFalse(self.collector.verify()["verification"]["ok"])
+        self.assertEqual(len(server.requests), 2)
 
     def test_archive_intake_and_changed_month_keeps_api_data(self):
         first = JAN.replace(b"GROUP_NAME\n", b"GROUP_NAME,TAGS,CHARACTER,UPLOAD_DATE\n").replace(
@@ -287,6 +399,7 @@ class CollectorTests(unittest.TestCase):
             return source(path, *args)
         state = self.collect(fetch=fetch, expect="failed")
         self.assertIn("403", state["job"]["message"])
+        self.assertNotIn("API Key", state["job"]["message"])
         self.assertEqual(state["job"]["next_page"], 1)
         self.assertEqual(self.query("SELECT count(*) FROM works WHERE id=81"), [(0,)])
         self.assertEqual(self.query("SELECT count(*) FROM nh_tags"), [(100,)])

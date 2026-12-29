@@ -150,7 +150,12 @@
     const msg = $("job-message");
     if (msg.textContent !== job.message + suffix) msg.textContent = job.message + suffix;
     msg.dataset.phase = job.checkpoint_unsaved ? "failed" : phase;
-    note("db-recovery",job.recovery,"ok");
+    if (job.phase === "failed" && !job.checkpoint_unsaved) {
+      note("db-recovery", dates ? "断点已保存，可继续原任务。" :
+        "断点已保存，下次从第 " + fmt(job.next_page) + " 页继续。");
+    } else {
+      note("db-recovery", job.recovery, "ok");
+    }
     $("pause").hidden = !s.busy;
     $("pause").disabled = pending || job.phase === "pausing";
     if (!paused) $("end-confirm").hidden = true;

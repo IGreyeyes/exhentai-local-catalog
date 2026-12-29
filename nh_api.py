@@ -15,6 +15,14 @@ class SourceError(ValueError):
     """Safe to display. Never include raw responses, request headers or credentials."""
 
 
+class InvalidJSON(SourceError):
+    """A response that could not be decoded, distinct from a changed API schema."""
+
+    def __init__(self, status, reason):
+        super().__init__(reason)
+        self.status = status
+
+
 def fetch(path, api_key, network):
     request = Request(BASE + path, headers={
         "User-Agent": f"ExCatalog/{APP_VERSION} (https://github.com/{REPOSITORY})",
@@ -24,16 +32,26 @@ def fetch(path, api_key, network):
         request.add_unredirected_header("Authorization", "Key " + api_key)
     proxy = network.handler() if network is not None else ProxyHandler()
     with build_opener(proxy, NoTestRedirect()).open(request, timeout=20) as response:
+        status = response.status
         data = response.read(MAX_BODY + 1)
     if len(data) > MAX_BODY:
         raise SourceError("N 站返回的数据过大，当前进度已保留。")
     try:
         value = json.loads(data)
-        if not isinstance(value, (dict, list)):
-            raise ValueError()
-        return value
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        prefix = data.lstrip()[:32].lower()
+        if not prefix:
+            reason = "收到空响应"
+        elif prefix.startswith((b"<!doctype html", b"<html")):
+            reason = "收到网页，无法解析为 JSON"
+        else:
+            reason = "收到无法解析的 JSON"
+        raise InvalidJSON(status, reason) from None
     except (ValueError, RecursionError):
-        raise SourceError("N 站未返回有效的 JSON，请检查连接或 API Key。") from None
+        raise SourceError("N 站返回的 JSON 超出解析限制，请检查接口格式。") from None
+    if not isinstance(value, (dict, list)):
+        raise SourceError("N 站返回的 JSON 结构异常，请检查接口格式。")
+    return value
 
 
 def integer(n, minimum=1, maximum=2**63 - 1):

@@ -260,7 +260,7 @@ class NHCollector:
                 elif self.index.collecting and samples and remaining is not None:
                     wait = max(0, max(self.wait_until, self.control.get("cooldown",0)) - time.time())
                     job["eta"] = round(seconds / len(samples) * remaining + wait)
-                if self.recovery:
+                if self.recovery and job["phase"] in ("running", "completed"):
                     job["recovery"] = self.recovery
                 if self.checkpoint_unsaved:
                     job["checkpoint_unsaved"] = True
@@ -571,6 +571,8 @@ class NHCollector:
             self._check()
             self.job["message"] = text
             self.wait_until = until
+            if until:
+                self.recovery = ""
 
     def _database(self, db, stage, operation, *, finishing=False, retry=True):
         """Retry only a local transaction. Release both locks before waiting."""
@@ -615,7 +617,9 @@ class NHCollector:
         return self._database(db, "读取 N 站目录", lambda: db.execute(sql, args).fetchall())
 
     def _request(self, db, path, label, *, detail=False):
-        stage = "读取作品详情" if detail else "读取标签" if path.startswith("tags/") else "读取作品列表"
+        item = "作品详情" if detail else "标签" if path.startswith("tags/") else "作品列表"
+        stage = "读取" + item
+        target = item if detail else f"第 {self.job['next_page']} 页的{item}"
         self.stage = stage
         self.failure_kind = "invalid"
         for attempt in range(3):
@@ -649,8 +653,17 @@ class NHCollector:
                 self._check()
                 self.failure_kind = "invalid"
                 if attempt:
+                    with self.lock:
+                        self._check()
+                        self.recovery = f"自动重试成功，已读取{target}。"
                     self._log("网络", "自动重试成功", stage, attempt=attempt+1)
                 return data
+            except nh_api.InvalidJSON as error:
+                self._check()
+                self.failure_kind = "invalid"
+                self._log("网络", "响应无法解析", f"{stage} · {error}",
+                          status=error.status, attempt=attempt+1)
+                reason, delay = f"读取{target}时{error}", 5 * 2**attempt
             except HTTPError as error:
                 code = error.code
                 retry = error.headers.get("Retry-After") if error.headers else None
@@ -662,6 +675,8 @@ class NHCollector:
                     return None
                 self.failure_kind = "network" if code >= 500 else ""
                 if code in (401, 403):
+                    if path.startswith("tags/"):
+                        raise SourceError(f"N 站拒绝读取{target}（HTTP {code}），请检查网络和代理设置。") from None
                     raise SourceError(f"N 站拒绝访问（HTTP {code}），请检查 API Key 和访问权限。") from None
                 if code != 429 and not 500 <= code <= 599:
                     raise SourceError(f"N 站返回 HTTP {code}，请检查接口和代理设置。") from None
@@ -680,7 +695,8 @@ class NHCollector:
                 self._log("网络", "连接异常", stage+" · "+network_reason(error), attempt=attempt+1)
                 reason, delay = "N 站连接失败或超时", 5 * 2**attempt
             if attempt == 2:
-                raise SourceError(reason + "，连续 3 次未成功。请检查网络和访问设置后继续。")
+                raise SourceError(reason + "，连续 3 次未成功。请检查网络和访问设置后点「继续采集」。")
+            delay = max(delay, self.last_request + interval - time.monotonic())
             self._progress(f"{reason}，将进行第 {attempt + 1} 次重试。", time.time()+delay)
             before = time.monotonic()
             if self.cancel.wait(delay):

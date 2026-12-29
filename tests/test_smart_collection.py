@@ -246,6 +246,18 @@ class SmartNHTests(unittest.TestCase):
         self.assertNotIn("test-secret",json.dumps(events))
         self.assertIn("超时",str(events))
 
+    def test_invalid_json_in_detail_shares_retry_limit_and_daily_budget(self):
+        def offline(*_):
+            if len(self.requests) == 1:
+                raise TimeoutError()
+            raise nh_api.InvalidJSON(200, "收到空响应")
+
+        job = self.run_plan(self.plan("sample", budget=2), offline)
+        self.assertEqual(self.requests, [self.requests[0]] * 2)
+        self.assertIn("galleries/", self.requests[0])
+        self.assertEqual((job["requests"], job["observed"], self.c.status()["sample_used"]), (2, 0, 2))
+        self.assertIn("预算", job["message"])
+
     def test_interruption_preserves_detail_queue_and_archive_replacement(self):
         wait,release = threading.Event(),threading.Event()
         def fetch(path,*args):

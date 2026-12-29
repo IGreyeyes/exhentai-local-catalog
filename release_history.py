@@ -130,7 +130,7 @@ class ReleaseHistory:
                     notes = version_sections(raw_notes).get(version, raw_notes)
                     old = merged.get(version, {})
                     title = re.sub(r"^v?" + re.escape(version) + r"\s*[·：:]?\s*", "", str(item.get("name") or version))[:160]
-                    merged[version] = {"version": version, "title": title or "更新内容", "date": item.get("published_at"),
+                    merged[version] = {"version": version, "title": title or old.get("title") or "更新内容", "date": item.get("published_at"),
                         "prerelease": bool(item.get("prerelease") or not key[3]), "notes": notes,
                         "changes": old.get("changes") if version == "1.1.17" else changes_for(raw_notes, version),
                         "release_url": RELEASES_URL + "/tag/" + quote(tag, safe=""), "source": "github"}

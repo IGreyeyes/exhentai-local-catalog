@@ -235,8 +235,11 @@ class CrossIndex:
         self.request()
 
     def tick(self):
-        if self.requested and not self.closed and not self.state["busy"] and not self.index.state["busy"] and not self.index.syncing:
-            if not self.index.info.get("total"):
+        # A publisher and the service loop can tick together after a catalog merge.
+        # Wait for start() to finish publishing a joinable worker before returning.
+        with self.lock:
+            if (not self.requested or self.closed or self.state["busy"] or self.index.state["busy"]
+                    or self.index.syncing or not self.index.info.get("total")):
                 return
             try:
                 self.start()

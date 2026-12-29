@@ -52,7 +52,17 @@
   clientForm.oninput=editing;
   ui("sync-official").onclick=()=>{selectSource(true);editing();};
   ui("sync-custom").onclick=()=>{selectSource(false);editing();ui("cloud-sync-endpoint").focus();};
-  const partNames={ex_history:"E/EX 历史",nh_catalog:"N 站目录",nh_counts:"N 站收藏数",nh_matches:"自动匹配",nh_history:"N 站历史"};
+  const partNames={ex:"E/EX 收藏数",ex_history:"E/EX 历史",nh_catalog:"N 站目录",nh_counts:"N 站收藏数",nh_matches:"自动匹配",nh_history:"N 站历史"};
+  const downloadModes={mixed:"混合同步",full:"完整包",delta:"增量同步",blocks:"分块同步",current:"已是最新"};
+  const reasons={first:"首次同步",reset:"本地目录与同步进度不一致",source:"订阅来源已变更",
+    failures:"补同步此前未勾选的失败记录",gap:"缺少可衔接的增量包"};
+  function transferLabel(part){
+    if(part.mode==="current")return "已是最新";
+    if(part.mode==="blocks")return part.parts?(part.dates_only?"仅补日期":"按分块同步")+" · "+part.parts+" 个文件":"已核对一致";
+    if(part.mode==="full")return "完整包";
+    const kind=part.fields?"字段增量":part.compact?"日期精简增量":"增量包";
+    return (part.merged?"跨版本合并 · ":"")+kind;
+  }
   function components(area,parts,local,preview){
     const box=ui(area),rows=[];
     for(const [key,name] of Object.entries(partNames)){
@@ -61,12 +71,32 @@
       const row=document.createElement("div"),label=document.createElement("strong"),value=document.createElement("span");
       label.textContent=name;
       const next=preview?.[key];
-      value.textContent=[saved?"本地 #"+saved.version:"",part?"发布 #"+part.version+" · "+num(part.records)+" 条":"",
-        part?.size?(part.compact?"含日期精简增量 ":part.delta?"增量 ":"完整 ")+bytes(part.size):part?.bytes?bytes(part.bytes):"",
+      value.textContent=[saved?.version?"本地 #"+saved.version:"",part?"发布 #"+part.version+" · "+num(part.records)+" 条":"",
+        part?.bytes?bytes(part.bytes):"",
         next?"待发布 "+num(next.records)+" 条 · 完整包 "+bytes(next.bytes):""].filter(Boolean).join(" · ");
-      row.append(label,value);rows.push(row);
+      row.append(label,value);
+      if(part?.mode){
+        const kind=document.createElement("span");
+        kind.className="sync-method";
+        kind.textContent=transferLabel(part)+(part.size?" "+bytes(part.size):"");
+        row.append(kind);
+        const reason=part.mode==="full"?fullReason(part):part.mode!=="current"&&part.saved?
+          "较完整包少 "+bytes(part.saved):"";
+        if(reason){
+          const note=document.createElement("span");
+          note.className="sync-why";note.textContent=reason;
+          row.append(note);
+        }
+      }
+      rows.push(row);
     }
     box.replaceChildren(...rows);box.hidden=!rows.length;
+  }
+  function fullReason(part){
+    if(part.alternative==null)return reasons[part.reason];
+    const diff=part.alternative-part.remaining;
+    if(diff===0)return "两种方式剩余下载量相同";
+    return "增量需下载 "+bytes(part.alternative)+"，"+(part.reason==="cached"?"续传":"")+"完整包少 "+bytes(diff);
   }
   function renderClient(s) {
     const {local,remote}=s;
@@ -79,13 +109,16 @@
     }
     clientState=current;
     const source=!current.ex_enabled&&!current.nh_enabled?"两站订阅均已关闭":official?"官方订阅":"自定义订阅";
-    components("feed-parts",remote?.channels,s.components);
-    text("sync-version",source+(remote && current.ex_enabled ? " #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" : ""));
-    text("sync-size",remote ? stamp(remote.time)+(remote.size ? " · "+(remote.delta?"增量包 ":"完整包 ")+bytes(remote.size) : "") :
+    components("feed-parts",{ex:remote?.ex,...remote?.channels},{ex:current.ex_enabled&&local?.version?local:null,...s.components});
+    const catalog=remote?.channels?.nh_catalog;
+    text("sync-version",source+(remote && current.ex_enabled ? " · E/EX #"+remote.version+" · "+num(remote.successes)+" 条成功 · "+num(remote.failures)+" 条失败" : "")+
+      (catalog?" · N 站目录 #"+catalog.version:""));
+    text("sync-size",remote ? stamp(remote.latest_time||remote.time)+(remote.size ? " · "+(downloadModes[remote.download_mode]||"同步")+" "+bytes(remote.size) : "") :
       official && s.official_cached ? "已缓存官方订阅配置" : "");
     const space=remote?.size&&remote.space;
     const remaining=remote?.size?Math.max(0,remote.size-(s.cache_bytes||0)):0;
-    const estimate=space?"还需下载 "+bytes(remaining)+" · 预计需空间 "+bytes(space.required)+" · 可用 "+bytes(space.free)+(space.enough?"":"（空间不足）"):"";
+    const estimate=space?"还需下载 "+bytes(remaining)+(remote.saved?" · 较各项完整包少 "+bytes(remote.saved):"")+
+      " · 预计需空间 "+bytes(space.required)+" · 可用 "+bytes(space.free)+(space.enough?"":"（空间不足）"):"";
     const notice=[estimate,s.cache_fallback && official ? "官方配置暂时无法更新，沿用本地缓存。" : "",remote?.notice].filter(Boolean).join(" ");
     ui("sync-notice").hidden=!notice;
     text("sync-notice",notice);
@@ -93,8 +126,9 @@
       " · 更新 "+num(local.updated)+" · 补充失败记录 "+num(local.failed)+" · 跳过 "+num(local.skipped) : "尚未完成同步");
     const x=s.summary;
     ui("sync-summary-last").hidden=!x?.time;
-    if(x?.time)text("sync-summary-last","上次合并 "+stamp(x.time)+" · E/EX 收藏新增 "+num(x.ex_added)+"、更新 "+num(x.ex_updated)+
-      " 条 · N 站作品新增 "+num(x.added)+"、资料更新 "+num(x.updated)+"、日期修复 "+num(x.repaired)+"、撤回 "+num(x.withdrawn)+
+    if(x?.time)text("sync-summary-last","上次合并 "+stamp(x.time)+(x.mode?" · "+downloadModes[x.mode]+" "+bytes(x.size):"")+
+      (x.saved?" · 较完整包少 "+bytes(x.saved):"")+" · E/EX 收藏新增 "+num(x.ex_added)+"、更新 "+num(x.ex_updated)+
+      " 条 · N 站作品新增 "+num(x.added)+"、资料更新 "+num(x.updated)+(x.covers?"、封面地址写入 "+num(x.covers):"")+"、日期修复 "+num(x.repaired)+"、撤回 "+num(x.withdrawn)+
       " 条 · N 站收藏写入 "+num(x.counts)+" 条 · 双站历史新增 "+num(x.history)+" 条");
     const limited=s.phase==="limited", paused=s.phase==="paused"||limited;
     const info=[];
@@ -146,7 +180,9 @@
       row.append(summary,document.createTextNode(item.message+(item.ok?" 签名、摘要和版本连续性已核对。":"")));
       for (const [id,p] of Object.entries(item.parts)) {
         const el=document.createElement("div");
-        el.textContent=(partNames[id]||"E/EX 收藏数")+" · "+num(p.records)+" 条 · 完整 "+bytes(p.bytes)+" / 增量 "+bytes(p.delta_bytes)+(p.compact_bytes?" / 精简 "+bytes(p.compact_bytes):"");
+        el.textContent=(partNames[id]||"E/EX 收藏数")+" · "+num(p.records)+" 条 · 完整 "+bytes(p.bytes)+" / 增量 "+bytes(p.delta_bytes)+
+          (p.compact_bytes?" / 日期精简 "+bytes(p.compact_bytes):"")+(p.fields_bytes?" / 字段增量 "+bytes(p.fields_bytes):"")+
+          (p.jumps?" · 合并包 "+p.jumps+" 份":"")+(p.blocks?" · 目录分块 "+p.blocks+" 段":"");
         row.append(el);
       }
       list.append(row);

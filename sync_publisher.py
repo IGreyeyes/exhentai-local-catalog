@@ -11,6 +11,7 @@ import time
 
 from sync_pack import verify, canonical, public_rows, read_pack, write_pack, differences, digest
 from sync_distribution import Distribution
+import sync_blocks
 import sync_channels
 
 ZONE = timezone(timedelta(hours=8))
@@ -224,6 +225,8 @@ class Publisher:
         store = self.store()
         margin = 100*1024**2 + sum(p["bytes"] for p in self.data["history"][:1])
         margin += sum(p["full"]["bytes"] for p in sync_channels.streams(self.data).values())
+        if mode not in ("rollback", "preview") and self.data["config"]["share_nh"]:
+            margin += 3 * self.data.get("channels", {}).get("nh_catalog", {}).get("full", {}).get("bytes", 0)
         if shutil.disk_usage(self.root).free < margin:
             raise ValueError("发布目录磁盘空间不足，请为同步包和临时文件预留足够空间。")
         if mode != "rollback":
@@ -237,7 +240,10 @@ class Publisher:
 
     def _verify(self, candidate):
         self.message = "正在复核签名、文件摘要和增量版本…"
-        envelope = json.loads(self._manifest(candidate))
+        raw = self._manifest(candidate)
+        if len(raw) > 256 * 1024:
+            raise ValueError("发布清单超出客户端读取上限，原版本保留。")
+        envelope = json.loads(raw)
         info = verify(envelope, bytes(self.key.verify_key).hex())
         seen = set()
         for feed in (info, *info.get("channels", {}).values()):
@@ -245,9 +251,13 @@ class Publisher:
             for delta in reversed(feed["deltas"]):
                 if delta["version"] != expected or delta["base"] != expected-1:
                     raise ValueError("增量版本不连续，原版本保留。")
-                if "compact" in delta and sync_channels.preferred(delta) is delta:
+                if len(list(sync_channels.alternatives(delta))) != 1+("compact" in delta)+("fields" in delta):
                     raise ValueError("精简包版本与标准增量不一致，原版本保留。")
                 expected -= 1
+            if any(not sync_channels.valid_jump(feed, m) for m in feed.get("jumps", ())):
+                raise ValueError("跨版本合并包与目录版本不一致，原版本保留。")
+            if "blocks" in feed and not sync_blocks.valid(feed):
+                raise ValueError("目录分块信息不完整，原版本保留。")
             for meta in sync_channels.packages_for_feed(feed):
                 self._progress(0)
                 path = self.root/meta["sha256"]
@@ -269,9 +279,13 @@ class Publisher:
                         continue
                     full = new["full"]
                 patch = new["deltas"][-1] if new["deltas"] else None
-                parts[name] = dict(records=(patch or full)["records"], bytes=full["bytes"],
+                unchanged = full == self.data.get("channels", {}).get(name, {}).get("full")
+                parts[name] = dict(records=0 if unchanged else (patch or full)["records"], bytes=full["bytes"],
                                    delta_bytes=patch["bytes"] if patch else 0,
-                                   compact_bytes=patch.get("compact",{}).get("bytes",0) if patch else 0)
+                                   compact_bytes=patch.get("compact",{}).get("bytes",0) if patch else 0,
+                                   fields_bytes=patch.get("fields",{}).get("bytes",0) if patch else 0,
+                                   blocks=len(new.get("blocks",{}).get("ranges",[])),
+                                   jumps=sum(j["version"]==full["version"] for j in new.get("jumps",[])))
         now = int(time.time())
         run = dict(mode=mode, time=now, seconds=round(time.monotonic()-started, 2), ok=ok,
                    message=result, parts=parts, records=sum(p["records"] for p in parts.values()),
@@ -358,6 +372,8 @@ class Publisher:
                 return "已刷新待发布统计。", {}
             if extra:
                 return "已发布更新：" + "、".join(sync_channels.LABELS[name] for name in extra) + "。", changes
+            if changes.get("channels",{}) != self.data.get("channels",{}):
+                return "已为现有 N 站目录补发分块和日期包，目录版本不变。", changes
             return "没有数据变化，未生成新版本。", changes
         if not full["records"] and old:
             raise ValueError("资料库为空，已停止发布，原版本保留。")

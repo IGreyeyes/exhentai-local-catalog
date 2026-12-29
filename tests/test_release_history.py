@@ -142,6 +142,12 @@ class ReleaseHistoryTests(unittest.TestCase):
         self.assertIs(history.entries,original)
         self.assertFalse(history.lock.locked())
 
+    def test_untitled_published_tag_keeps_descriptive_bundled_title(self):
+        result = ReleaseHistory().refresh(lambda _: [dict(tag_name="v1.8.8",name="",
+            published_at="2026-12-29T08:13:36Z",body="- 订阅下载与增量更新")])
+        saved = next(item for item in result["entries"] if item["version"]=="1.8.8")
+        self.assertEqual(saved["title"], "单次定时发布、N 站任务队列与订阅续传")
+
     def test_installed_notes_only_show_current_announcement_and_merged_versions(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory);(root/"data").mkdir()

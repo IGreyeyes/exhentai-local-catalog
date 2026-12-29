@@ -195,6 +195,19 @@
 #sync-unsaved { color:var(--gold) }
 #sync-action, #cloud-sync-message, #sync-step { overflow-wrap:anywhere }
 #publish-key, #sync-notice { overflow-wrap:anywhere }
+#feed-parts { margin-top:14px; gap:0; font-variant-numeric:tabular-nums }
+#feed-parts>div { display:grid; grid-template-columns:minmax(112px,1fr) minmax(0,2fr) minmax(0,1.6fr); gap:3px 12px; align-items:baseline; padding-block:9px; border-top:1px solid var(--edge); overflow-wrap:anywhere }
+#feed-parts .sync-method { color:var(--ink); text-align:right; font-weight:550 }
+#feed-parts .sync-why { grid-column:2/-1; text-align:right; font-size:12px }
+@media(max-width:800px) {
+  #feed-parts>div { grid-template-columns:auto minmax(0,1fr) }
+  #feed-parts>div>span:first-of-type { grid-area:2/1/3/-1 }
+  #feed-parts .sync-why { grid-column:1/-1; text-align:left }
+}
+@media(max-width:420px) {
+  #feed-parts>div { grid-template-columns:minmax(0,1fr) }
+  #feed-parts .sync-method { text-align:left }
+}
 #sync-action:empty, #publish-preview:empty { display:none }
 #publish-options input, .once-plan input { max-width:100% }
 .once-plan { margin-top:16px; padding-top:12px; border-top:1px solid var(--edge) }

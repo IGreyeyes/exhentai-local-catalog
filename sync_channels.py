@@ -2,6 +2,7 @@
 from array import array
 from compression import zstd
 from contextlib import ExitStack, closing
+import heapq
 import itertools
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ from covers import nh_thumbnail
 from nh_api import integer
 from nh_catalog import normalize, prepare_tables, storage_message, title_indexes
 from sync_pack import digest
+import sync_blocks
 
 LABELS = {"ex_history":"E/EX 历史", "nh_catalog":"N 站目录", "nh_counts":"N 站收藏数",
           "nh_matches":"自动匹配", "nh_history":"N 站历史"}
@@ -35,7 +37,13 @@ def streams(data):
 
 
 def packages_for_feed(feed):
-    return [feed["full"], *feed["deltas"], *(d["compact"] for d in feed["deltas"] if "compact" in d)]
+    result = [feed["full"]]
+    for patch in feed["deltas"]:
+        result.extend(alternatives(patch))
+    result.extend(j for j in feed.get("jumps", ()) if valid_jump(feed,j))
+    if sync_blocks.valid(feed):
+        result.extend(sync_blocks.packages(feed["blocks"]))
+    return result
 
 
 def packages(data, *, public=True):
@@ -60,11 +68,7 @@ def source_rows(db, name, now):
         yield from db.execute("""SELECT gid,0,nid,proof FROM cx.pairs
             WHERE nid IS NOT NULL AND reason='自动匹配' ORDER BY gid""")
     elif name == "nh_catalog":
-        yield from db.execute("""SELECT w.id,0,coalesce(d.english,w.title,''),coalesce(d.japanese,w.jp,''),
-            coalesce(w.pages,0),coalesce(w.lang,''),coalesce(w.artist,''),coalesce(w.circle,''),
-            coalesce(d.tags,'{}'),d.uploaded,coalesce(d.status,'archive')='unavailable',c.path
-            FROM nh.works w LEFT JOIN nh.nh_details d ON d.id=w.id
-            LEFT JOIN nh.nh_covers c ON c.id=w.id ORDER BY w.id""")
+        yield from sync_blocks.catalog_rows(db)
 
 
 def _valid(name, row, compact=False):
@@ -96,32 +100,55 @@ def _valid(name, row, compact=False):
         all(isinstance(t,str) or k=="unresolved" and integer(t) for t in v) for k,v in tags.items())
 
 
-def _header(name, compact):
-    return f"{'EXCH188' if compact else 'EXCH170'} {name}\n".encode()
+FIELDS = "fields-v1"
+DATE_MASK = 1 << 7
 
 
-def read(path, name, *, compact=False):
+def _header(name, compact, fields=False):
+    return f"{'EXCH189' if fields else 'EXCH188' if compact else 'EXCH170'} {name}\n".encode()
+
+
+def _valid_patch(row):
+    if not isinstance(row, (tuple, list)) or len(row) < 2 or not integer(row[1], 0, 1023):
+        return False
+    if not row[1]:
+        return _valid("nh_catalog", row)
+    if len(row) != 2 + row[1].bit_count():
+        return False
+    # Validate supplied fields against the same rules as a complete catalog row.
+    return _valid("nh_catalog", _fill_fields([row[0],0,"a","b",0,"","","","{}",None,0,None], row))
+
+
+def _fill_fields(base, patch):
+    values = iter(patch[2:])
+    return [base[0], 0, *(next(values) if patch[1] & (1 << i) else value
+                          for i, value in enumerate(base[2:]))]
+
+
+def read(path, name, *, compact=False, fields=False):
     with zstd.open(path,"rb") as stream:
-        if stream.readline(100) != _header(name, compact):
+        if fields and name != "nh_catalog" or stream.readline(100) != _header(name, compact, fields):
             raise ValueError("分项同步包类型不匹配。")
         prior = (0,0)
         while raw := stream.readline(MAX_LINE+1):
             if len(raw)>MAX_LINE or not raw.endswith(b"\n"):
                 raise ValueError("分项同步记录过长或不完整。")
             row = json.loads(raw.decode("utf-8"))
-            if not _valid(name,row,compact) or tuple(row[:2])<=prior:
+            valid = _valid_patch(row) if fields else _valid(name,row,compact)
+            if not valid or (row[0] <= prior[0] if fields else tuple(row[:2])<=prior):
                 raise ValueError("分项同步记录字段或顺序不正确。")
             prior = tuple(row[:2])
             yield row
 
 
-def write(path, name, rows, progress, *, compact=False):
+def write(path, name, rows, progress, *, compact=False, fields=False):
     total = 0
     with zstd.open(path,"wb",level=5) as stream:
-        stream.write(_header(name, compact))
+        stream.write(_header(name, compact, fields))
         for row in rows:
             row = tuple(row)
-            if not _valid(name,row,compact):
+            valid = _valid_patch(row) if fields else _valid(name,row,compact)
+            if not valid:
                 raise ValueError(f"{LABELS[name]}含无效记录，已停止发布。")
             raw = json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n"
             if len(raw)>MAX_LINE:
@@ -134,21 +161,31 @@ def write(path, name, rows, progress, *, compact=False):
     return dict(bytes=path.stat().st_size, records=total, sha256=digest(path))
 
 
-def delta(before, after, date_ids=None):
+def delta(before, after, date_ids=None, field_stream=None):
+    def emit(row, previous=None):
+        if field_stream is not None:
+            patch = row
+            if previous and previous[0] == row[0]:
+                changed = [i for i in range(10) if previous[i+2] != row[i+2]]
+                if len(changed) < 10:
+                    patch = [row[0], sum(1 << i for i in changed), *(row[i+2] for i in changed)]
+            field_stream.write(json.dumps(patch, ensure_ascii=False, separators=(",",":")).encode()+b"\n")
+        return row
+
     old = next(before,None)
     for row in after:
         while old and old[:2]<row[:2]:
-            yield old[:2]
+            yield emit(old[:2])
             old = next(before,None)
         if old != row:
             if (date_ids is not None and old and len(row)==len(old)==12 and old[9] is None
                     and row[9] is not None and old[:9]==row[:9] and old[10:]==row[10:]):
                 date_ids.append(row[0])
-            yield row
+            yield emit(row, old)
         if old and old[:2]==row[:2]:
             old = next(before,None)
     while old:
-        yield old[:2]
+        yield emit(old[:2])
         old = next(before,None)
 
 
@@ -164,13 +201,145 @@ def _compact_rows(path, date_ids):
             yield row
 
 
+def alternatives(delta):
+    yield delta
+    if delta.get("channel") == "nh_catalog" and delta["base"] > 0:
+        for key, encoding in (("compact","dates-v1"), ("fields",FIELDS)):
+            small = delta.get(key)
+            if (isinstance(small, dict) and small.get("encoding") == encoding
+                    and isinstance(small.get("sha256"),str) and re.fullmatch("[0-9a-f]{64}",small["sha256"])
+                    and integer(small.get("bytes"), 1, delta["bytes"]-1)
+                    and all(small.get(k) == delta[k] for k in ("channel","base","version","records"))):
+                yield small
+
+
 def preferred(delta):
-    compact = delta.get("compact")
-    if (delta.get("channel") == "nh_catalog" and compact and compact.get("encoding") == "dates-v1"
-            and compact["bytes"] < delta["bytes"] and delta["base"] > 0
-            and all(compact[k] == delta[k] for k in ("channel", "base", "version", "records"))):
-        return compact
-    return delta
+    return min(alternatives(delta), key=lambda d: d["bytes"])
+
+
+def _changes(owner, name, previous, target, old, version, preview, stack):
+    """Generate backward-compatible alternatives during one sorted comparison."""
+    def temporary(suffix):
+        p = owner.root / (name + "." + suffix + ".tmp")
+        stack.callback(p.unlink, missing_ok=True)
+        return p
+
+    if digest(previous) != old["full"]["sha256"]:
+        raise ValueError("旧分项同步包校验未通过。")
+    change = temporary("delta")
+    catalog = name == "nh_catalog" and not preview
+    date_ids = array("Q") if catalog else None
+    common = dict(version=version, base=version-1, channel=name)
+    with ExitStack() as outputs:
+        fields = None
+        if catalog:
+            sparse = temporary("fields")
+            fields = outputs.enter_context(zstd.open(sparse, "wb", level=5))
+            fields.write(_header(name, False, True))
+        rows = delta(read(previous,name), read(target,name), date_ids, fields)
+        diff = dict(write(change, name, rows, owner._progress), **common)
+    if preview:
+        return diff
+    if date_ids:
+        compact = temporary("compact")
+        small = write(compact, name, _compact_rows(change, date_ids), owner._progress, compact=True)
+        if small["bytes"] < diff["bytes"]:
+            diff["compact"] = dict(small, **common, encoding="dates-v1")
+            compact.replace(owner.root/small["sha256"])
+    if catalog and len(date_ids) < diff["records"] and sparse.stat().st_size < preferred(diff)["bytes"]:
+        diff["fields"] = dict(**common, bytes=sparse.stat().st_size, records=diff["records"],
+                              sha256=digest(sparse), encoding=FIELDS)
+        sparse.replace(owner.root/diff["fields"]["sha256"])
+    change.replace(owner.root/diff["sha256"])
+    return diff
+
+
+def _patch_rows(owner, meta):
+    name = meta["channel"]
+    kind = meta.get("encoding")
+    for row in read(owner.root/meta["sha256"], name, compact=kind=="dates-v1", fields=kind==FIELDS):
+        if kind == "dates-v1" and len(row) == 3:
+            row[1] = DATE_MASK
+        yield row
+
+
+def _compose(rows):
+    # Keep the first supplied upload time, just like the client's coalesce().
+    values = {}
+    date = None
+    whole = False
+    for row in rows:
+        if not row[1]:
+            values = dict(enumerate(row[2:]))
+            whole = True
+        else:
+            fields = (i for i in range(10) if row[1] & (1 << i))
+            values.update(zip(fields, row[2:], strict=True))
+        if date is None:
+            date = values.get(7)
+    if not values:
+        return [row[0], 0]
+    if date is not None:
+        values[7] = date
+    return [row[0], 0 if whole else sum(1 << i for i in values), *(values[i] for i in sorted(values))]
+
+
+class _OrderedWithdrawal(Exception):
+    """A withdrawal after an edit must preserve the prior record and its ownership."""
+
+
+def _combined(owner, name, parts):
+    # heapq.merge is stable, so equal IDs arrive in release order, at most one per input.
+    rows = heapq.merge(*(_patch_rows(owner, m) for m in parts), key=lambda r:r[0])
+    for _, group in itertools.groupby(rows, key=lambda r:r[0]):
+        changes = list(group)
+        if name == "nh_matches" or len(changes)==1:
+            yield changes[-1]
+        elif len(changes[-1]) == 2:
+            # Replacing both steps by a tombstone could drop a newly added work.
+            raise _OrderedWithdrawal
+        else:
+            yield _compose(changes)
+
+
+def valid_jump(feed, jump):
+    full = feed["full"]
+    name = full.get("channel")
+    return (name in ("nh_catalog", "nh_matches") and isinstance(jump, dict)
+            and jump.get("channel") == name and jump.get("encoding") == (FIELDS if name=="nh_catalog" else None)
+            and isinstance(jump.get("sha256"),str) and re.fullmatch("[0-9a-f]{64}",jump["sha256"])
+            and integer(jump.get("base")) and integer(jump.get("version"), jump["base"]+2, full["version"])
+            and integer(jump.get("records"), 0, MAX_ROWS) and integer(jump.get("bytes"), 1, 1024**3)
+            and bool(feed["deltas"]) and jump["base"] >= feed["deltas"][0]["base"])
+
+
+def _shortcuts(owner, feed, old):
+    name = feed["full"]["channel"]
+    if name not in ("nh_catalog", "nh_matches"):
+        return
+    # Keep a short rolling window. Older clients still have all 30 single steps.
+    version = feed["full"]["version"]
+    jumps = [m for m in (old or {}).get("jumps", ()) if version-3 < m["version"] < version and valid_jump(feed,m)]
+    feed["jumps"] = jumps
+    for steps in (2, 3):
+        if len(feed["deltas"]) < steps:
+            continue
+        owner.message = f"正在合并{LABELS[name]} #{version-steps} → #{version}…"
+        parts = [preferred(d) for d in feed["deltas"][-steps:]]
+        path = owner.root/(name+".jump.tmp")
+        try:
+            meta = write(path, name, _combined(owner,name,parts), owner._progress, fields=name=="nh_catalog")
+            if meta["bytes"] >= min(feed["full"]["bytes"], sum(p["bytes"] for p in parts)):
+                continue
+            meta.update(channel=name, version=version, base=version-steps)
+            if name=="nh_catalog":
+                meta["encoding"] = FIELDS
+            path.replace(owner.root/meta["sha256"])
+            jumps.append(meta)
+        except _OrderedWithdrawal:
+            continue
+        finally:
+            path.unlink(missing_ok=True)
 
 
 def _nh_snapshot(owner, stack):
@@ -247,42 +416,36 @@ def publish(owner, preview=False):
             owner.message = f"正在整理{label}…"
             old = channels.get(name)
             target = owner.root/(name+".tmp")
-            change = owner.root/(name+".delta.tmp")
-            compact = owner.root/(name+".compact.tmp")
             try:
                 full = write(target,name,source_rows(db,name,now),owner._progress)
-                if old and full["sha256"]==old["full"]["sha256"]:
+                same = old and full["sha256"]==old["full"]["sha256"]
+                if same and (preview or name!="nh_catalog" or sync_blocks.valid(old)):
                     continue
                 if name=="nh_catalog" and not full["records"]:
                     raise ValueError("没有可分发的 N 站目录。")
-                version = old["full"]["version"]+1 if old else 1
-                full.update(version=version,base=0,time=now,channel=name)
-                deltas = []
-                if old:
-                    previous = owner.root/old["full"]["sha256"]
-                    if digest(previous)!=old["full"]["sha256"]:
-                        raise ValueError("旧分项同步包校验未通过。")
-                    date_ids = array("Q") if name == "nh_catalog" else None
-                    diff = write(change,name,delta(read(previous,name),read(target,name),date_ids),owner._progress)
-                    diff.update(version=version,base=version-1,channel=name)
-                    if date_ids:
-                        small = write(compact,name,_compact_rows(change,date_ids),owner._progress,compact=True)
-                        if small["bytes"] < diff["bytes"]:
-                            diff["compact"] = dict(small, version=version, base=version-1,
-                                                   channel=name, encoding="dates-v1")
-                    deltas = [*old["deltas"],diff][-30:]
-                details[name] = dict(records=(diff if old else full)["records"],bytes=full["bytes"])
-                if not preview:
-                    target.replace(owner.root/full["sha256"])
+                if same:
+                    # First publication after an upgrade may only add reusable columns.
+                    feed = dict(old)
+                else:
+                    version = old["full"]["version"]+1 if old else 1
+                    full.update(version=version,base=0,time=now,channel=name)
+                    deltas = []
                     if old:
-                        change.replace(owner.root/diff["sha256"])
-                        if "compact" in diff:
-                            compact.replace(owner.root/diff["compact"]["sha256"])
-                    channels[name] = dict(full=full,deltas=deltas)
+                        previous = owner.root/old["full"]["sha256"]
+                        diff = _changes(owner, name, previous, target, old, version, preview, stack)
+                        deltas = [*old["deltas"],diff][-30:]
+                    details[name] = dict(records=(diff if old else full)["records"],bytes=full["bytes"])
+                    if preview:
+                        continue
+                    target.replace(owner.root/full["sha256"])
+                    feed = dict(full=full,deltas=deltas)
+                if name == "nh_catalog":
+                    owner.message = "正在按编号生成 N 站目录分块和独立日期包…"
+                    feed["blocks"] = sync_blocks.build(db,owner.root,feed["full"],owner._progress)
+                _shortcuts(owner,feed,old)
+                channels[name] = feed
             finally:
                 target.unlink(missing_ok=True)
-                change.unlink(missing_ok=True)
-                compact.unlink(missing_ok=True)
     return channels,details
 
 
@@ -293,6 +456,33 @@ def attach(db, path):
             title_indexes(n)
             n.execute("INSERT INTO info VALUES('',0,'')")
     db.execute("ATTACH DATABASE ? AS nh",(path.as_uri(),))
+
+
+class MissingBase(ValueError):
+    """A field patch cannot recreate a work that has disappeared locally."""
+
+
+def _expand(db, rows):
+    ids = [r[0] for r in rows if r[1]]
+    if not ids:
+        return rows
+    local = {r[0]: r for r in sync_blocks.catalog_rows(
+        db, "WHERE w.id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))}
+    result = []
+    for r in rows:
+        if not r[1]:
+            result.append(r)
+            continue
+        if r[0] not in local:
+            raise MissingBase("N 站目录缺少增量对应的作品，请重新同步以获取完整目录。")
+        if r[1] == DATE_MASK and r[2] is not None:
+            result.append([r[0],0,r[2]])
+            continue
+        row = _fill_fields(local[r[0]], r)
+        if not _valid("nh_catalog", row):
+            raise MissingBase("N 站字段与本地资料不匹配，请重新同步以获取完整目录。")
+        result.append(row)
+    return result
 
 
 def _catalog(db, rows, summary):
@@ -338,8 +528,11 @@ def _catalog(db, rows, summary):
             (excluded.english,excluded.japanese,excluded.tags,coalesce(uploaded,excluded.uploaded),excluded.status)""")
     db.execute("""UPDATE nh.nh_details AS d SET uploaded=i.uploaded FROM nh_incoming i
         WHERE d.id=i.id AND i.uploaded IS NOT NULL AND d.uploaded IS NULL AND d.updated_at IS NOT NULL""")
-    db.executemany("INSERT OR IGNORE INTO nh.nh_covers VALUES(?,?)",
-                   ((r[0],nh_thumbnail(r[11])) for r in rows if len(r)>2 and r[11]))
+    # Only a subscription-owned cover can be replaced. Locally observed paths win.
+    summary["covers"] += db.executemany("""INSERT INTO nh.nh_covers VALUES(?,?) ON CONFLICT(id) DO UPDATE SET
+        path=excluded.path WHERE path IS NOT excluded.path AND id IN (SELECT id FROM nh.feed_only)
+        AND EXISTS(SELECT 1 FROM nh.nh_details d WHERE d.id=excluded.id AND d.updated_at IS NULL)""",
+        ((r[0],nh_thumbnail(r[11])) for r in rows if len(r)>2 and r[11])).rowcount
 
 
 def _batch(db, name, rows, summary):
@@ -360,10 +553,46 @@ def _batch(db, name, rows, summary):
                        (row for row in rows if len(row)>2)).rowcount
 
 
-def apply(db, files, versions, progress, summary=None):
+def _withdraw(db, summary, low=1, high=sync_blocks.MAX_ID):
+    # A snapshot can withdraw only unobserved subscription works in its own range.
+    summary["withdrawn"] += db.execute("""UPDATE nh.nh_details SET status='unavailable' WHERE updated_at IS NULL
+        AND status!='unavailable' AND id BETWEEN ? AND ? AND id IN (SELECT id FROM nh.feed_only)
+        AND id NOT IN (SELECT id FROM received_ids)""", (low, high)).rowcount
+
+
+def _apply_blocks(db, files, blocks, progress, summary):
+    low, done = 1, 0
+    for block in blocks["ranges"]:
+        high = block["end"]
+        changed = {n for n in range(len(sync_blocks.COLUMNS)) if (high,n) in files}
+        # Different ID sets affect every group. A reused group proves equal membership.
+        replace = len(changed) == len(sync_blocks.COLUMNS)
+        if replace:
+            db.execute("DELETE FROM received_ids")
+        rows = sync_blocks.read_range(db, files, block, low, lambda n:progress(done+n))
+        for batch in itertools.batched(rows,1000):
+            if not all(_valid("nh_catalog",r,compact=True) for r in batch):
+                raise ValueError("N 站分块含有无效的作品资料。")
+            _catalog(db,batch,summary)
+            if replace:
+                db.execute("INSERT INTO received_ids SELECT id FROM nh_incoming")
+        if replace:
+            _withdraw(db, summary, low, high)
+        done += block["records"]
+        low = high + 1
+    progress(done)
+    return done
+
+
+def apply(db, files, versions, progress, summary=None, *, blocks=None):
     if summary is None:
         summary = {}
-    summary.update(added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0)
+    summary.update(added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0,covers=0)
+    if blocks:
+        paths = {(m["end"],m["column"]):path for path,m in files if m.get("encoding")==sync_blocks.ENCODING}
+        files = [(path,m) for path,m in files if m.get("encoding")!=sync_blocks.ENCODING]
+        files.insert(0,(paths, dict(channel="nh_catalog",version=blocks["version"],base=0,
+                                    records=sum(b["records"] for b in blocks["ranges"]),encoding=sync_blocks.ENCODING)))
     total = sum(m["records"] for _,m in files)
     done = 0
     n_changed = False
@@ -380,23 +609,27 @@ def apply(db, files, versions, progress, summary=None):
         if snapshot:
             db.execute("CREATE TEMP TABLE received_ids(id INTEGER PRIMARY KEY)")
         start = done
+        if meta.get("encoding") == sync_blocks.ENCODING:
+            done += _apply_blocks(db,path,blocks,lambda n:progress(name,start+n,total),summary)
+            db.execute("DROP TABLE received_ids")
+            versions[name] = meta["version"]
+            continue
         compact = meta.get("encoding") == "dates-v1"
-        if compact and (name != "nh_catalog" or not meta["base"]):
-            raise ValueError("日期增量缺少对应的目录版本。")
-        for batch in itertools.batched(read(path,name,compact=compact),1000):
+        fields = meta.get("encoding") == FIELDS
+        if (compact or fields) and (name != "nh_catalog" or not meta["base"]):
+            raise ValueError("精简增量缺少对应的目录版本。")
+        for batch in itertools.batched(read(path,name,compact=compact,fields=fields),1000):
             if done-start+len(batch)>meta["records"]:
                 raise ValueError("同步记录超出清单范围。")
             progress(name,done,total)
+            if fields:
+                batch = _expand(db, batch)
             _batch(db,name,batch,summary)
             if snapshot:
                 db.execute("INSERT INTO received_ids SELECT id FROM nh_incoming")
             done += len(batch)
         if snapshot:
-            # Withdraw only missing feed-owned works. Marking every work as
-            # unavailable and back again needlessly invalidates the whole index.
-            summary["withdrawn"] += db.execute("""UPDATE nh.nh_details SET status='unavailable' WHERE updated_at IS NULL
-                AND status!='unavailable' AND id IN (SELECT id FROM nh.feed_only)
-                AND id NOT IN (SELECT id FROM received_ids)""").rowcount
+            _withdraw(db, summary)
             db.execute("DROP TABLE received_ids")
         if done-start != meta["records"]:
             raise ValueError("分项同步记录数与清单不一致。")

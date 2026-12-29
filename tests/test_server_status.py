@@ -265,6 +265,40 @@ class MonitorTests(unittest.TestCase):
             self.assertNotIn(pub.status()["public_key"],str(events))
             self.assertFalse(self.monitor.settings["notify"])
 
+    def test_simultaneous_ticks_never_expose_an_unstarted_index_thread(self):
+        idx=self.server.nh_index
+        idx._fetch=mock_source
+        idx.start()
+        idx.thread.join(5)
+        cross=self.server.cross
+        entering, release, checking, finished = (threading.Event() for _ in range(4))
+        start = threading.Thread.start
+        def slow_start(worker):
+            if worker.name=="cross-index":
+                entering.set()
+                release.wait(4)
+            return start(worker)
+        def tick_again():
+            checking.set()
+            cross.tick()
+            finished.set()
+        with patch.object(threading.Thread,"start",slow_start):
+            first = threading.Thread(target=cross.tick)
+            second = threading.Thread(target=tick_again)
+            first.start()
+            try:
+                self.assertTrue(entering.wait(3))
+                second.start()
+                self.assertTrue(checking.wait(3))
+                self.assertFalse(finished.wait(.1))
+            finally:
+                release.set()
+                first.join(4)
+            second.join(4)
+            self.assertTrue(finished.is_set())
+            cross.thread.join(5)
+        self.assertTrue(cross.status()["ready"])
+
     def test_backup_summary_date_action_and_preview_are_local_only(self):
         self.start_http()
         idx=self.server.nh_index

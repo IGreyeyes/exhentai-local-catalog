@@ -595,6 +595,9 @@ class DualFeedTests(unittest.TestCase):
         rows=list(sync_channels.read(path,"nh_catalog",compact=True))
         self.assertEqual([len(r) for r in rows],[3,3,3,12,12])
         self.assertRaises(ValueError,list,sync_channels.read(path,"nh_catalog"))
+        # Simulate a v1.8.8 publisher, with dates-v1 as its only alternative.
+        standard.pop("fields",None)
+        self.assertTrue(self.run_sync("ready","check")["remote"]["channels"]["nh_catalog"]["compact"])
         cursor=self.client.extra.copy()
         original=path.read_bytes()
         path.write_bytes(b"x"*len(original))

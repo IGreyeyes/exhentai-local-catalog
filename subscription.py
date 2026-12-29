@@ -6,6 +6,7 @@ from contextlib import closing, nullcontext
 import sqlite3
 import shutil
 import errno
+import sync_blocks
 import sync_channels
 import json
 import os
@@ -120,21 +121,77 @@ def fetch_official(network):
     raise ValueError("官方订阅配置尚未发布，请稍后重试。")
 
 
-def plan(info, version):
+def _cached(cache, meta):
+    if cache is None or not re.fullmatch("[0-9a-f]{64}",meta["sha256"]):
+        return 0
+    path = cache / (meta["sha256"]+".part")
+    size = path.stat().st_size if path.is_file() else 0
+    return size if size <= meta["bytes"] else 0
+
+
+def _downloads(packages):
+    """Two revisions can have identical contents. Apply both, fetch the file once."""
+    seen = set()
+    for p in packages:
+        if p["sha256"] not in seen:
+            seen.add(p["sha256"])
+            yield p
+
+
+def _cost(packages, cache):
+    # Network bytes first. Prefer less work and fewer requests for equal transfers.
+    files = list(_downloads(packages))
+    size = sum(p["bytes"] for p in files)
+    remaining = size - sum(_cached(cache, p) for p in files)
+    return remaining, size, len(files)
+
+
+def _route(info, version, cache):
+    """Cheapest continuous route through standard, compact and merged increments."""
     full = info["full"]
     if version == full["version"]:
-        return []
+        return [], "current", None
     if version > full["version"]:
         raise ValueError("服务器版本低于本地，请等待管理员发布修订版本。")
-    if version:
-        changes = []
-        for delta in info["deltas"]:
-            if delta["base"] == version:
-                version = delta["version"]
-                changes.append(sync_channels.preferred(delta))
-        if version == full["version"] and sum(d["bytes"] for d in changes) < full["bytes"]:
-            return changes
-    return [full]
+    if not version:
+        return [full], "first", None
+    edges = [m for d in info["deltas"] if d["version"] == d["base"]+1
+             for m in sync_channels.alternatives(d)]
+    edges.extend(j for j in info.get("jumps",()) if sync_channels.valid_jump(info,j))
+    best = {version: ((0,0,0), [])}
+    for m in sorted(edges, key=lambda p:p["base"]):
+        if m["base"] not in best or m["version"] > full["version"]:
+            continue
+        cost, route = best[m["base"]]
+        if not any(prev["sha256"] == m["sha256"] for prev in route):
+            cost = (cost[0]+m["bytes"]-_cached(cache,m), cost[1]+m["bytes"], cost[2]+1)
+        if m["version"] not in best or cost < best[m["version"]][0]:
+            best[m["version"]] = cost, [*route, m]
+    if full["version"] not in best:
+        return [full], "gap", None
+    cost, route = best[full["version"]]
+    if cost < _cost([full],cache):
+        return route, "delta", None
+    return [full], "cached" if cost[1] < full["bytes"] else "smaller", cost[0]
+
+
+def plan(info, version, cache=None):
+    return _route(info,version,cache)[0]
+
+
+def _describe(feed, start, packages, cache, reason, alternative):
+    full = feed["full"]
+    remaining, size, count = _cost(packages,cache)
+    mode = "current" if start==full["version"] else ("blocks" if reason=="blocks" else
+                        "delta" if reason=="delta" else "full")
+    return dict(mode=mode, reason=reason, start=start, version=full["version"], records=full["records"],
+                alternative=alternative, time=full["time"],
+                size=size, remaining=remaining, full_size=full["bytes"], parts=count, delta=mode=="delta",
+                saved=max(0,full["bytes"]-size) if mode!="current" else 0,
+                merged=mode=="delta" and any(m["version"]>m["base"]+1 for m in packages),
+                fields=any(m.get("encoding")==sync_channels.FIELDS for m in packages),
+                compact=any(m.get("encoding")=="dates-v1" for m in packages),
+                dates_only=mode=="blocks" and bool(packages) and all(m["column"]==sync_blocks.DATE for m in packages))
 
 
 # Allow for the expanded records, indexes and SQLite transaction journals.
@@ -145,17 +202,21 @@ ROW_SPACE = {"ex":512,"nh_catalog":1600,"nh_counts":224,"nh_matches":128,
 
 
 def space_plan(folder, packages):
-    download, working = 0, 0
+    working = 0
+    counted = set()
     for meta in packages:
         size,name = meta["bytes"],meta["channel"]
         if (not re.fullmatch("[0-9a-f]{64}",meta["sha256"])
                 or not 0<size<=(256 if name=="ex" else 1024)*1024**2
                 or not 0<=meta["records"]<=sync_channels.MAX_ROWS):
             raise ValueError("同步包标识或大小不正确。")
-        path = folder/"sync-cache"/(meta["sha256"]+".part")
-        have = path.stat().st_size if path.is_file() else 0
-        download += size-have if have<=size else size
-        working += max(2*size,meta["records"]*ROW_SPACE[name])
+        if meta.get("encoding") == sync_blocks.ENCODING:
+            if meta["end"] not in counted:
+                working += meta["records"]*ROW_SPACE[name]
+                counted.add(meta["end"])
+        else:
+            working += max(2*size,meta["records"]*ROW_SPACE[name])
+    download = _cost(packages,folder/"sync-cache")[0]
     free = shutil.disk_usage(folder).free
     needed = download + working + (16*1024**2 if packages else 0)
     return dict(remaining=download,required=needed,free=free,enough=free>=needed)
@@ -175,6 +236,7 @@ class Subscription:
         self.interrupt, self.stop = threading.Event(), threading.Event()
         self.state = dict(running=False, phase="idle", message="", remote=None)
         self.thread = None
+        self.repair_catalog = False
         self.default = {**DEFAULTS, "endpoint": os.getenv("EXCATALOG_SUBSCRIPTION", "")}
         self.reload()
         if start:
@@ -310,7 +372,7 @@ class Subscription:
             self.due = time.monotonic() + random.randrange(72000, 86400)
             self.state.update(component="",cache_bytes=0,component_done=0,component_size=0,part=0,parts=0,
                               retry_at=0,resumable=False,cleaned=0,clean_errors=0)
-            self.state.update(phase="checking", running=True, message="正在检查更新…", done=0, total=0, speed=0)
+            self.state.update(phase="checking", running=True, remote=None, message="正在检查更新…", done=0, total=0, speed=0)
             self.thread = threading.Thread(target=self._run, args=(action,), daemon=True)
             self.thread.start()
             return self.status()
@@ -423,8 +485,29 @@ class Subscription:
             path.unlink(missing_ok=True)
             raise ValueError("同步包 SHA256 校验失败，已丢弃损坏的文件。")
 
+    def _catalog_plan(self, feed, start, cache, path):
+        route, reason, alternative = _route(feed,start,cache)
+        full = feed["full"]
+        remaining = _cost(route,cache)[0]
+        # A small incremental download is faster than scanning a large local catalog.
+        if (not start or not remaining or not sync_blocks.valid(feed)
+                or reason=="delta" and remaining < min(4*1024**2, full["bytes"]//3)):
+            return route, reason, alternative
+
+        def progress(done):
+            self._progress("checking", f"正在核对本地 N 站目录分块… 已检查 {done:,} 条",done,full["records"])
+
+        progress(0)
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
+            db.execute("BEGIN")
+            parts = sync_blocks.compare(db,feed["blocks"],progress)
+        if _cost(parts,cache) < _cost(route,cache):
+            return parts, "blocks", None
+        return route, reason, alternative
+
     def _run(self, action):
         files = []
+        committed = False
         try:
             config = self.config
             self.state.update(cache_fallback=False)
@@ -438,7 +521,16 @@ class Subscription:
                 version = 0
             with self._open(url+"/manifest") as response:
                 info = verify(json.loads(response.read(256*1024)),key)
-            packages = [dict(m,channel="ex") for m in plan(info,version)] if config["ex_enabled"] else []
+            folder = self.store().path.parent
+            cache = folder/"sync-cache"
+            packages = []
+            ex = blocks = None
+            if config["ex_enabled"]:
+                part, why, alternative = _route(info,version,cache)
+                if not version and previous.get("version"):
+                    why = "failures" if same else "source"
+                ex = _describe(info,version,part,cache,why,alternative)
+                packages.extend(dict(m,channel="ex") for m in part)
             components = info.get("channels",{})
             states = self.extra
             planned = {}
@@ -458,12 +550,19 @@ class Subscription:
                     continue
                 state = states.get(name,{})
                 start = state.get("version",0) if state.get("source")==source else 0
-                if native and state != n_cursor.get(name):
+                reset = native and (state != n_cursor.get(name) or name=="nh_catalog" and self.repair_catalog)
+                if reset:
                     start = 0
-                part = plan(components[name],start)
-                planned[name] = dict(compact=any(m.get("encoding")=="dates-v1" for m in part),
-                                     version=components[name]["full"]["version"],size=sum(p["bytes"] for p in part),
-                                     delta=bool(part and part[0]["base"]),records=components[name]["full"]["records"])
+                feed = components[name]
+                if name=="nh_catalog":
+                    part, why, alternative = self._catalog_plan(feed,start,cache,n_path)
+                    if why == "blocks":
+                        blocks = feed["blocks"]
+                else:
+                    part, why, alternative = _route(feed,start,cache)
+                if not start and state.get("version"):
+                    why = "reset" if reset else "source"
+                planned[name] = _describe(feed,start,part,cache,why,alternative)
                 packages.extend(dict(m,channel=name) for m in part)
             warning = " 该订阅尚未提供 N 站数据，本次仅检查 E/EX。" if missing else ""
             # Trust a new location only after it serves a correctly signed manifest.
@@ -472,33 +571,38 @@ class Subscription:
                 with self.gate, self.store().connection() as db:
                     if {**self.default,**setting(db, "config", {})} != config:
                         raise ValueError("订阅已变化，请重新检查。")
-                    cache = dict(endpoint=self.pending_endpoint, time=int(time.time()))
-                    save(db, "official", cache)
-                self.cached = cache
-            total = sum(p["bytes"] for p in packages)
-            folder = self.store().path.parent
+                    official = dict(endpoint=self.pending_endpoint, time=int(time.time()))
+                    save(db, "official", official)
+                self.cached = official
+            downloads = list(_downloads(packages))
+            total = sum(p["bytes"] for p in downloads)
             protected = {m["sha256"] for feed in (info,*components.values())
                          for m in sync_channels.packages_for_feed(feed)}
-            cleaned, errors = expire_cache(folder/"sync-cache", protected)
+            cleaned, errors = expire_cache(cache, protected)
             space = space_plan(folder,packages)
             self.future_cached = total-space["remaining"]
+            routes = [*planned.values(), *([ex] if ex else [])]
+            modes = {p["mode"] for p in routes if p["mode"]!="current"}
+            mode = "mixed" if len(modes)>1 else next(iter(modes),"current")
+            savings = sum(p["saved"] for p in routes)
             with self.lock:
                 self.state.update(cleaned=cleaned,clean_errors=errors,cache_bytes=self.future_cached)
                 self.state["remote"] = dict(**info["full"], size=total, space=space, notice=info["notice"]+warning,
-                    channels=planned, nh_missing=missing, delta=bool(packages and all(m["base"] for m in packages)))
-            if not packages:
+                    channels=planned, ex=ex, download_mode=mode, saved=savings, nh_missing=missing, delta=mode=="delta",
+                    latest_time=max((p["time"] for p in routes),default=info["full"]["time"]))
+            if not packages and not blocks:
                 self._progress("current","已是最新版本。"+warning)
                 return
             if action == "check" or action == "auto" and not config["automatic"]:
-                self._progress("ready","发现新数据，等待确认下载。" if space["enough"] else
+                self._progress("ready", "本地分块与服务器一致，确认同步后更新版本记录。" if not packages else
+                               "发现新数据，等待确认下载。" if space["enough"] else
                                "发现新数据，磁盘空间不足。腾出空间后请重新检查。")
                 return
             require_space(space)
-            cache = folder/"sync-cache"
             cache.mkdir(exist_ok=True)
             received = 0
-            for number,meta in enumerate(packages, 1):
-                self.state.update(part=number,parts=len(packages))
+            for number,meta in enumerate(downloads, 1):
+                self.state.update(part=number,parts=len(downloads))
                 path = cache/(meta["sha256"]+".part")
                 files.append((path,meta))
                 self._fetch(url,meta,path,received,total)
@@ -509,11 +613,13 @@ class Subscription:
                 self.state["remote"]["space"] = space
             require_space(space)
             self._progress("merge","正在准备合并…")
-            standard = [(path,m) for path,m in files if m["channel"]=="ex"]
-            extra = [(path,m) for path,m in files if m["channel"]!="ex"]
-            n_changed = any(m["channel"].startswith("nh_") for _,m in extra)
+            paths = {m["sha256"]:path for path,m in files}
+            standard = [(paths[m["sha256"]],m) for m in packages if m["channel"]=="ex"]
+            extra = [(paths[m["sha256"]],m) for m in packages if m["channel"]!="ex"]
+            n_changed = bool(blocks) or any(m["channel"].startswith("nh_") for _,m in extra)
             result = previous
-            summary = dict(ex_added=0,ex_updated=0,added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0)
+            summary = dict(ex_added=0,ex_updated=0,added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0,
+                           mode=mode, size=total, saved=savings)
             updated = dict(states)
             with self.gate, (self.index.pause_searches() if self.index else nullcontext()):
                 self._progress("merge","正在检查本地资料…")
@@ -525,7 +631,6 @@ class Subscription:
                             raise ValueError("N 站目录不可用，请先检查或恢复目录。")
                         self.index.syncing = True
                 created = n_changed and not n_path.exists()
-                committed = False
                 try:
                     with self.store().connection() as db:
                         db.execute("PRAGMA cache_size=-32768")
@@ -541,10 +646,15 @@ class Subscription:
                             summary.update(ex_added=result["added"], ex_updated=result["updated"])
                         else:
                             db.execute("BEGIN IMMEDIATE")
-                        if extra:
+                        if n_changed:
+                            check = db.execute("SELECT value FROM nh.nh_state WHERE key='subscription'").fetchone()
+                            if (json.loads(check[0]) if check else {}) != n_cursor:
+                                raise ValueError("N 站同步版本已变化，请重新检查。")
+                        if extra or blocks:
                             versions = {}
                             sync_channels.apply(db,extra,versions,lambda name,n,size:
-                                self._progress("merge","正在合并"+sync_channels.LABELS[name]+"…",n,size),summary)
+                                self._progress("merge","正在合并"+sync_channels.LABELS[name]+"…",n,size),summary,
+                                blocks=blocks)
                             for name, revision in versions.items():
                                 updated[name] = dict(source=source,version=revision,time=int(time.time()))
                                 if name.startswith("nh_"):
@@ -568,11 +678,17 @@ class Subscription:
                                 self.index.on_change()
             with self.lock:
                 self.cursor, self.extra = result, updated
+                if "nh_catalog" in planned:
+                    self.repair_catalog = False
                 self.state["remote"]["size"] = 0
-                for part in planned.values():
+                for part in routes:
                     part["size"] = 0
+                    part["mode"] = "current"
                 self.state.update(phase="done",message="同步成功。"+warning,done=1,total=1,summary=summary,
                                   cache_bytes=0,component="")
+        except sync_channels.MissingBase as error:
+            self.repair_catalog = True
+            self.state.update(phase="error",message=str(error)+" 本地资料未更改。")
         except Interrupted:
             with self.lock:
                 self.state.update(phase="cancelled" if self.cancel else "paused",
@@ -608,6 +724,12 @@ class Subscription:
                         except (OSError, sqlite3.Error):
                             self.state["message"] += " 自动续传预约未保存，请手动重试。"
         except Exception as error:
+            if committed:
+                with self.lock:
+                    self.cursor, self.extra = result, updated
+                    self.state.update(phase="done", summary=summary, remote=None, done=1, total=1,
+                                      message="资料已保存，但刷新目录未完成。请重新打开客户端核对搜索结果。")
+                return
             message = str(error) if type(error) is ValueError else "连接或资料写入失败，请检查网络、磁盘空间和订阅地址。"
             self.state.update(phase="error",message=message+" 本地资料未更改。")
         finally:

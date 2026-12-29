@@ -77,6 +77,18 @@ class RoundCollectionTests(unittest.TestCase):
         for value in (0,100001,True,10.5,'1e3','bad'):
             with self.assertRaises(ValueError):self.configure(batch_size=value)
 
+    def test_paused_estimate_cannot_replace_or_advance_the_saved_queue(self):
+        self.start()
+        with self.collector.store.connection() as db:
+            db.execute("UPDATE jobs SET state='paused' WHERE state='awaiting_next'")
+        before = self.collector.store.latest()
+        estimate = self.collector.preview(self.query)
+        self.assertTrue(estimate["estimate_only"])
+        with self.assertRaisesRegex(ValueError,"仅供预估"):
+            self.collector.start(self.query,estimate["preview_id"])
+        self.assertEqual(self.collector.store.latest(),before)
+        self.assertEqual(len(self.calls),10)
+
     def test_each_round_stops_and_last_round_is_shorter_without_duplicate_requests(self):
         self.start()
         job = self.collector.store.latest()

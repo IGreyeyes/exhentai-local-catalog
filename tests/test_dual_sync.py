@@ -267,6 +267,21 @@ class DualFeedTests(unittest.TestCase):
         self.publish()
         self.assertNotEqual(self.publisher.manifest(), original)
 
+    def test_pending_index_can_progress_during_publication(self):
+        self.cross.request()
+        self.sender.favorites.save(15, 25, "exhentai.org")
+        self.publish()
+        self.assertFalse(self.cross.requested)
+        self.assertTrue(self.cross.state["ready"])
+        self.assertEqual(self.publisher.data["runs"][0]["parts"]["ex"]["records"], 1)
+        self.cross.request()
+        before = self.publisher.manifest()
+        with patch("sync_publisher.INDEX_WAIT", 0):
+            self.publisher.start("auto")
+            self.publisher.worker.join(5)
+        self.assertIn("索引超时",self.publisher.message)
+        self.assertEqual(self.publisher.manifest(),before)
+
     def test_ex_history_only_does_not_touch_native_catalog(self):
         self.publisher.configure(dict(self.config, share_nh=False))
         with patch.object(sync_channels, "_nh_snapshot") as snapshot:
@@ -354,8 +369,15 @@ class DualFeedTests(unittest.TestCase):
         self.publish()
         changes=self.run_sync("ready","check")["remote"]["channels"]
         self.assertTrue(changes["nh_catalog"]["delta"])
+        self.assertTrue(changes["nh_catalog"]["compact"])
         self.assertEqual(changes["nh_counts"]["size"],0)
-        self.run_sync()
+        normal = self.publisher.data["channels"]["nh_catalog"]["deltas"][-1]
+        small = normal["compact"]
+        self.assertLess(small["bytes"], normal["bytes"])
+        self.assertEqual(changes["nh_catalog"]["size"],small["bytes"])
+        self.assertTrue(all(len(row)==12 for row in sync_channels.read(self.publisher.root/normal["sha256"], "nh_catalog")))
+        self.assertEqual(self.run_sync()["summary"]["repaired"],2)
+        self.assertEqual(self.client.status()["summary"]["added"],0)
         with closing(sqlite3.connect(self.local.path)) as db:
             self.assertEqual(db.execute("SELECT uploaded FROM nh_details WHERE id<100 ORDER BY id").fetchall(),
                              [(456,), (1456801030,), (1456801030,)])
@@ -506,6 +528,84 @@ class DualFeedTests(unittest.TestCase):
             self.local.collecting=False
         self.run_sync()
         self.assertTrue(self.local.info["available"])
+
+    def test_automatic_quota_retry_survives_reload_and_waits_for_idle(self):
+        self.client.configure(dict(self.options,ex_enabled=False,check=False,resume_quota=True))
+        downloads=self.publisher.downloads
+        downloads.month=self.config["budget"]*10**9-257
+        state=self.run_sync("limited")
+        self.assertGreater(state["retry_at"],time.time())
+        self.assertEqual(state["cache_bytes"],257)
+        self.assertIn("月度",state["message"])
+        self.assertEqual(state["component"],"N 站目录")
+        self.client.reload()
+        self.assertEqual(self.client.status()["phase"],"limited")
+        self.assertEqual(self.client.status()["cache_bytes"],257)
+        with patch.object(self.client,"_open",wraps=self.client._open) as opened:
+            self.client.tick()
+            self.assertFalse(opened.called)
+            downloads.month=0
+            self.client.deferred["at"]=int(time.time())-1
+            self.local.collecting=True
+            self.client.tick()
+            self.assertFalse(opened.called)
+            self.local.collecting=False
+            self.client.tick()
+            self.client.thread.join(8)
+            self.assertTrue(any(len(c.args)>1 and c.args[1]==257 for c in opened.call_args_list))
+        state=self.client.status()
+        self.assertEqual(state["phase"],"done",state)
+        self.assertEqual(state["summary"]["added"],1003)
+        self.assertEqual(state["cache_bytes"],0)
+        self.client.reload()
+        self.assertFalse(self.client.deferred)
+        self.assertEqual(self.client.status()["summary"],state["summary"])
+
+    def test_manual_once_resume_can_be_paused_or_cancelled_without_merge(self):
+        self.client.configure(dict(self.options,ex_enabled=False,check=False))
+        downloads=self.publisher.downloads
+        downloads.month=self.config["budget"]*10**9-90
+        state=self.run_sync("error")
+        self.assertTrue(state["resumable"])
+        self.assertEqual(state["cache_bytes"],90)
+        path=next((self.recipient.path.parent/"sync-cache").glob("*.part"))
+        self.assertEqual(self.client.trigger("resume_later")["phase"],"limited")
+        self.assertEqual(self.client.trigger("pause")["phase"],"paused")
+        self.assertTrue(path.exists())
+        self.client.reload()
+        self.assertFalse(self.client.deferred)
+        self.run_sync("error")
+        self.client.trigger("resume_later")
+        self.assertEqual(self.client.trigger("cancel")["phase"],"cancelled")
+        self.assertFalse(path.exists())
+        self.assertFalse(self.local.path.exists())
+        self.assertFalse(self.client.extra)
+
+    def test_mixed_compact_rows_keep_adds_and_title_changes_and_reject_corruption(self):
+        self.run_sync()
+        with closing(sqlite3.connect(self.index.path)) as db,db:
+            db.execute("UPDATE nh_details SET uploaded=23456789 WHERE id IN (71,72,73)")
+            db.execute("UPDATE nh_details SET english='Change for feed' WHERE id=100")
+            db.execute("INSERT INTO works VALUES(2400,'New','',22,'','','','')")
+        self.publish()
+        feed=self.publisher.data["channels"]["nh_catalog"]
+        standard=feed["deltas"][-1]
+        compact=standard["compact"]
+        path=self.publisher.root/compact["sha256"]
+        rows=list(sync_channels.read(path,"nh_catalog",compact=True))
+        self.assertEqual([len(r) for r in rows],[3,3,3,12,12])
+        self.assertRaises(ValueError,list,sync_channels.read(path,"nh_catalog"))
+        cursor=self.client.extra.copy()
+        original=path.read_bytes()
+        path.write_bytes(b"x"*len(original))
+        self.assertIn("SHA256",self.run_sync("error")["message"])
+        self.assertEqual(self.client.extra,cursor)
+        path.write_bytes(original)
+        state=self.run_sync()
+        self.assertEqual((state["summary"]["updated"],state["summary"]["added"],state["summary"]["repaired"]),(1,1,3))
+        with closing(sqlite3.connect(self.local.path)) as db:
+            self.assertEqual(db.execute("SELECT english FROM nh_details WHERE id=100").fetchone()[0],"Change for feed")
+            self.assertEqual(db.execute("SELECT count(*) FROM nh_details WHERE uploaded=23456789").fetchone()[0],3)
 
     def test_archive_larger_than_remaining_quota_resumes_at_exact_boundary(self):
         self.client.configure(dict(self.options,ex_enabled=False))

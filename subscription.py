@@ -1,5 +1,7 @@
 """Read-only client. No upload identity or legacy endpoint is used."""
+from email.utils import parsedate_to_datetime
 import hashlib
+import math
 from contextlib import closing, nullcontext
 import sqlite3
 import shutil
@@ -21,10 +23,43 @@ from network_settings import NoTestRedirect
 from sync_pack import digest, verify
 from sync_merge import setting, save, apply_packs
 
-DEFAULTS = dict(endpoint="", check=True, automatic=False, failures=True, ex_enabled=True, nh_enabled=False)
+DEFAULTS = dict(endpoint="", check=True, automatic=False, failures=True, ex_enabled=True, nh_enabled=False, resume_quota=False)
 OFFICIAL_FILE = "ExCatalog-Subscription.txt"
 OFFICIAL_BASE = f"https://github.com/{REPOSITORY}/releases"
 OFFICIAL_KEY_HASH = "433853b45b38e16d4cf339b5dc5920730ec5f3838721442f0ce28cc42d0df9e6"
+
+
+CACHE_LIFETIME = 7 * 86400
+
+
+def retry_time(headers):
+    """Honor both Retry-After forms. Absence of an ETA never arms a download."""
+    value = (headers or {}).get("Retry-After", "").strip()
+    now = time.time()
+    try:
+        target = math.ceil(now + int(value)) if value.isdecimal() else int(parsedate_to_datetime(value).timestamp())
+        if target <= now + 366 * 86400:
+            return max(int(now)+1, target)
+    except (ValueError, TypeError, OSError, OverflowError):
+        pass
+    return 0
+
+
+def expire_cache(cache, protected):
+    removed = errors = 0
+    if not cache.is_dir() or cache.is_symlink() or cache.is_junction():
+        return removed, errors
+    cutoff = time.time() - CACHE_LIFETIME
+    for path in cache.glob("*.part"):
+        if not re.fullmatch("[a-f0-9]{64}",path.stem) or path.stem in protected:
+            continue
+        try:
+            if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            errors += 1
+    return removed, errors
 
 
 class Interrupted(Exception):
@@ -96,7 +131,7 @@ def plan(info, version):
         for delta in info["deltas"]:
             if delta["base"] == version:
                 version = delta["version"]
-                changes.append(delta)
+                changes.append(sync_channels.preferred(delta))
         if version == full["version"] and sum(d["bytes"] for d in changes) < full["bytes"]:
             return changes
     return [full]
@@ -152,20 +187,62 @@ class Subscription:
             self.extra = setting(db, "extra", {})
             self.cursor = setting(db, "cursor", {})
             self.cached = setting(db, "official", {})
-            self.state.update(remote=None, message="", phase="idle", cache_fallback=False)
+            self.state["summary"] = setting(db, "summary", {})
+            self.deferred = setting(db, "retry", {})
+            self.state.update(remote=None, message="", phase="idle", cache_fallback=False,
+                              done=0,total=0,speed=0,component_size=0,component_done=0,part=0,parts=0,
+                              retry_at=0, cache_bytes=0, component="", resumable=False, cleaned=0, clean_errors=0)
+            if self.deferred:
+                self._show_deferred()
             self.due = time.monotonic() + random.randrange(3, 30)
 
     def _schedule(self):
         while not self.stop.wait(2):
-            with self.lock:
-                if time.monotonic() >= self.due and not self.state["running"] and not self._blocked():
+            self.tick()
+
+    def tick(self):
+        with self.lock:
+            if self.stop.is_set() or self.state["running"] or self._blocked():
+                return
+            try:
+                if self.state["phase"] == "limited":
+                    if time.time() >= self.deferred["at"]:
+                        self.trigger("now")
+                    return
+                if self.state.get("retry_at", 0) > time.time() or self.state["phase"] == "paused":
+                    return
+                if time.monotonic() >= self.due:
                     self.due = time.monotonic() + random.randrange(72000, 86400)
-                    if (self.config["check"] and (self.config["ex_enabled"] or self.config["nh_enabled"])
-                            and self.state["phase"] != "paused"):
-                        try:
-                            self.trigger("auto")
-                        except ValueError:
-                            self.due = time.monotonic() + 60
+                    if self.config["check"] and (self.config["ex_enabled"] or self.config["nh_enabled"]):
+                        self.trigger("auto")
+            except (ValueError, OSError, sqlite3.Error):
+                self.due = time.monotonic() + 60
+                self.state.update(message="暂时无法启动订阅任务，请核对资料库和同步设置。")
+
+    def _show_deferred(self):
+        d = self.deferred
+        for key in ("component_size","component_done","part","parts"):
+            self.state[key] = d.get("progress",{}).get(key,0)
+        self.state.update(phase="limited", retry_at=d["at"], resumable=True, message=d["reason"]+" 已安排自动续传。",
+                          component=d["component"], cache_bytes=d["cached"], done=d["done"], total=d["total"], speed=0)
+
+    def _save_deferred(self, value):
+        with self.store().connection() as db:
+            save(db, "retry", value)
+
+    def _clear_deferred(self, cancel=False):
+        if self.state["phase"] == "limited":
+            self._save_deferred({})
+        if cancel:
+            cache = self.store().path.parent/"sync-cache"
+            for sha in self.deferred.get("files",[]):
+                if re.fullmatch("[a-f0-9]{64}",sha) and not cache.is_symlink() and not cache.is_junction():
+                    try:
+                        (cache/(sha+".part")).unlink(missing_ok=True)
+                    except OSError:
+                        self.state["clean_errors"] += 1
+        self.deferred = {}
+        self.state.update(retry_at=0, resumable=False)
 
     def status(self):
         with self.lock:
@@ -179,7 +256,7 @@ class Subscription:
         return bool(n and self.config["nh_enabled"] and (n.state["busy"] or n.collecting or n.verifying or n.indexing))
 
     def configure(self, data):
-        data = {"ex_enabled":True,"nh_enabled":False,**data}
+        data = {"ex_enabled":True,"nh_enabled":False,"resume_quota":False,**data}
         if set(data) != set(DEFAULTS) or any(type(data[k]) is not type(v) for k,v in DEFAULTS.items()):
             raise ValueError("订阅设置不正确。")
         data["endpoint"] = data["endpoint"].strip()
@@ -190,6 +267,9 @@ class Subscription:
                 raise ValueError("请先等待同步、采集或资料库维护完成。")
             with self.store().connection() as db:
                 save(db, "config", data)
+                save(db, "retry", {})
+            self.deferred = {}
+            self.state.update(retry_at=0, resumable=False, component="", cache_bytes=0)
             self.config = data
             message = ("同步设置已保存。" if data["ex_enabled"] or data["nh_enabled"]
                        else "两站订阅已关闭。已下载的资料和同步进度保留。")
@@ -199,7 +279,20 @@ class Subscription:
 
     def trigger(self, action):
         with self.lock:
+            if action == "resume_later":
+                if self.state["running"] or not self.deferred or self.state["phase"] != "error":
+                    raise ValueError("当前没有可预约的限额续传任务。")
+                self._save_deferred(self.deferred)
+                self._show_deferred()
+                return self.status()
             if action in ("pause", "cancel"):
+                if not self.state["running"] and self.deferred:
+                    self._clear_deferred(cancel=action=="cancel")
+                    if action == "cancel":
+                        self.state.update(phase="cancelled", message="已取消续传，未合并。", cache_bytes=0)
+                    else:
+                        self.state.update(phase="paused", message="已暂停自动续传，下载进度已保留。")
+                    return self.status()
                 if not self.state["running"] or self.state["phase"] == "committing":
                     raise ValueError("操作已经结束或正在提交，请核对同步结果。")
                 self.cancel = action == "cancel"
@@ -210,8 +303,13 @@ class Subscription:
                 raise ValueError("两站订阅均已关闭，请先勾选要同步的站点并保存。")
             if self.state["running"] or self._blocked():
                 raise ValueError("请先等待同步、采集或资料库维护完成。")
+            if self.deferred:
+                self._clear_deferred()
             self.interrupt.clear()
             self.cancel = False
+            self.due = time.monotonic() + random.randrange(72000, 86400)
+            self.state.update(component="",cache_bytes=0,component_done=0,component_size=0,part=0,parts=0,
+                              retry_at=0,resumable=False,cleaned=0,clean_errors=0)
             self.state.update(phase="checking", running=True, message="正在检查更新…", done=0, total=0, speed=0)
             self.thread = threading.Thread(target=self._run, args=(action,), daemon=True)
             self.thread.start()
@@ -224,10 +322,12 @@ class Subscription:
             if self._blocked():
                 raise ValueError("资料库正在采集或维护，请结束后继续同步。")
             self.state.update(phase=phase, message=message, done=done, total=total, speed=speed)
+            if phase in ("download","waiting","verify"):
+                self.state.update(component_done=done-self.prior, cache_bytes=done+self.future_cached)
 
     def _open(self, url, offset=0):
         proxy = self.network.handler() if self.network else ProxyHandler({})
-        headers = {"Range":f"bytes={offset}-"} if offset or "/packs/" in url else {}
+        headers = {"Range":f"bytes={offset}-", "X-ExCatalog-Range":"1"} if offset or "/packs/" in url else {}
         return build_opener(proxy, NoTestRedirect()).open(Request(url, headers=headers),timeout=20)
 
     def _resolve(self, config, action):
@@ -258,6 +358,10 @@ class Subscription:
         if offset > size:
             path.unlink()
             offset = 0
+        self.prior = prior
+        self.future_cached -= offset
+        with self.lock:
+            self.state.update(component=label,component_size=size,component_done=offset)
         deadline = time.monotonic()+300
         failures = 0
         while offset < size:
@@ -296,8 +400,10 @@ class Subscription:
                                 reported = now
             except HTTPError as error:
                 error.close()
-                delay = int(error.headers.get("Retry-After","5"))
-                if error.code != 429 or delay > 90 or time.monotonic()+delay > deadline:
+                reset = retry_time(error.headers)
+                delay = max(1, reset-int(time.time()))
+                if (error.code != 429 or not reset or delay > 90 or time.monotonic()+delay > deadline
+                        or (error.headers or {}).get("X-ExCatalog-Limit") in ("daily","monthly")):
                     raise
                 for remaining in range(max(1,delay),0,-1):
                     self._progress("waiting", f"服务器繁忙，{remaining} 秒后重试。",prior+offset,total)
@@ -355,7 +461,8 @@ class Subscription:
                 if native and state != n_cursor.get(name):
                     start = 0
                 part = plan(components[name],start)
-                planned[name] = dict(version=components[name]["full"]["version"],size=sum(p["bytes"] for p in part),
+                planned[name] = dict(compact=any(m.get("encoding")=="dates-v1" for m in part),
+                                     version=components[name]["full"]["version"],size=sum(p["bytes"] for p in part),
                                      delta=bool(part and part[0]["base"]),records=components[name]["full"]["records"])
                 packages.extend(dict(m,channel=name) for m in part)
             warning = " 该订阅尚未提供 N 站数据，本次仅检查 E/EX。" if missing else ""
@@ -370,8 +477,13 @@ class Subscription:
                 self.cached = cache
             total = sum(p["bytes"] for p in packages)
             folder = self.store().path.parent
+            protected = {m["sha256"] for feed in (info,*components.values())
+                         for m in sync_channels.packages_for_feed(feed)}
+            cleaned, errors = expire_cache(folder/"sync-cache", protected)
             space = space_plan(folder,packages)
+            self.future_cached = total-space["remaining"]
             with self.lock:
+                self.state.update(cleaned=cleaned,clean_errors=errors,cache_bytes=self.future_cached)
                 self.state["remote"] = dict(**info["full"], size=total, space=space, notice=info["notice"]+warning,
                     channels=planned, nh_missing=missing, delta=bool(packages and all(m["base"] for m in packages)))
             if not packages:
@@ -385,7 +497,8 @@ class Subscription:
             cache = folder/"sync-cache"
             cache.mkdir(exist_ok=True)
             received = 0
-            for meta in packages:
+            for number,meta in enumerate(packages, 1):
+                self.state.update(part=number,parts=len(packages))
                 path = cache/(meta["sha256"]+".part")
                 files.append((path,meta))
                 self._fetch(url,meta,path,received,total)
@@ -400,6 +513,7 @@ class Subscription:
             extra = [(path,m) for path,m in files if m["channel"]!="ex"]
             n_changed = any(m["channel"].startswith("nh_") for _,m in extra)
             result = previous
+            summary = dict(ex_added=0,ex_updated=0,added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0)
             updated = dict(states)
             with self.gate, (self.index.pause_searches() if self.index else nullcontext()):
                 self._progress("merge","正在检查本地资料…")
@@ -424,12 +538,13 @@ class Subscription:
                         if standard:
                             result = apply_packs(db,standard,source,previous,config["failures"],
                                 lambda n,size:self._progress("merge","正在合并 E/EX 收藏数…",n,size))
+                            summary.update(ex_added=result["added"], ex_updated=result["updated"])
                         else:
                             db.execute("BEGIN IMMEDIATE")
                         if extra:
                             versions = {}
                             sync_channels.apply(db,extra,versions,lambda name,n,size:
-                                self._progress("merge","正在合并"+sync_channels.LABELS[name]+"…",n,size))
+                                self._progress("merge","正在合并"+sync_channels.LABELS[name]+"…",n,size),summary)
                             for name, revision in versions.items():
                                 updated[name] = dict(source=source,version=revision,time=int(time.time()))
                                 if name.startswith("nh_"):
@@ -438,6 +553,8 @@ class Subscription:
                             if n_changed:
                                 db.execute("INSERT OR REPLACE INTO nh.nh_state VALUES('subscription',?)",
                                            (json.dumps(n_cursor),))
+                        summary["time"] = int(time.time())
+                        save(db, "summary", summary)
                         self._progress("committing","正在提交资料库…")
                     committed = True
                 finally:
@@ -454,32 +571,65 @@ class Subscription:
                 self.state["remote"]["size"] = 0
                 for part in planned.values():
                     part["size"] = 0
-                self.state.update(phase="done",message="同步成功。"+warning,done=1,total=1)
+                self.state.update(phase="done",message="同步成功。"+warning,done=1,total=1,summary=summary,
+                                  cache_bytes=0,component="")
         except Interrupted:
             with self.lock:
                 self.state.update(phase="cancelled" if self.cancel else "paused",
                                   message="已取消，未合并。" if self.cancel else "已暂停，下载进度已保留。")
         except HTTPError as error:
             error.close()
-            delay = error.headers.get("Retry-After","")
+            if self.interrupt.is_set() or self.stop.is_set():
+                self.state.update(phase="cancelled" if self.cancel else "paused",
+                                  message="已取消，未合并。" if self.cancel else "已暂停，下载进度已保留。")
+                return
+            at = retry_time(error.headers) if error.code == 429 else 0
+            reason = (error.headers or {}).get("X-ExCatalog-Limit")
             msg = {403:"公共下载已关闭。",404:"暂无可用版本，请稍后重新检查。",
-                   429:"服务器繁忙或已达下载限额。",503:"公共下载暂不可用。"}.get(error.code,"下载服务返回错误。")
-            if delay.isdecimal():
-                msg += f" 可在 {delay} 秒后重试。"
-            if any(path.exists() and path.stat().st_size for path,_ in files):
+                   429:{"monthly":"已达服务器月度下载限额。","daily":"已达今日下载限额。",
+                        "checks":"已达清单检查限额。"}.get(reason,"服务器繁忙或已达下载限额。"),
+                   503:"公共下载暂不可用。"}.get(error.code,"下载服务返回错误。")
+            if not at and error.code == 429:
+                msg += " 服务端未提供有效的恢复时间，请稍后手动重试。"
+            if self.state.get("cache_bytes"):
                 msg += " 已保留下载进度，可继续同步。"
-            self.state.update(phase="error",message=msg)
+            with self.lock:
+                self.state.update(phase="error",message=msg,retry_at=at,speed=0)
+                if at and (action=="now" or action=="auto" and config["automatic"]):
+                    self.deferred = dict(at=at,reason=msg,component=self.state["component"],
+                                         cached=self.state["cache_bytes"],done=self.state["done"],
+                                         progress={k:self.state[k] for k in ("component_size","component_done","part","parts")},
+                                         total=self.state["total"],files=[m["sha256"] for _,m in files])
+                    self.state["resumable"] = True
+                    if config["resume_quota"] and not self.interrupt.is_set():
+                        try:
+                            self._save_deferred(self.deferred)
+                            self._show_deferred()
+                        except (OSError, sqlite3.Error):
+                            self.state["message"] += " 自动续传预约未保存，请手动重试。"
         except Exception as error:
             message = str(error) if type(error) is ValueError else "连接或资料写入失败，请检查网络、磁盘空间和订阅地址。"
             self.state.update(phase="error",message=message+" 本地资料未更改。")
         finally:
-            if self.state["phase"] in ("done","cancelled"):
+            settled = self.state["phase"] in ("done","cancelled")
+            if settled:
                 for path,_ in files:
                     try:
                         path.unlink(missing_ok=True)
                     except OSError:
-                        pass
+                        self.state["clean_errors"] += 1
             with self.lock:
+                if settled:
+                    self.state.update(cache_bytes=0,component="")
+                elif files and self.state["phase"] in ("paused","error"):
+                    # The final read can have been written between two progress reports.
+                    try:
+                        sizes = [path.stat().st_size if path.is_file() else 0 for path,_ in files]
+                        self.state.update(cache_bytes=sum(sizes)+self.future_cached,component_done=sizes[-1])
+                        if self.state["phase"]=="paused":
+                            self.state.update(done=sum(sizes),total=self.state["remote"]["size"])
+                    except OSError:
+                        self.state["message"] += " 缓存大小暂无法确认。"
                 self.state["running"] = False
 
     def close(self):

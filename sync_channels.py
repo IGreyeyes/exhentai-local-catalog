@@ -1,4 +1,5 @@
 """Additional signed feed components. Only explicitly selected fields are shared."""
+from array import array
 from compression import zstd
 from contextlib import ExitStack, closing
 import itertools
@@ -33,11 +34,15 @@ def streams(data):
             if name in LABELS and visible(data["config"],name)}
 
 
+def packages_for_feed(feed):
+    return [feed["full"], *feed["deltas"], *(d["compact"] for d in feed["deltas"] if "compact" in d)]
+
+
 def packages(data, *, public=True):
     result = data["history"][:1] if public else list(data["history"])
     result.extend(data["deltas"])
     for item in (streams(data) if public else data.get("channels",{})).values():
-        result.extend([item["full"],*item["deltas"]])
+        result.extend(packages_for_feed(item))
     return result
 
 
@@ -62,7 +67,7 @@ def source_rows(db, name, now):
             LEFT JOIN nh.nh_covers c ON c.id=w.id ORDER BY w.id""")
 
 
-def _valid(name, row):
+def _valid(name, row, compact=False):
     if not isinstance(row,(list,tuple)) or len(row)<2 or not integer(row[0],1,2**53-1):
         return False
     if name.endswith("_history"):
@@ -78,6 +83,8 @@ def _valid(name, row):
         return False
     if name=="nh_counts":
         return len(row)==4 and integer(row[2],0) and integer(row[3],1,253402300799)
+    if name=="nh_catalog" and compact and len(row)==3:
+        return integer(row[2],1,253402300799)
     if name!="nh_catalog" or len(row)!=12 or not all(isinstance(row[i],str) for i in (2,3,5,6,7,8)):
         return False
     if not ((row[2] or row[3]) and integer(row[4],0,10**8) and integer(row[10],0,1)
@@ -89,28 +96,32 @@ def _valid(name, row):
         all(isinstance(t,str) or k=="unresolved" and integer(t) for t in v) for k,v in tags.items())
 
 
-def read(path, name):
+def _header(name, compact):
+    return f"{'EXCH188' if compact else 'EXCH170'} {name}\n".encode()
+
+
+def read(path, name, *, compact=False):
     with zstd.open(path,"rb") as stream:
-        if stream.readline(100) != f"EXCH170 {name}\n".encode():
+        if stream.readline(100) != _header(name, compact):
             raise ValueError("分项同步包类型不匹配。")
         prior = (0,0)
         while raw := stream.readline(MAX_LINE+1):
             if len(raw)>MAX_LINE or not raw.endswith(b"\n"):
                 raise ValueError("分项同步记录过长或不完整。")
             row = json.loads(raw.decode("utf-8"))
-            if not _valid(name,row) or tuple(row[:2])<=prior:
+            if not _valid(name,row,compact) or tuple(row[:2])<=prior:
                 raise ValueError("分项同步记录字段或顺序不正确。")
             prior = tuple(row[:2])
             yield row
 
 
-def write(path, name, rows, progress):
+def write(path, name, rows, progress, *, compact=False):
     total = 0
     with zstd.open(path,"wb",level=5) as stream:
-        stream.write(f"EXCH170 {name}\n".encode())
+        stream.write(_header(name, compact))
         for row in rows:
             row = tuple(row)
-            if not _valid(name,row):
+            if not _valid(name,row,compact):
                 raise ValueError(f"{LABELS[name]}含无效记录，已停止发布。")
             raw = json.dumps(row,ensure_ascii=False,separators=(",",":")).encode()+b"\n"
             if len(raw)>MAX_LINE:
@@ -123,19 +134,43 @@ def write(path, name, rows, progress):
     return dict(bytes=path.stat().st_size, records=total, sha256=digest(path))
 
 
-def delta(before, after):
+def delta(before, after, date_ids=None):
     old = next(before,None)
     for row in after:
         while old and old[:2]<row[:2]:
             yield old[:2]
             old = next(before,None)
         if old != row:
+            if (date_ids is not None and old and len(row)==len(old)==12 and old[9] is None
+                    and row[9] is not None and old[:9]==row[:9] and old[10:]==row[10:]):
+                date_ids.append(row[0])
             yield row
         if old and old[:2]==row[:2]:
             old = next(before,None)
     while old:
         yield old[:2]
         old = next(before,None)
+
+
+def _compact_rows(path, date_ids):
+    # IDs and the ordinary delta are already sorted. Other changes stay full rows.
+    ids = iter(date_ids)
+    current = next(ids, None)
+    for row in read(path, "nh_catalog"):
+        if row[0] == current:
+            yield row[0], 0, row[9]
+            current = next(ids, None)
+        else:
+            yield row
+
+
+def preferred(delta):
+    compact = delta.get("compact")
+    if (delta.get("channel") == "nh_catalog" and compact and compact.get("encoding") == "dates-v1"
+            and compact["bytes"] < delta["bytes"] and delta["base"] > 0
+            and all(compact[k] == delta[k] for k in ("channel", "base", "version", "records"))):
+        return compact
+    return delta
 
 
 def _nh_snapshot(owner, stack):
@@ -198,8 +233,7 @@ def publish(owner, preview=False):
     with ExitStack() as stack:
         sources = ()
         if config.get("share_nh"):
-            if not owner.cross or not owner.cross.state["ready"] or owner.cross.state["busy"] or owner.cross.requested:
-                raise ValueError("请等待跨站索引就绪后再发布 N 站数据。")
+            owner.wait_for_index()
             sources = (("nh", _nh_snapshot(owner, stack)), ("cx", owner.cross.path))
         # Close the attachments before removing the snapshot, including on Windows.
         db = stack.enter_context(owner.store().connection())
@@ -214,6 +248,7 @@ def publish(owner, preview=False):
             old = channels.get(name)
             target = owner.root/(name+".tmp")
             change = owner.root/(name+".delta.tmp")
+            compact = owner.root/(name+".compact.tmp")
             try:
                 full = write(target,name,source_rows(db,name,now),owner._progress)
                 if old and full["sha256"]==old["full"]["sha256"]:
@@ -227,18 +262,27 @@ def publish(owner, preview=False):
                     previous = owner.root/old["full"]["sha256"]
                     if digest(previous)!=old["full"]["sha256"]:
                         raise ValueError("旧分项同步包校验未通过。")
-                    diff = write(change,name,delta(read(previous,name),read(target,name)),owner._progress)
+                    date_ids = array("Q") if name == "nh_catalog" else None
+                    diff = write(change,name,delta(read(previous,name),read(target,name),date_ids),owner._progress)
                     diff.update(version=version,base=version-1,channel=name)
+                    if date_ids:
+                        small = write(compact,name,_compact_rows(change,date_ids),owner._progress,compact=True)
+                        if small["bytes"] < diff["bytes"]:
+                            diff["compact"] = dict(small, version=version, base=version-1,
+                                                   channel=name, encoding="dates-v1")
                     deltas = [*old["deltas"],diff][-30:]
                 details[name] = dict(records=(diff if old else full)["records"],bytes=full["bytes"])
                 if not preview:
                     target.replace(owner.root/full["sha256"])
                     if old:
                         change.replace(owner.root/diff["sha256"])
+                        if "compact" in diff:
+                            compact.replace(owner.root/diff["compact"]["sha256"])
                     channels[name] = dict(full=full,deltas=deltas)
             finally:
                 target.unlink(missing_ok=True)
                 change.unlink(missing_ok=True)
+                compact.unlink(missing_ok=True)
     return channels,details
 
 
@@ -251,16 +295,33 @@ def attach(db, path):
     db.execute("ATTACH DATABASE ? AS nh",(path.as_uri(),))
 
 
-def _catalog(db, rows):
+def _catalog(db, rows, summary):
+    dates = [(r[2],r[0]) for r in rows if len(r)==3]
+    if dates:
+        # A compact row only fills an empty time on a previously synced work.
+        summary["repaired"] += db.executemany("""UPDATE nh.nh_details SET uploaded=?
+            WHERE id=? AND uploaded IS NULL""", dates).rowcount
+        rows = [r for r in rows if len(r)!=3]
+        if not rows:
+            return
     # Resolve the old local state once per batch. A live API observation owns
     # the metadata, even when the incoming snapshot has a different title.
     db.execute("DELETE FROM nh_incoming")
     db.executemany("""INSERT INTO nh_incoming VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
         ((r[0],r[2],r[3],normalize(r[2]),normalize(r[3]),*r[4:10],"unavailable" if r[10] else "synced")
          for r in rows if len(r)>2))
-    db.executemany("""UPDATE nh.nh_details SET status='unavailable'
-        WHERE id=? AND id IN (SELECT id FROM nh.feed_only) AND updated_at IS NULL""",
-        ((r[0],) for r in rows if len(r)==2))
+    added, updated, repaired = db.execute("""SELECT count(*) FILTER (WHERE w.id IS NULL),
+            count(*) FILTER (WHERE w.id IS NOT NULL AND d.updated_at IS NULL AND
+              (w.title,w.jp,w.pages,w.lang,w.artist,w.circle,d.english,d.japanese,d.tags,d.status) IS NOT
+              (i.title,i.jp,i.pages,i.lang,i.artist,i.circle,i.english,i.japanese,i.tags,i.status)),
+            count(*) FILTER (WHERE w.id IS NOT NULL AND d.uploaded IS NULL AND i.uploaded IS NOT NULL)
+        FROM nh_incoming i LEFT JOIN nh.works w ON w.id=i.id LEFT JOIN nh.nh_details d ON d.id=i.id""").fetchone()
+    summary["added"] += added
+    summary["updated"] += updated
+    summary["repaired"] += repaired
+    summary["withdrawn"] += db.executemany("""UPDATE nh.nh_details SET status='unavailable'
+        WHERE id=? AND id IN (SELECT id FROM nh.feed_only) AND updated_at IS NULL AND status!='unavailable'""",
+        ((r[0],) for r in rows if len(r)==2)).rowcount
     db.execute("""INSERT OR IGNORE INTO nh.feed_only
         SELECT i.id FROM nh_incoming i WHERE NOT EXISTS(SELECT 1 FROM nh.works w WHERE w.id=i.id)""")
     db.execute("""INSERT INTO nh.works SELECT i.id,i.title,i.jp,i.pages,i.lang,i.artist,i.circle,''
@@ -281,25 +342,28 @@ def _catalog(db, rows):
                    ((r[0],nh_thumbnail(r[11])) for r in rows if len(r)>2 and r[11]))
 
 
-def _batch(db, name, rows):
+def _batch(db, name, rows, summary):
     if name=="nh_catalog":
-        _catalog(db,rows)
+        _catalog(db,rows,summary)
     elif name=="nh_matches":
         db.executemany("DELETE FROM nh.feed_pairs WHERE gid=?", ((r[0],) for r in rows if len(r)==2))
         db.executemany("INSERT OR REPLACE INTO nh.feed_pairs VALUES(?,?,?)",
                        ((r[0],r[2],r[3]) for r in rows if len(r)>2))
     elif name=="nh_counts":
-        db.executemany("""UPDATE nh.nh_details SET favorites=?,checked_at=?
+        summary["counts"] += db.executemany("""UPDATE nh.nh_details SET favorites=?,checked_at=?
             WHERE id=? AND (checked_at IS NULL OR checked_at<?)""",
-            ((r[2],r[3],r[0],r[3]) for r in rows if len(r)>2))
+            ((r[2],r[3],r[0],r[3]) for r in rows if len(r)>2)).rowcount
     else:
         table = "nh" if name=="nh_history" else "main"
         # Falling outside the 93-day distribution window never deletes local history.
-        db.executemany(f"INSERT OR IGNORE INTO {table}.favorite_history VALUES(?,?,?)",
-                       (row for row in rows if len(row)>2))
+        summary["history"] += db.executemany(f"INSERT OR IGNORE INTO {table}.favorite_history VALUES(?,?,?)",
+                       (row for row in rows if len(row)>2)).rowcount
 
 
-def apply(db, files, versions, progress):
+def apply(db, files, versions, progress, summary=None):
+    if summary is None:
+        summary = {}
+    summary.update(added=0,updated=0,repaired=0,withdrawn=0,counts=0,history=0)
     total = sum(m["records"] for _,m in files)
     done = 0
     n_changed = False
@@ -316,20 +380,23 @@ def apply(db, files, versions, progress):
         if snapshot:
             db.execute("CREATE TEMP TABLE received_ids(id INTEGER PRIMARY KEY)")
         start = done
-        for batch in itertools.batched(read(path,name),1000):
+        compact = meta.get("encoding") == "dates-v1"
+        if compact and (name != "nh_catalog" or not meta["base"]):
+            raise ValueError("日期增量缺少对应的目录版本。")
+        for batch in itertools.batched(read(path,name,compact=compact),1000):
             if done-start+len(batch)>meta["records"]:
                 raise ValueError("同步记录超出清单范围。")
             progress(name,done,total)
-            _batch(db,name,batch)
+            _batch(db,name,batch,summary)
             if snapshot:
                 db.execute("INSERT INTO received_ids SELECT id FROM nh_incoming")
             done += len(batch)
         if snapshot:
             # Withdraw only missing feed-owned works. Marking every work as
             # unavailable and back again needlessly invalidates the whole index.
-            db.execute("""UPDATE nh.nh_details SET status='unavailable' WHERE updated_at IS NULL
+            summary["withdrawn"] += db.execute("""UPDATE nh.nh_details SET status='unavailable' WHERE updated_at IS NULL
                 AND status!='unavailable' AND id IN (SELECT id FROM nh.feed_only)
-                AND id NOT IN (SELECT id FROM received_ids)""")
+                AND id NOT IN (SELECT id FROM received_ids)""").rowcount
             db.execute("DROP TABLE received_ids")
         if done-start != meta["records"]:
             raise ValueError("分项同步记录数与清单不一致。")

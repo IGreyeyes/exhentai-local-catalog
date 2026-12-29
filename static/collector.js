@@ -113,7 +113,11 @@
       rating:Number(query.min_rating?.[0]||0),mode:query.tag_mode?.[0]||"and",title:query.title?.[0]||"",categories:[...(query.category||[])].filter(Boolean).sort(),inactive:query.include_inactive?.[0]||"0"});
   }
   function matchesSavedTask(){
-    if(smartMode())return state?.job?.collection_mode==="smart";
+    if(state?.job?.state==="paused" && state.job.collection_mode!==ui("collector-mode").value)return false;
+    if(smartMode()){
+      const saved=state?.job?.selection?.smart;
+      return !!saved && Object.entries(smart.values()).every(([key,value])=>saved[key]===value);
+    }
     if(libraryMode())return state?.job?.collection_mode==="rating_full";
     if(recentMode())return state?.job?.collection_mode==="recent"&&Number(state.job.query.recent_days[0])===recentDays();
     if(["library","recent"].includes(state?.job?.query?.scope?.[0]))return false;
@@ -227,6 +231,7 @@
       ui("collector-confirm").textContent=data.pending?"确认智能采集":"无需采集";
       if(!data.pending)ui("estimate-basis").textContent=data.deferred?"今日采样预算已用完，不会发送请求。":"没有符合条件的作品，不会发送请求。";
     }
+    if(data.estimate_only)ui("collector-confirm").textContent="仅供预估，请先继续或结束原任务";
     ui("collector-estimate").scrollIntoView({block:"nearest",behavior:"smooth"});
   }
   function updateControls(){
@@ -318,7 +323,8 @@
     if(fullLibrary&&operation==="start")ui("collector-start").textContent="开始评分全库采集";
     if(intelligent&&operation==="start")ui("collector-start").textContent="预估智能采集";
     if(recent&&operation==="start")ui("collector-start").textContent="预估近期刷新";
-    ui("collector-start").disabled=busy||settingsDirty||!state?.configured||!hasScope||(!continuing&&["paused","running","preparing","awaiting_next"].includes(job?.state));
+    if(!continuing&&job?.state==="paused")ui("collector-start").textContent="预估新任务";
+    ui("collector-start").disabled=busy||settingsDirty||!state?.configured||!hasScope||(!continuing&&["running","preparing","awaiting_next"].includes(job?.state));
     ui("collector-pause").disabled=actionBusy||job?.state!=="running";
     ui("collector-resume").disabled=busy||settingsDirty||!state?.configured||job?.state!=="paused";
     ui("collector-retry").disabled=busy||settingsDirty||!state?.configured||!job?.failed||!["paused","awaiting_next","completed_with_errors"].includes(job?.state);
@@ -334,7 +340,7 @@
     ui("collector-refresh-results").disabled=actionBusy||!hasSearch;
     if(preview&&(settingsDirty||preview.expires_at<=Date.now()/1000||(preview.operation==="start"&&preview.scopeKey!==scopeKey())))invalidatePreview();
     const needsVerification=Boolean(preview?.pending&&!state?.verified);
-    ui("collector-confirm").disabled=busy||!preview||Boolean(preview?.smart&&!preview.pending&&preview.operation==="start")||settingsDirty||needsVerification||Boolean(preview?.pending&&cooling);
+    ui("collector-confirm").disabled=busy||!preview||preview.estimate_only||Boolean(preview?.smart&&!preview.pending&&preview.operation==="start")||settingsDirty||needsVerification||Boolean(preview?.pending&&cooling);
     ui("estimate-verification").hidden=!needsVerification&&!cooling;
     ui("estimate-verification").textContent=needsVerification?`请先点击“${ui("collector-verify").textContent}”，验证成功后重新预估，再确认采集。`:cooling?"源站冷却时间尚未结束，可先查看预估。":"";
     if(fullLibrary){

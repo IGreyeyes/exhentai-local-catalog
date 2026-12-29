@@ -65,6 +65,8 @@ def prepare_tables(db):
         CREATE TABLE IF NOT EXISTS nh_tags(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS nh_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS nh_smart_queue(position INTEGER PRIMARY KEY, id INTEGER UNIQUE);
+        CREATE TABLE IF NOT EXISTS nh_waiting_items(ticket TEXT, position INTEGER, id INTEGER,
+            PRIMARY KEY(ticket,position)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS nh_issues(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, stamp INTEGER NOT NULL);
         CREATE TRIGGER IF NOT EXISTS clear_nh_issue AFTER UPDATE OF checked_at ON nh_details
             WHEN NEW.checked_at IS NOT NULL AND NEW.checked_at IS NOT OLD.checked_at
@@ -294,7 +296,7 @@ class NHIndex:
                 self.info = metadata(self.path)
                 with closing(sqlite3.connect(self.path)) as db:
                     if db.execute("""SELECT count(*) FROM sqlite_master
-                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes','nh_tag_queue')""").fetchone()[0] < 4:
+                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes','nh_tag_queue','nh_waiting_items')""").fetchone()[0] < 5:
                         prepare_tables(db)
                         title_indexes(db)
                         db.commit()
@@ -405,10 +407,27 @@ class NHIndex:
     def _repair_dates(self):
         # Do not replace the catalog, change its source revision, or touch the collector cursor.
         with closing(sqlite3.connect(self.path)) as db:
-            gaps = dict(db.execute("""SELECT coalesce(w.month,''),count(*) FROM works w
-                LEFT JOIN nh_details d ON d.id=w.id WHERE d.uploaded IS NULL
-                AND d.status IS NOT 'unavailable' GROUP BY 1"""))
+            # Track exact missing IDs. Equal counts need not mean the same works.
+            db.execute("""CREATE TEMP TABLE gaps AS SELECT w.id,coalesce(w.month,'') AS month
+                FROM works w LEFT JOIN nh_details d ON d.id=w.id WHERE d.uploaded IS NULL
+                AND d.status IS NOT 'unavailable'""")
+            db.execute("CREATE UNIQUE INDEX gaps_id ON gaps(id)")
+            gaps = dict(db.execute("SELECT month,count(*) FROM gaps GROUP BY month"))
             remaining = sum(gaps.values())
+            with db:
+                db.execute("""CREATE TABLE IF NOT EXISTS nh_date_repair(
+                    month TEXT PRIMARY KEY, source TEXT NOT NULL)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS nh_date_gaps(
+                    id INTEGER PRIMARY KEY, month TEXT NOT NULL)""")
+                new = {r[0] for r in db.execute("""SELECT DISTINCT g.month FROM gaps g
+                    LEFT JOIN nh_date_gaps d ON d.id=g.id WHERE g.month IS NOT d.month""")}
+                if "" in new:
+                    db.execute("DELETE FROM nh_date_repair")
+                else:
+                    db.executemany("DELETE FROM nh_date_repair WHERE month=?", ((m,) for m in new))
+                db.execute("DELETE FROM nh_date_gaps WHERE id NOT IN (SELECT id FROM gaps)")
+                db.execute("""INSERT OR REPLACE INTO nh_date_gaps SELECT g.* FROM gaps g
+                    LEFT JOIN nh_date_gaps d ON d.id=g.id WHERE g.month IS NOT d.month""")
             self._progress("正在读取 GitHub 月份清单…", remaining_dates=remaining)
             if not remaining:
                 return "有效作品的上传时间均已齐全，无需下载。"
@@ -416,14 +435,14 @@ class NHIndex:
             # API-only and subscription records may have no month. Search all files in that case.
             if "" not in gaps:
                 months = {m: sha for m, sha in months.items() if m in gaps}
-            db.execute("""CREATE TABLE IF NOT EXISTS nh_date_repair(
-                month TEXT PRIMARY KEY, source TEXT NOT NULL)""")
             saved = dict(db.execute("SELECT month,source FROM nh_date_repair"))
-            repaired = 0
+            repaired = skipped = 0
             for step, (month, blob) in enumerate(months.items(), 1):
                 self._progress(f"正在按编号回填 {month}，已补 {repaired:,} 部…",
                                months=len(months), done=step-1)
                 if saved.get(month) == (blob or revision):
+                    skipped += 1
+                    self._progress(f"{month} 文件和缺口均无新增，已跳过下载。", done=step)
                     continue
                 data, _ = self._month(revision, month, blob)
                 dates = []
@@ -440,6 +459,8 @@ class NHIndex:
                         LEFT JOIN nh_details d ON d.id=w.id
                         WHERE w.id=? AND d.uploaded IS NULL AND d.status IS NOT 'unavailable'
                         ON CONFLICT(id) DO UPDATE SET uploaded=excluded.uploaded""", dates).rowcount
+                    if changed:
+                        db.executemany("DELETE FROM nh_date_gaps WHERE id=?", ((nid,) for _, nid in dates))
                     db.execute("INSERT OR REPLACE INTO nh_date_repair VALUES(?,?)", (month, blob or revision))
                     self._check()
                 repaired += changed
@@ -449,10 +470,10 @@ class NHIndex:
                 if not remaining:
                     break
             with db:
-                db.execute("DELETE FROM nh_date_repair")
                 if not remaining and db.execute("PRAGMA user_version").fetchone()[0] == 2:
                     db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             return (f"已按编号回填 {repaired:,} 部，保留已有日期。"
+                    + (f"跳过 {skipped} 个已核验月份。" if skipped else "")
                     + (f"仍缺 {remaining:,} 部，可用「智能补缺与采样」预估逐部补查。" if remaining
                        else "有效作品的上传时间均已齐全。"))
 
@@ -468,7 +489,7 @@ class NHIndex:
                 with db:
                     for table in ("works", "imports", "info", "nh_details", "nh_tags", "nh_state",
                                   "nh_covers", "favorite_history", "nh_dirty", "feed_pairs", "feed_only",
-                                  "nh_smart_queue", "nh_issues", "nh_tag_queue", "nh_tag_pending"):
+                                  "nh_smart_queue", "nh_waiting_items", "nh_issues", "nh_tag_queue", "nh_tag_pending"):
                         db.execute("DELETE FROM " + table)
                     db.execute(f"PRAGMA user_version={ARCHIVE_VERSION}")
             cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
@@ -523,6 +544,14 @@ class NHIndex:
                         db.execute("INSERT INTO nh_tag_pending SELECT * FROM old.nh_tag_pending WHERE id IN (SELECT id FROM works)")
                         db.execute("INSERT INTO nh_tag_queue SELECT * FROM old.nh_tag_queue WHERE tag_id IN (SELECT tag_id FROM nh_tag_pending)")
                     db.execute("INSERT INTO nh_state SELECT * FROM old.nh_state")
+                    if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_date_gaps'").fetchone():
+                        db.execute("CREATE TABLE IF NOT EXISTS nh_date_gaps(id INTEGER PRIMARY KEY, month TEXT NOT NULL)")
+                        db.execute("CREATE TABLE IF NOT EXISTS nh_date_repair(month TEXT PRIMARY KEY, source TEXT NOT NULL)")
+                        for table in ("nh_date_gaps","nh_date_repair"):
+                            db.execute("DELETE FROM " + table)
+                            db.execute(f"INSERT INTO {table} SELECT * FROM old.{table}")
+                    if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_waiting_items'").fetchone():
+                        db.execute("INSERT INTO nh_waiting_items SELECT * FROM old.nh_waiting_items")
                     if db.execute("SELECT 1 FROM old.sqlite_master WHERE name='nh_smart_queue'").fetchone():
                         db.execute("INSERT INTO nh_smart_queue SELECT * FROM old.nh_smart_queue")
                         db.execute("""INSERT INTO nh_issues SELECT * FROM old.nh_issues

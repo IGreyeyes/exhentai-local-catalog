@@ -196,5 +196,13 @@
 #sync-action, #cloud-sync-message, #sync-step { overflow-wrap:anywhere }
 #publish-key, #sync-notice { overflow-wrap:anywhere }
 #sync-action:empty, #publish-preview:empty { display:none }
-#publish-options input { max-width:100% }
+#publish-options input, .once-plan input { max-width:100% }
+.once-plan { margin-top:16px; padding-top:12px; border-top:1px solid var(--edge) }
+.once-plan label { min-width:0 }
+.once-plan input { color:var(--ink); border:1px solid var(--edge); border-radius:5px; padding:7px; background:var(--paper) }
+#once-result:empty { display:none }
+#publish-runs { max-height:22rem; overflow:auto; font-variant-numeric:tabular-nums }
+#publish-runs details { border-bottom:1px solid var(--edge); padding:9px 0; font-size:13px; line-height:1.7 }
+#publish-runs summary { cursor:pointer; overflow-wrap:anywhere }
+#publish-runs .failed { color:var(--danger,#be4351) }
 #sync-error { color:var(--danger,#be4351) }

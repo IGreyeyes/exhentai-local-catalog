@@ -1008,6 +1008,7 @@ class Server(ThreadingHTTPServer):
         self.network = NetworkSettings(project_root)
         self.nh_index = nh_catalog.NHIndex(project_root / "data", self.network)
         self.nh_collector = NHCollector(self.nh_index)
+        self.nh_collector.reset_access()
         self.cross = catalog.cross = CrossIndex(catalog, self.nh_index)
         self.nh_covers = CoverCache(project_root/"data"/"nh-covers",project_root/"data"/"nh-covers.sqlite3",
                                     downloader=lambda url: download_public_cover(url, network=self.network),
@@ -1148,8 +1149,7 @@ class Server(ThreadingHTTPServer):
                         with self.nh_index.lock:
                             self.nh_index.refresh()
                             self.nh_index.state.update(phase="idle", message="", done=0, months=0)
-                            self.nh_collector.api_key = ""
-                            self.nh_collector.verification = {}
+                            self.nh_collector.reset_access()
                             self.cross.reload(self.catalog)
 
     def reload_catalog(self):
@@ -1649,8 +1649,15 @@ class Handler(BaseHTTPRequestHandler):
                         result = collector.configure(payload)
                     elif action == "preview" and set(payload) <= {"criteria","direct"} and "criteria" in payload:
                         result = collector.preview(payload["criteria"], payload.get("direct",False))
-                    elif action == "confirm" and set(payload) <= {"preview_id","repeat"} and "preview_id" in payload:
-                        result = collector.confirm(payload["preview_id"], payload.get("repeat",False))
+                    elif action == "confirm" and set(payload) <= {"preview_id","repeat","enqueue","priority"} and "preview_id" in payload:
+                        if type(payload.get("enqueue",False)) is not bool:
+                            raise ValueError("请明确是否加入队列。")
+                        result = collector.confirm(payload["preview_id"], payload.get("repeat",False),
+                                                   enqueue=payload.get("enqueue",False),rank=payload.get("priority"))
+                    elif action == "enqueue" and "kind" in payload and set(payload) <= {"kind","days","priority"}:
+                        result = collector.enqueue(payload["kind"],days=payload.get("days"),rank=payload.get("priority"))
+                    elif action == "queue" and set(payload) == {"ticket","priority"}:
+                        result = collector.edit_queue(payload["ticket"],payload["priority"])
                     elif action == "schedule" and set(payload) == {"enabled"}:
                         result = collector.schedule(payload["enabled"])
                     elif action == "windows" and set(payload) == {"daily", "weekly"}:
@@ -1734,7 +1741,7 @@ class Handler(BaseHTTPRequestHandler):
                     collector.verification_issues.clear()
                     self.server.cover_cache.retry_failed(throttle=False)
                     self.server.nh_covers.retry_failed(throttle=False)
-                    self.server.nh_collector.verification = {}
+                    self.server.nh_collector.reset_access(clear_key=False)
             elif self.path == "/api/network/test":
                 if set(payload) not in ({"settings", "target"}, {"settings", "target", "cover_url"}) or "cover_url" in payload and payload["target"] != "cover":
                     raise ValueError("连接测试参数不正确。")
@@ -1763,7 +1770,7 @@ class Handler(BaseHTTPRequestHandler):
                 action = self.path.removeprefix("/api/cloud-sync/")
                 if action == "settings":
                     result = self.server.cloud_sync.configure(payload)
-                elif action in ("now", "check", "cancel", "pause") and not payload:
+                elif action in ("now", "check", "cancel", "pause", "resume_later") and not payload:
                     result = self.server.cloud_sync.trigger(action)
                 else:
                     raise ValueError("在线同步操作不正确。")
@@ -1772,6 +1779,8 @@ class Handler(BaseHTTPRequestHandler):
                 publisher = self.server.publisher
                 if action == "settings":
                     result = publisher.configure(payload)
+                elif action == "schedule" and set(payload) == {"when"}:
+                    result = publisher.schedule_once(payload["when"])
                 elif action in ("publish", "preview") and not payload:
                     result = publisher.start(action)
                 elif action == "rollback" and set(payload) == {"version"}:

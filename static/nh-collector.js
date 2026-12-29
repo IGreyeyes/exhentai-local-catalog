@@ -39,7 +39,7 @@
     $("sample-repeat").hidden=!sample;
     $("smart-repeat").checked=false;
     $("smart-preview").hidden=false;
-    note("task-note",plan.pending?"预估完成，确认后开始。":plan.deferred?"今日采样预算已用完。":"没有符合条件的作品，无需请求。","ok");
+    note("task-note",plan.pending?(mayQueue(state)?"预估完成，确认后加入队列。":"预估完成，确认后开始。"):plan.deferred?"今日采样预算已用完。":"没有符合条件的作品，无需请求。","ok");
   }
   const windowName = days => "刷新近 " + days + " 天";
   function note(id, message="", tone="") {
@@ -53,6 +53,43 @@
       el.value = Math.min(max, value);
     } else el.removeAttribute("value");
   }
+  const ranks=["高","普通","低","后台"];
+  const mayQueue=s=>s.busy||["paused","failed"].includes(s.job?.phase);
+  const rank=()=>$("priority").value===""?null:Number($("priority").value);
+  function renderQueue(s) {
+    const waiting=s.queue||[], list=$("queue-list");
+    $("queue-count").textContent=fmt(waiting.length)+" 项等待";
+    $("budget-hint").textContent="日期补缺今日已用 "+fmt(s.date_used)+" 次"+(s.date_budget?"，上限 "+fmt(s.date_budget)+" 次":"")+
+      "。补齐上传时间和智能补日期共用上限，含重试，按服务所在地零点重置。0 表示不限。";
+    $("queue-state").textContent=s.verify_queue?"请先验证访问，再手动继续队列。":
+      !s.busy&&(s.job?.deferred||waiting.some(j=>j.deferred))&&s.queue_armed?"日期补缺额度次日恢复后自动继续。":
+      s.busy?"当前为"+ranks[s.job.priority]+"优先级，完成后自动衔接。":
+      waiting.length?"队列已暂停，点击「继续采集」后按优先级执行。":"暂无排队任务。";
+    $("last-finished").textContent=s.last_finished?"上次完成 · "+stamp(s.last_finished.at)+"　"+s.last_finished.message:"";
+    const key=JSON.stringify([waiting,pending,s.catalog.busy,s.verifying,s.catalog.syncing]);
+    if(list.dataset.key===key)return;
+    list.dataset.key=key;
+    list.replaceChildren();
+    for(const task of waiting){
+      const row=document.createElement("div"), title=document.createElement("span");
+      const select=document.createElement("select"), remove=document.createElement("button");
+      row.className="n-waiting-row";
+      title.textContent=task.label+(task.deferred?" · 等待次日额度":task.completed?" · 已保存 "+fmt(task.completed)+" 步":" · 等待中");
+      ranks.forEach((name,i)=>select.add(new Option(name,i)));
+      select.value=task.priority;
+      select.setAttribute("aria-label",task.label+"优先级");
+      select.onchange=()=>send("queue-note","正在保存优先级…",{action:"queue",ticket:task.ticket,priority:Number(select.value)});
+      remove.textContent="移除";
+      remove.className="button secondary";
+      remove.setAttribute("aria-label","移除"+task.label);
+      remove.onclick=()=>{
+        if(!confirm("移除「"+task.label+"」并放弃该断点？已入库的数据会保留。"))return note("queue-note","已取消移除，队列保持不变。");
+        send("queue-note","正在移除排队任务…",{action:"queue",ticket:task.ticket,priority:null});
+      };
+      remove.disabled=select.disabled=pending||s.catalog.busy||s.verifying||s.catalog.syncing;
+      row.append(title,select,remove);list.append(row);
+    }
+  }
   function showHint() {
     if (!state) return;
     const kind = $("kind").value;
@@ -60,13 +97,16 @@
     const custom = kind === "recent";
     const intelligent = kind==="smart";
     smart.show(intelligent, pending||$("kind").disabled);
-    $("start-label").textContent=intelligent?"预估请求量":"开始采集";
+    $("start-label").textContent=intelligent?"预估请求量":mayQueue(state)?"加入队列":"开始采集";
+    $("priority-field").hidden=!mayQueue(state);
+    $("priority").disabled=pending;
+    $("sample-repeat").hidden=mayQueue(state)||preview?.criteria.target!=="sample";
     const days = $("recent-days");
     $("recent-range").hidden = !custom;
     days.disabled = !custom || $("kind").disabled;
     const valid = !custom || days.validity.valid;
     const hints = {
-      smart:state.scheduled?"请先关闭定时采集，再预估新任务。":"预估只检查本地。列表和逐部补查均可用时，自动选择预计请求较少的方式。",
+      smart:state.busy?"请先暂停队列再预估，当前断点会保留。":state.scheduled?"请先关闭定时采集，再预估新任务。":"预估只检查本地。列表和逐部补查均可用时，自动选择预计请求较少的方式。",
       incremental:"从最新一页往前检查，连续两页没有新作品后停止。同步保存本次读到的收藏数。",
       history:"每页最多 100 部，先保存作品和收藏数，待补标签跨页合并。全量任务可能耗时较长，可随时暂停。",
       tags:"只查询排队的标签名称，每批最多 100 个编号。沿用请求间隔，不重复读取作品列表。",
@@ -79,14 +119,14 @@
     $("kind-hint").textContent = !total && kind !== "history"
       ? "首次使用请先导入历史目录，也可选择「历史补全」从头建库。" : hints[kind];
     $("kind-hint").dataset.tone = valid ? "" : "error";
-    $("start").disabled = !valid || pending || state.busy || state.catalog.busy || state.verifying || state.catalog.syncing || !!state.error ||
+    $("start").disabled = !valid || pending || state.job?.phase==="pausing" || (state.busy && intelligent) || state.catalog.busy || state.verifying || state.catalog.syncing || !!state.error ||
       (intelligent && state.scheduled) || !!state.sample_timer ||
       (!total && kind !== "history") || (kind === "dates" && !state.catalog.missing_dates) ||
       (kind === "tags" && !state.catalog.queued_tags);
     $("smart-confirm").disabled=$("start").disabled||!preview||(!preview.pending&&!$("smart-repeat").checked);
     $("smart-repeat").disabled=$("smart-cancel").disabled=pending;
     $("smart-confirm").textContent=preview&&!preview.pending?
-      (preview.criteria.target==="sample"?"确认开启每日采样":"无需采集"):"确认开始采集";
+      (preview.criteria.target==="sample"?"确认开启每日采样":"无需采集"):mayQueue(state)?"确认加入队列":"确认开始采集";
   }
   function archive(c) {
     const summary = c.last ? "历史文件至 " + c.last : "尚未导入历史目录";
@@ -123,8 +163,9 @@
     $("phase").textContent = waiting ? (job.phase === "pausing" ? "等待保存状态" : "等待资料库")
       : job ? phases[job.phase] : "未开始";
     $("phase").dataset.phase = phase;
-    $("new-task").hidden = s.busy || paused;
-    $("kind").disabled = pending || s.busy || s.catalog.busy;
+    $("new-task").hidden = !mayQueue(s)&&s.queue.some(j=>!j.deferred);
+    $("kind").disabled = pending || s.catalog.busy;
+    renderQueue(s);
     showHint();
     $("job").hidden = !job;
     const queued = s.catalog.queued_tags || 0;
@@ -171,18 +212,23 @@
     const msg = $("job-message");
     if (msg.textContent !== job.message + suffix) msg.textContent = job.message + suffix;
     msg.dataset.phase = job.checkpoint_unsaved ? "failed" : phase;
+    if(job.deferred&&!s.queue_armed) msg.textContent="今日日期补缺请求已达上限。队列已暂停，额度恢复后请手动继续。";
+    if(!s.busy&&$("task-note").textContent==="已请求暂停，正在保存当前断点…")
+      note("task-note",job.checkpoint_unsaved?"已停止请求，本次断点未能保存。":paused?"已暂停，断点已保存。":"任务已经结束，请核对进度。",job.checkpoint_unsaved?"error":"ok");
     if (job.phase === "failed" && !job.checkpoint_unsaved) {
       note("db-recovery", job.final_tags ? "断点已保存，继续时只补排队标签。" : dates ? "断点已保存，可继续原任务。" :
         "断点已保存，下次从第 " + fmt(job.next_page) + " 页继续。");
     } else {
       note("db-recovery", job.recovery, "ok");
     }
-    $("pause").hidden = !s.busy;
+    $("pause").hidden = !s.busy&&!(s.queue_armed&&(s.job?.deferred||s.queue.some(j=>j.deferred)));
     $("pause").disabled = pending || job.phase === "pausing";
     if (!paused) $("end-confirm").hidden = true;
-    $("resume").hidden = $("end").hidden = !paused || !$("end-confirm").hidden;
+    $("end").hidden = !paused || !$("end-confirm").hidden;
+    $("resume").hidden = (!paused && (s.busy || !s.queue.length)) || !$("end-confirm").hidden;
     $("end-yes").disabled = $("end-no").disabled = pending;
-    $("resume").disabled = $("end").disabled = pending || s.catalog.busy;
+    $("end").disabled = pending || s.catalog.busy;
+    $("resume").disabled = $("end").disabled || s.verify_queue || ((job.deferred||!paused)&&!s.queue.some(j=>!j.deferred));
   }
   function render(s) {
     state = s;
@@ -193,7 +239,7 @@
     $("schedule").setAttribute("aria-pressed", String(s.scheduled));
     $("schedule").textContent = s.sample_timer ? "关闭每日采样" : s.scheduled ? "关闭定时采集" : "开启定时采集";
     $("windows").hidden=!!s.sample_timer;
-    $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || !s.catalog.total || s.catalog.busy || s.busy ||
+    $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || !s.catalog.total || s.catalog.busy || s.busy || s.queue.length ||
       ["paused","failed"].includes(s.job?.phase) || !!s.error));
     if (!windowsDirty) {
       $("daily-days").value = s.windows.week;
@@ -212,6 +258,7 @@
     if (!dirty) {
       $("interval").value = s.interval;
       $("batch").value = s.batch;
+      $("date-budget").value = s.date_budget;
     }
     $("options").disabled = pending || s.busy || s.catalog.busy || !!s.error || s.verifying || s.catalog.syncing;
     if (s.verification?.message && !$("verify-note").textContent) {
@@ -277,7 +324,7 @@
   }
   async function send(area, working, data, url=endpoint) {
     if (pending) return;
-    if (dirty && (["start","resume","verify","preview","confirm"].includes(data.action) || data.enabled)) {
+    if (dirty && (["start","resume","verify","preview","confirm","enqueue"].includes(data.action) || data.enabled)) {
       note(area,"访问设置有改动，请先保存设置。","unknown");
       return;
     }
@@ -308,6 +355,10 @@
           render(state);
           later();
           return;
+        } else if(data.action==="queue"){
+          note(area,data.priority===null?"已移除任务，其他断点保留。":"已将任务调整为"+ranks[data.priority]+"优先级。","ok");
+        } else if(data.action==="enqueue"||data.enqueue){
+          note(area,"已加入队列。"+(result.busy?"当前进度保存后按优先级执行。":"继续采集后按优先级执行。"),"ok");
         } else if(data.action==="confirm"){
           note(area,"智能采集任务已确认。","ok");
           if(result.sample_timer)note("schedule-note","已开启每日采样。","ok");
@@ -327,7 +378,10 @@
         } else if (data.action === "schedule") {
           note(area,result.scheduled ? "定时采集已开启。" : "已关闭定时采集。"+(result.busy?"当前任务仍将继续。":""),"ok");
           previousSchedule = result.scheduled;
-        } else note(area);
+        } else if(data.action==="pause") note(area,result.busy?"已请求暂停，正在保存当前断点…":"已暂停队列，不会自动续采。",result.busy?"":"ok");
+        else if(data.action==="end") note(area,"已结束当前任务。已入库数据和其余排队任务已保留。","ok");
+        else if(data.action==="resume"||data.action==="start") note(area,"采集任务已启动。","ok");
+        else note(area);
         refresh(result);
       } else {
         archiveResult = null;
@@ -346,7 +400,8 @@
   $("smart-cancel").onclick=()=>discardPreview("已取消采集，未向源站发送请求。");
   $("smart-confirm").onclick=()=>{
     if(preview)send("task-note","正在确认并保存智能采集队列…",
-      {action:"confirm",preview_id:preview.preview_id,repeat:$("smart-repeat").checked});
+      {action:"confirm",preview_id:preview.preview_id,repeat:!mayQueue(state)&&$("smart-repeat").checked,
+       enqueue:mayQueue(state),priority:rank()});
   };
   $("recent-days").oninput = showHint;
   $("start").onclick = () => {
@@ -357,6 +412,7 @@
       return;
     }
     if (data.kind === "recent") data.days = $("recent-days").valueAsNumber;
+    if(mayQueue(state))return send("task-note","正在保存排队任务…",{...data,action:"enqueue",priority:rank()});
     send("task-note","正在启动采集…",data);
   };
   $("windows").oninput = () => {
@@ -392,7 +448,7 @@
   function save(clear) {
     if (!$("settings").reportValidity()) return;
     send("settings-note","正在保存访问设置…",{action:"configure",interval:$("interval").valueAsNumber,
-      batch:$("batch").valueAsNumber, key:clear?"":$("key").value.trim(), clear_key:clear});
+      batch:$("batch").valueAsNumber, date_budget:$("date-budget").valueAsNumber, key:clear?"":$("key").value.trim(), clear_key:clear});
   }
   $("settings").onsubmit = e => { e.preventDefault(); save(false); };
   $("verify-access").onclick = () => send("verify-note","正在验证作品列表权限…",{action:"verify"});

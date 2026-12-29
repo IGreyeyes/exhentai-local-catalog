@@ -661,6 +661,168 @@ class CollectorTests(unittest.TestCase):
             self.assertIsNone(other.thread)
         self.collector.schedule(False)
 
+    def test_history_yields_after_committed_page_then_continues_and_uses_same_limiter(self):
+        self.archive()
+        c = self.collector
+        calls = []
+        def fetch(path,*args):
+            kind = c.job["kind"]
+            page_number = int(parse_qs(urlsplit(path).query)["page"][0])
+            calls.append((kind,page_number))
+            if len(calls)==1:
+                state = c.enqueue("incremental")
+                self.assertEqual(state["queue"][0]["priority"],0)
+                self.assertRaises(ValueError,c.enqueue,"incremental")
+                self.assertRaises(ValueError,c.enqueue,"history")
+                return page(row(90,tag_ids=[]),pages=2)
+            if kind=="incremental":
+                with closing(sqlite3.connect(self.index.path)) as db:
+                    queued = json.loads(db.execute("SELECT value FROM nh_state WHERE key='queue'").fetchone()[0])
+                    self.assertEqual((queued[0]["kind"], queued[0]["next_page"]),("history",2))
+                    self.assertEqual(db.execute("SELECT favorites FROM nh_details WHERE id=90").fetchone()[0],0)
+                return page(row(91,tag_ids=[]))
+            return page(row(89,tag_ids=[]),pages=2)
+        state = self.collect("history",fetch=fetch)
+        self.assertEqual(calls,[("history",1),("incremental",1),("history",2)])
+        self.assertEqual(state["job"]["completed"],2)
+        self.assertEqual(state["job"]["requests"],2)
+        self.assertEqual(state["queue"],[])
+        self.assertIn("incremental",state["last"])
+        self.assertGreaterEqual(self.fake_wait.call_count,2)
+
+    def test_pause_preview_freeze_priority_remove_and_reverify_after_restart(self):
+        self.archive()
+        c = self.collector
+        def stop(*args):
+            c.pause()
+            return source(*args)
+        self.collect("history",stop,expect="paused")
+        plan = c.preview({"target":"metadata"},direct=True)
+        result = c.confirm(plan["preview_id"], enqueue=True, rank=0)
+        self.assertEqual(result["job"]["kind"], "history")
+        self.assertEqual(result["queue"][0]["kind"], "smart")
+        self.assertEqual(self.query("SELECT count(*) FROM nh_waiting_items"),[(3,)])
+        state = c.enqueue("recent", days=10)
+        ticket = state["queue"][1]["ticket"]
+        self.assertEqual(c.edit_queue(ticket, 3)["queue"][1]["priority"],3)
+        c.edit_queue(ticket,None)
+        self.assertRaises(ValueError,c.edit_queue,ticket,1)
+        other = NHCollector(nh.NHIndex(self.data,None))
+        self.addCleanup(other.index.close)
+        self.addCleanup(other.close)
+        with patch.object(nh_api,"fetch",side_effect=source) as request, patch.object(other.cancel,"wait",return_value=False):
+            other.tick()
+            with self.assertRaisesRegex(ValueError,"验证"):
+                other.start()
+            self.assertFalse(request.called)
+            other.verify()
+            other.start()
+            other.thread.join(6)
+            self.assertEqual(other.status()["job"]["phase"],"completed")
+            self.assertTrue(request.call_args_list[1].args[0].startswith("galleries/"))
+            self.assertEqual(other.status()["job"]["kind"],"history")
+            self.assertEqual(other.status()["queue"],[])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_waiting_items"),[(0,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_smart_queue"),[(0,)])
+
+    def test_daily_date_budget_counts_retries_yields_and_resumes_next_day(self):
+        self.archive()
+        self.collect()
+        c = self.collector
+        c.configure(dict(interval=2, batch=20, date_budget=2))
+        calls=[]
+        def fetch(path,*args):
+            calls.append((c.job["kind"],path))
+            if len(calls)==1:
+                c.enqueue("incremental",rank=3)
+                raise TimeoutError()
+            return source(path,*args)
+        with patch("collection_policy.today",return_value=20260101):
+            state = self.collect("dates",fetch=fetch)
+            self.assertEqual(state["job"]["kind"],"incremental")
+            self.assertEqual(state["date_used"],2)
+            self.assertTrue(state["queue"][0]["deferred"])
+            self.assertTrue(state["queue_armed"])
+            self.index.refresh()
+            self.assertTrue(c.status()["queue_armed"])
+            self.assertFalse(c.status()["verify_queue"])
+            c.tick()
+            self.assertEqual([k for k,_ in calls if k=="dates"],["dates","dates"])
+            self.assertEqual(calls[0][1],calls[1][1])
+        with patch("collection_policy.today",return_value=20260102), patch.object(nh_api,"fetch",side_effect=fetch):
+            c.tick()
+            c.thread.join(5)
+            self.assertEqual(c.status()["date_used"],2)
+            self.assertEqual(c.status()["job"]["phase"],"completed")
+            self.assertEqual(c.status()["queue"],[])
+            self.assertEqual(c.status()["catalog"]["missing_dates"],0)
+            self.assertFalse(c.status()["queue_armed"])
+
+    def test_daily_smart_metadata_budget_does_not_lose_frozen_items(self):
+        self.archive()
+        c = self.collector
+        c.configure(dict(interval=1,batch=5,date_budget=1))
+        with patch.object(nh_api,"fetch",side_effect=source) as fetch:
+            plan = c.preview({"target":"metadata"})
+            c.confirm(plan["preview_id"])
+            c.thread.join(6)
+            self.assertEqual(c.status()["job"]["phase"],"paused")
+            self.assertTrue(c.status()["job"]["deferred"])
+            self.assertEqual(self.query("SELECT count(*) FROM nh_smart_queue"),[(2,)])
+            self.assertEqual(fetch.call_count,1)
+            c.pause()
+            with patch("collection_policy.today",return_value=21000102):
+                c.tick()
+                self.assertEqual(fetch.call_count,1)
+            c.configure(dict(interval=1,batch=5,date_budget=3))
+            c.start()
+            c.thread.join(5)
+        self.assertEqual(c.status()["date_used"],3)
+        self.assertEqual(c.status()["job"]["phase"],"completed")
+
+    def test_smart_queue_can_yield_between_items_and_resume_without_duplicate_details(self):
+        self.archive()
+        c=self.collector
+        calls=[]
+        def fetch(path,*args):
+            calls.append((c.job["kind"],path))
+            if len(calls)==1:
+                c.enqueue("incremental")
+            if path.startswith("galleries?"):
+                self.assertEqual(self.query("SELECT count(*) FROM nh_waiting_items"),[(2,)])
+                return page(row(92,13,tag_ids=[]))
+            return source(path,*args)
+        with patch.object(nh_api,"fetch",side_effect=fetch):
+            plan=c.preview({"target":"metadata"},direct=True)
+            c.confirm(plan["preview_id"])
+            c.thread.join(5)
+        self.assertEqual([k for k,p in calls],["smart","incremental","smart","smart"])
+        self.assertEqual(len(set(p for k,p in calls)),4)
+        self.assertEqual(c.status()["job"]["phase"],"completed")
+        self.assertEqual(self.query("SELECT count(*) FROM nh_waiting_items"),[(0,)])
+        self.assertEqual(self.query("SELECT count(*) FROM nh_smart_queue"),[(0,)])
+
+    def test_priority_handoff_does_not_run_following_jobs_after_source_refusal(self):
+        self.archive()
+        c=self.collector
+        calls=[]
+        def fetch(path,*args):
+            calls.append(c.job["kind"])
+            if len(calls)==1:
+                c.enqueue("incremental")
+                return page(row(90,tag_ids=[]),pages=2)
+            raise HTTPError(path,403,"mock",{},None)
+        state=self.collect("history",fetch=fetch,expect="failed")
+        self.assertEqual(calls,["history","incremental"])
+        self.assertFalse(state["queue_armed"])
+        self.assertEqual(state["queue"][0]["next_page"],2)
+        c.tick()
+        self.assertFalse(c.status()["busy"])
+        c.end()
+        final=self.collect(None,fetch=lambda *_:page(row(89,tag_ids=[]),pages=2))
+        self.assertEqual(final["job"]["kind"],"history")
+        self.assertEqual(final["job"]["completed"],2)
+
     def test_interrupted_running_state_is_never_resumed_implicitly(self):
         self.collect("history")
         with closing(sqlite3.connect(self.index.path)) as db, db:
@@ -754,6 +916,23 @@ class IntegrationTests(unittest.TestCase):
                                "Content-Type": "application/json", "Origin": self.url})
         with urlopen(req, timeout=8) as r:
             return json.load(r)
+
+    def test_restart_requires_verification_even_for_single_legacy_checkpoint(self):
+        c=self.server.nh_collector
+        c.configure(dict(interval=1,batch=25))
+        c._persist(job=dict(new_job("history",1,0,False),phase="paused"))
+        self.server.nh_index.refresh()
+        c.reset_access()
+        self.assertTrue(self.api()["verify_queue"])
+        with self.assertRaises(HTTPError) as caught:
+            self.api(data={"action":"resume"})
+        self.assertEqual(caught.exception.code,400)
+        caught.exception.close()
+        self.assertFalse(nh_api.fetch.called)
+        self.assertTrue(self.api(data={"action":"verify"})["verification"]["ok"])
+        self.api(data={"action":"resume"})
+        c.thread.join(5)
+        self.assertEqual(c.status()["job"]["phase"],"completed")
 
     def test_access_settings_storage_error_uses_safe_specific_message(self):
         error = sqlite3.OperationalError("private-storage-path")

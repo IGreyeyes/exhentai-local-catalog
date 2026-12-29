@@ -82,6 +82,9 @@
                   <label class="n-days" id="recent-range" hidden>近 <input id="recent-days" aria-label="手动刷新天数" type="number" min="1" max="3650" step="1" inputmode="numeric" value="14" required> 天</label>
                   <button class="button primary" id="start" disabled><span data-symbol="play"></span><span id="start-label">开始采集</span></button>
                 </div>
+                <label class="n-priority" id="priority-field" hidden>新任务优先级
+                  <select id="priority"><option value="">按任务类型</option><option value="0">高</option><option value="1">普通</option><option value="2">低</option><option value="3">后台</option></select>
+                </label>
                 <div class="smart-options" id="smart-options" hidden></div>
                 <p id="kind-hint" class="n-help"></p>
                 <div id="smart-preview" hidden>
@@ -115,6 +118,14 @@
                   </div>
                 </div>
               </div>
+              <section class="n-waiting" aria-labelledby="queue-title">
+                <div class="n-head"><h3 id="queue-title">任务队列</h3><small id="queue-count"></small></div>
+                <p class="n-help">增量、近期刷新、历史、日期与标签依次执行。高优先级任务在当前进度保存后先执行，同级按入队顺序。暂停和访问失败会停下整个队列。</p>
+                <p class="n-help" id="queue-state"></p>
+                <div id="queue-list"></div>
+                <p class="n-help" id="last-finished"></p>
+                <p class="n-note" id="queue-note" role="status"></p>
+              </section>
               <div class="n-queue">
                 <span id="tag-queue"></span>
                 <button class="button secondary" type="button" id="retry-tags" hidden>单独补标签</button>
@@ -181,9 +192,11 @@
                 <a href="/maintenance#network-section">网络代理</a>
               </div>
               <form id="settings" autocomplete="off">
+                <p class="n-help" id="budget-hint"></p>
                 <fieldset id="options" disabled>
                   <div class="n-fields">
                     <label>请求间隔（秒）<input type="number" id="interval" min="1" max="300" step="1" required></label>
+                    <label>日期补缺每日上限（次）<input type="number" id="date-budget" min="0" max="100000" step="1" required></label>
                     <label>定时补全每批（页）<input type="number" id="batch" min="1" max="1000" step="1" required></label>
                   </div>
                   <label for="key">N 站 API Key <span id="key-status"></span></label>

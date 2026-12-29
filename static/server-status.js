@@ -68,6 +68,8 @@
     const extra=[];
     if (site==="nh"&&!unknown) {
       extra.push("待补标签 "+num(s.queued_tags)+" 个","已采作品缺日期 "+num(s.missing_dates)+" 部");
+      if (s.waiting_jobs) extra.push(num(s.waiting_jobs)+" 项等待");
+      if (s.date_budget) extra.push("今日日期请求 "+num(s.date_used)+" / "+num(s.date_budget)+" 次");
       if (s.scheduled) extra.push("定时采集已开启");
       if (s.tag_warning) task.append(node("p",s.tag_warning,"m-sub","warning"));
     } else {
@@ -103,7 +105,8 @@
       return;
     }
     const rows=[["公共下载",p.enabled?"已开启":"已关闭"],["上次生成发布包",stamp(p.last)],
-      ["下次计划",p.automatic?stamp(p.next_at):"自动发布已关闭"],
+      ["下次每日发布",p.automatic?stamp(p.next_at):"自动发布已关闭"],
+      ["单次定时发布",p.once_at?stamp(p.once_at):"未预约"],
       ["待发布变更",p.pending?num(Object.values(p.pending).reduce((n,v)=>n+v,0))+" 条":"尚未统计"]];
     if (p.pending) {
       for (const [label,count] of Object.entries(p.pending)) if(count) rows.push([label,num(count)+" 条"]);
@@ -144,8 +147,8 @@
     $("policy-fields").disabled=saving;
     $("notify").disabled=!s.webhook_ready;
     note("settings-warning",s.warning);
-    note("notify-hint",s.webhook_ready?"服务端已配置 HTTPS 接收地址。仅发送站点、异常类别和时间。手动暂停和正常完成不发送。":
-      "未配置 HTTPS 接收地址。当前只在本页显示中断记录。可在服务端配置 EXCATALOG_ALERT_WEBHOOK 后重启。");
+    note("notify-hint",s.webhook_ready?"服务端已配置 HTTPS 接收地址。采集通知只发送站点、异常类别和时间。发布通知在「同步发布管理」单独开启。":
+      "未配置 HTTPS 接收地址。当前只在本页显示采集和发布通知。可在服务端配置 EXCATALOG_ALERT_WEBHOOK 后重启。");
   }
   async function request(url, data) {
     const options={cache:"no-store",signal:AbortSignal.timeout(12000)};

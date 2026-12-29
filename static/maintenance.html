@@ -58,15 +58,18 @@
               <progress id="sync-bar" aria-labelledby="sync-step"></progress>
               <p class="field-hint" id="cloud-sync-progress"></p>
             </div>
+            <p class="field-hint" id="sync-cache-info" hidden></p>
             <p class="maintenance-feedback" id="cloud-sync-message" role="status"></p>
             <p class="field-hint" id="sync-unsaved" role="status" hidden>同步设置尚未保存，保存后可检查更新或同步。</p>
             <div class="maintenance-actions">
               <button class="button secondary" id="sync-check">检查更新</button>
               <button class="button primary" id="cloud-sync-now">立即同步</button>
+              <button class="button secondary" id="sync-resume-later" hidden>额度恢复后续传本次</button>
               <button class="button secondary" id="sync-pause" hidden>暂停</button>
               <button class="button secondary" id="sync-cancel" hidden>取消同步</button>
             </div>
             <p class="field-hint" id="cloud-sync-last"></p>
+            <p class="field-hint" id="sync-summary-last" hidden></p>
             <div class="feed-parts" id="feed-parts"></div>
             <form id="sync-options" novalidate>
               <fieldset class="feed-select"><legend>订阅内容</legend>
@@ -84,6 +87,8 @@
               </div>
               <label class="checkbox"><input name="check" type="checkbox">启动时和日常自动检查更新</label>
               <label class="checkbox"><input name="automatic" type="checkbox">发现更新后自动下载并合并</label>
+              <label class="checkbox"><input name="resume_quota" type="checkbox">下载遇到限额时，按服务器通知的时间自动续传</label>
+              <p class="field-hint">仅对已开始的下载生效，重启后仍有效。暂停保留进度，取消会清除本次未合并的下载。核对清单后自动清理超过 7 天且已不在清单中的断点。</p>
               <label class="checkbox"><input name="failures" type="checkbox">同步本地缺失的失败记录，采集时沿用</label>
               <div class="maintenance-actions"><button class="button secondary" id="cloud-sync-save">保存同步设置</button></div>
             </form>
@@ -99,6 +104,19 @@
               <a class="button secondary" id="publish-import" href="#favorites-section">上传本地数据</a>
             </div>
             <div class="feed-parts" id="public-parts"></div>
+            <section class="once-plan" aria-labelledby="once-title">
+              <h3 id="once-title">单次定时发布</h3>
+              <p class="field-hint" id="once-state"></p>
+              <div class="maintenance-actions">
+                <button class="button secondary" id="once-five">5 分钟后</button>
+                <button class="button secondary" id="once-thirty">30 分钟后</button>
+                <label>北京时间 <input type="datetime-local" id="once-time"></label>
+                <button class="button secondary" id="once-set">按指定时间发布</button>
+                <button class="button secondary" id="once-clear" hidden>取消单次计划</button>
+              </div>
+              <p class="field-hint">仅执行一次，使用届时保存的分发设置。新预约会替换上次预约，每日计划保持不变。服务重启后会补执行已到期的预约。</p>
+              <p id="once-result" class="maintenance-feedback" role="status"></p>
+            </section>
             <form id="publish-options">
               <fieldset class="feed-select"><legend>可选分发内容</legend>
                 <label class="checkbox"><input name="share_history" type="checkbox">发布已选站点近 93 天的收藏数读数</label>
@@ -111,6 +129,11 @@
                 <label class="checkbox"><input name="automatic" type="checkbox">每日自动发布</label>
                 <label>北京时间 <input name="at" type="time" required></label>
               </div>
+              <div class="maintenance-row">
+                <label class="checkbox"><input name="notify_release" type="checkbox">发送发布成功、失败及超时提醒</label>
+                <label>未生成新包提醒（小时）<input name="stale_hours" type="number" min="1" max="100000" required></label>
+              </div>
+              <p id="publish-hook" class="field-hint"></p>
               <label class="maintenance-field" for="publish-notice">同步公告</label>
               <div class="maintenance-path-row"><input name="notice" type="text" id="publish-notice" maxlength="500"></div>
               <div class="network-grid">
@@ -126,6 +149,9 @@
               <div class="maintenance-actions"><button class="button secondary">保存发布设置</button></div>
             </form>
             <h3>发布历史</h3>
+            <p class="field-hint">最近 50 次正式操作。首次发布按完整记录数统计，后续按变动条数统计。仅列出本次生成的包。</p>
+            <div id="publish-runs"></div>
+            <h3>E/EX 收藏数版本与回退</h3>
             <div id="publish-history"></div>
             <details class="inline-help"><summary>发布公钥</summary><code id="publish-key"></code></details>
           </div>

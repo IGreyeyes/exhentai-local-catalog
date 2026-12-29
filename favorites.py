@@ -1313,7 +1313,7 @@ class Collector:
             LEFT JOIN main.favorites f ON f.gid=g.gid WHERE ({where}) AND ({eligible})
             ORDER BY {order} LIMIT ?"""
 
-    def _plan(self, query, operation, now):
+    def _plan(self, query, operation, now, *, estimating=False):
         if not self.settings:
             raise ValueError("请先应用采集设置。")
         if self.thread and self.thread.is_alive():
@@ -1321,8 +1321,9 @@ class Collector:
         if operation not in {"start","next_batch","next_round","resume","retry"}:
             raise ValueError("无效的采集操作。")
         job = self.store.latest()
+        estimate_only = bool(estimating and operation == "start" and job and job["state"] == "paused")
         if operation in {"start","next_batch"}:
-            if job and job["state"] in {"running","paused","preparing","awaiting_next"}:
+            if job and job["state"] in {"running","paused","preparing","awaiting_next"} and not estimate_only:
                 raise ValueError("请先继续或结束当前任务，再建立新任务。")
             if operation=="next_batch":
                 if not job or job["collection_mode"]!="batch" or self.settings.get("collection_mode")!="batch":
@@ -1401,7 +1402,7 @@ class Collector:
         queue_total=eligible_total if new_task else job["total"]
         round_count=math.ceil(queue_total/self.settings["batch_size"]) if new_task and mode=="rounds" else selection.get("round_count",0)
         deferred=eligible_total-pending if new_task else (job["round_progress"]["remaining"]-(total if operation=="next_round" else 0)) if mode=="rounds" else 0
-        return {"smart":criteria, "as_of":now, "sample_used":used,
+        return {"smart":criteria, "as_of":now, "sample_used":used, "estimate_only":estimate_only,
                 "canonical":canonical,"where":where,"params":params,"eligible":eligible,"eligibility_params":extra,"total":total,"pending":pending,"skipped":skipped,"never_seen":never_seen or 0,"refresh_count":pending-(never_seen or 0),"job_id":job["id"] if operation!="start" else None,
                 "collection_mode":mode,"batch_size":self.settings["batch_size"] if operation in {"start","next_batch"} else selection.get("batch_size"),
                 "scope_total":total if operation in {"start","next_batch"} else selection.get("scope_total",job["total"]),
@@ -1414,7 +1415,7 @@ class Collector:
             if not self.settings:
                 raise ValueError("请先应用采集设置。")
             now = int(time.time())
-            plan = self._plan(query,operation,now)
+            plan = self._plan(query,operation,now,estimating=True)
             if operation in {"start","next_batch"} and not plan["total"]:
                 if plan["collection_mode"] == "recent":
                     raise ValueError(f"本地目录近 {self.settings['recent_days']} 天没有符合条件的作品。请检查目录更新时间和标签黑名单，或扩大天数。")
@@ -1427,7 +1428,7 @@ class Collector:
             identifier = secrets.token_urlsafe(24)
             self.preview_data = {**plan,"id":identifier,"operation":operation,"as_of":now,"settings":self.settings.copy(),"expires":time.monotonic()+600}
             return {
-                "preview_id":identifier,"operation":operation,"total":plan["total"],"pending":plan["pending"],"skipped":plan["skipped"],"reused_failures":plan["reused_failures"],"retry_previous_failures":self.settings.get("retry_previous_failures",False),
+                "estimate_only":plan["estimate_only"],"preview_id":identifier,"operation":operation,"total":plan["total"],"pending":plan["pending"],"skipped":plan["skipped"],"reused_failures":plan["reused_failures"],"retry_previous_failures":self.settings.get("retry_previous_failures",False),
                 "never_seen":plan["never_seen"],"refresh_count":plan["refresh_count"],"interval":interval,"refresh_days":self.settings["refresh_days"],"skip_existing":self.settings["skip_existing"],
                 "interval_seconds":math.ceil(plan["pending"]*interval),"estimated_seconds":math.ceil(active_seconds+rest_seconds),"estimated_rest_seconds":math.ceil(rest_seconds),
                 **{key:self.settings[key] for key in DEFAULT_AUTO_PAUSE},
@@ -1441,6 +1442,8 @@ class Collector:
         preview = self.preview_data
         if not preview or not isinstance(preview_id,str) or not secrets.compare_digest(preview["id"],preview_id) or preview["operation"]!=operation:
             raise ValueError("请先预估耗时，再点击确认采集。")
+        if preview.get("estimate_only"):
+            raise ValueError("本次仅供预估，原任务和断点未变。结束原任务后请重新预估。")
         if (time.monotonic()>preview["expires"] or self.settings!=preview["settings"]
                 or preview.get("smart") and policy.today(preview["as_of"]) != policy.today()):
             self.preview_data = None

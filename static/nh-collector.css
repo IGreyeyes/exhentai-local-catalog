@@ -40,6 +40,15 @@
 #windows button {min-height:32px;padding:5px 10px;font-size:12px}
 #windows .n-days input {height:32px}
 #job {margin-top:16px}
+.n-priority,.n-waiting .n-head,.n-waiting-row {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.n-priority {justify-content:flex-start;font-size:13px;color:var(--muted)}
+.n-waiting {border-top:1px solid var(--line);padding-top:14px;margin-top:16px}
+.n-waiting h3 {font-size:15px;margin:0}
+.n-waiting-row {padding:10px 0;border-bottom:1px solid var(--line);font-size:13px}
+.n-waiting-row span {flex:1 1 94px;overflow-wrap:anywhere}
+.n-waiting-row button,.n-waiting-row select,.n-priority select {font-size:13px;min-height:30px;padding:4px 10px}
+.n-waiting-row select {width:auto}
+#queue-note:empty,#last-finished:empty {display:none}
 .n-queue {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;
   margin-top:14px;padding-top:12px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
 .n-queue .button {font-size:12px;min-height:30px;padding:4px 10px}

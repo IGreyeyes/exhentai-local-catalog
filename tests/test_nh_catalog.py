@@ -173,6 +173,40 @@ class NHTests(unittest.TestCase):
         with closing(sqlite3.connect(self.index.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM nh_details WHERE uploaded=1456801030").fetchone()[0],3)
 
+    def test_repair_remembers_missing_ids_and_invalidates_only_affected_months(self):
+        self.update(dated_source)
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("INSERT INTO works VALUES(91,'Added','','','','','','')")
+        calls = []
+        def fetch(url, n):
+            calls.append(url.split("/")[-1])
+            return dated_source(url, n)
+        self.assertEqual(self.repair(fetch)["remaining_dates"], 1)
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+        self.assertIn("跳过 2", self.repair(fetch)["message"])
+        self.assertEqual(len(calls), 1)
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("UPDATE nh_details SET uploaded=NULL WHERE id=71")
+        calls.clear()
+        self.assertEqual(self.repair(fetch)["repaired"], 1)
+        self.assertEqual(calls[1:], ["2026-01.csv"])
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.execute("UPDATE works SET id=92 WHERE id=91")
+        calls.clear()
+        self.assertEqual(self.repair(fetch)["remaining_dates"], 1)
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+        def change(url, n):
+            data = fetch(url,n)
+            if url == nh.TREE:
+                items = json.loads(data)
+                items["tree"][1]["sha"] = "a"*40
+                return json.dumps(items).encode()
+            return data
+        self.assertIn("校验",self.repair(change,"failed")["message"])
+        self.assertEqual(calls[1:], ["2026-02.csv"])
+
     def test_old_importer_rebuilds_same_revision_but_keeps_known_dates(self):
         self.update(dated_source)
         with closing(sqlite3.connect(self.index.path)) as db, db:

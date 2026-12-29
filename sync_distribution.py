@@ -18,9 +18,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reject(self, status, delay=0):
+    def reject(self, status, delay=0, reason=None):
         self.send_response(status)
         self.send_header("Content-Length","0")
+        if reason:
+            self.send_header("X-ExCatalog-Limit",reason)
         if delay:
             self.send_header("Retry-After",str(delay))
         self.end_headers()
@@ -99,7 +101,7 @@ class Distribution:
                     self.checks.clear()
                 self.checks[client] += 1
                 if self.checks[client] > cfg["checks"]:
-                    return request.reject(429,60-int(time.time()%60))
+                    return request.reject(429,60-int(time.time()%60),"checks")
                 body = owner.manifest()
                 if not body:
                     return request.reject(404)
@@ -123,12 +125,12 @@ class Distribution:
             midnight = now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
             monthly = cfg["budget"]*10**9 - self.month
             daily = cfg["daily"]*10**6 - self.totals[client]
-            resumable = meta.get("channel") and request.headers.get("Range")
+            resumable = request.headers.get("Range") and (meta.get("channel") or request.headers.get("X-ExCatalog-Range") == "1")
             if monthly <= 0 or (not resumable and monthly < size-offset):
                 reset = (now.replace(day=1)+timedelta(days=32)).replace(day=1,hour=0,minute=0,second=0)
-                return request.reject(429,math.ceil((reset-now).total_seconds()))
+                return request.reject(429,math.ceil((reset-now).total_seconds()),"monthly")
             if daily <= 0 or (not resumable and daily < size-offset):
-                return request.reject(429,math.ceil((midnight-now).total_seconds()))
+                return request.reject(429,math.ceil((midnight-now).total_seconds()),"daily")
             # A full N archive may be larger than a day's allowance. Send
             # only the authorized range, so tomorrow's request can resume.
             end = min(size,offset+daily,offset+monthly)

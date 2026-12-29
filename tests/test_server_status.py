@@ -230,6 +230,41 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(notice["state"],state)
                 self.assertNotIn("fixture-private",str(notice))
 
+    def test_publication_notices_are_independent_and_never_include_feed_or_job_data(self):
+        pub=self.server.publisher=Publisher(self.root/"notify",lambda:self.catalog.favorites,SigningKey.generate())
+        pub.notice=self.monitor.publication
+        pub.webhook_ready=lambda:bool(hook_address())
+        self.assertFalse(self.monitor.settings["notify"])
+        with patch.dict(os.environ,{"EXCATALOG_ALERT_WEBHOOK":"https://example.invalid/fixture-private"}), \
+                patch("server_status.build_opener") as opener:
+            opener.return_value.open.return_value.__enter__.return_value.status=204
+            config=dict(pub.status()["config"],automatic=False,notice="fixture-private")
+            pub.configure(config)
+            pub.start("publish")
+            pub.worker.join(5)
+            self.assertEqual(self.monitor.notices["订阅发布"]["state"],"local")
+            opener.assert_not_called()
+            pub.configure(dict(config,notify_release=True))
+            self.catalog.favorites.save(17,222,"e-hentai.org")
+            pub.start("publish")
+            pub.worker.join(5)
+            with patch.object(pub,"_verify",side_effect=ValueError("fixture-private")):
+                pub.start("publish")
+                pub.worker.join(5)
+            self.monitor.publication("已超过 48 小时未生成新发布包。",True)
+            deadline=time.monotonic()+4
+            while opener.return_value.open.call_count<3 and time.monotonic()<deadline:
+                time.sleep(.01)
+            self.assertEqual(opener.return_value.open.call_count,3)
+            events=[json.loads(c.args[0].data) for c in opener.return_value.open.call_args_list]
+            self.assertTrue(all(set(item)=={"site","reason","at"} for item in events))
+            self.assertTrue(any("成功" in item["reason"] for item in events))
+            self.assertTrue(any("失败" in item["reason"] for item in events))
+            self.assertIn("发布提醒",self.monitor.notices)
+            self.assertNotIn("fixture-private",str(events))
+            self.assertNotIn(pub.status()["public_key"],str(events))
+            self.assertFalse(self.monitor.settings["notify"])
+
     def test_backup_summary_date_action_and_preview_are_local_only(self):
         self.start_http()
         idx=self.server.nh_index

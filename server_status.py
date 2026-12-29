@@ -84,6 +84,7 @@ def nh_status(collector):
                 message=state["error"] or job.get("message",""), wait_until=state["wait_until"],
                 failures=state["consecutive_failures"], last_success=state["last_success"],
                 queued_tags=state["catalog"].get("queued_tags",0), missing_dates=state["catalog"].get("missing_dates",0),
+                waiting_jobs=len(state["queue"]), date_used=state["date_used"], date_budget=state["date_budget"],
                 tag_warning=job.get("tag_warning",""), request_counts=job.get("request_counts",{}),
                 scheduled=state["scheduled"], verified=state["verification"].get("ok",False),
                 checkpoint_unsaved=job.get("checkpoint_unsaved",False))
@@ -126,6 +127,9 @@ class ServerMonitor:
         self.notices = {}
         self.warning = ""
         self.reload()
+        if server.publisher:
+            server.publisher.notice = self.publication
+            server.publisher.webhook_ready = lambda: bool(hook_address())
         server.collector.on_interruption = lambda reason: self.interrupted("E/EX", reason)
         server.nh_collector.on_interruption = lambda reason: self.interrupted("N 站", reason)
 
@@ -157,10 +161,16 @@ class ServerMonitor:
 
     def interrupted(self, site, reason):
         # The worker supplies a fixed category. No work ids, credentials or raw error text.
+        self._notice(site, reason, self.settings["notify"], "中断")
+
+    def publication(self, reason, enabled):
+        self._notice("发布提醒" if reason.startswith("已超过") else "订阅发布", reason, enabled, "发布")
+
+    def _notice(self, site, reason, enabled, kind):
         event = dict(site=site, reason=reason, at=int(time.time()))
-        url = hook_address() if self.settings["notify"] else ""
+        url = hook_address() if enabled else ""
         notice = dict(event, state="sending" if url else "local",
-                      message="正在发送中断通知…" if url else "已在本页记录中断。")
+                      message=f"正在发送{kind}通知…" if url else f"已在本页记录{kind}结果。")
         with self.lock:
             self.notices[site] = notice
         if url:

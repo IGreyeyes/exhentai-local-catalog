@@ -11,6 +11,29 @@
   const endpoint = "/api/nh/collector";
   let state, token, timer, revision = 0, pending = false, dirty = false, recentKey;
   let windowsDirty = false;
+  let planDirty = false;
+  const fields = ["quick","daily","weekly","limit","budget","batch","recheck","samples","hot"];
+  const planValues = () => $("plan-mode").value!=="tiered"?{...state.plan,tiered:false}:
+    {tiered:true,...Object.fromEntries(fields.map(k=>[k,$("plan-"+k).valueAsNumber]))};
+  function renderPlan(s,locked){
+    if(!planDirty){
+      $("plan-mode").value=s.plan.tiered?"tiered":"classic";
+      for(const k of fields)$("plan-"+k).value=s.plan[k];
+    }
+    const tiered=$("plan-mode").value==="tiered";
+    const disabled=locked||s.scheduled||!s.catalog.total;
+    $("plan-form").hidden=!!s.sample_timer;
+    $("tiered-options").hidden=$("estimate-plan").hidden=!tiered;
+    $("plan-mode").disabled=disabled||windowsDirty;
+    for(const k of fields)$("plan-"+k).disabled=disabled||!tiered;
+    $("save-plan").disabled=disabled||!planDirty;
+    $("estimate-plan").disabled=disabled||dirty;
+    $("classic-help").hidden=$("windows").hidden=!!s.sample_timer||tiered;
+    $("plan-live").textContent="今日采样 "+fmt(s.sample_used)+" / "+fmt(s.plan.budget)+" 次 · 日期补缺 "+fmt(s.date_used)+
+      (s.date_budget?" / "+fmt(s.date_budget):"")+" 次。"+(s.scheduled?"关闭定时采集后可调整方案。":"");
+  }
+  const planNames={quick:"短期刷新",daily:"每日刷新",weekly:"每周刷新",incremental:"增量更新",
+    dates:"自动补日期",history:"历史轮查",focus:"重点采样",recheck:"低频复查",samples:"历史采样"};
   const smart=window.smartCollection(true);
   let preview;
   function discardPreview(message="") {
@@ -185,7 +208,7 @@
     if(targeted&&job.criteria.target==="sample")extra.push("今日已用 "+fmt(s.sample_used)+" 次");
     $("nh-run-rate").textContent = [tags ? "本次请求 "+fmt(job.requests)+" 次" : window.shelf.rate(job,job.requests),...extra].join(" · ");
     const page = tags ? job.scanned : dates ? job.completed : job.next_page - 1;
-    const title = targeted?smart.describe(job.criteria)+(dates?" · 按编号":" · 列表"):job.days ? windowName(job.days) : labels[job.kind];
+    const title = job.lane?job.label:targeted?smart.describe(job.criteria)+(dates?" · 按编号":" · 列表"):job.days ? windowName(job.days) : labels[job.kind];
     $("job-name").textContent = (s.busy || paused ? "" : "上次任务 · ") + title + (job.automatic ? " · 定时" : "");
     const total=tags||targeted&&dates?job.planned:job.pages;
     $("page-count").textContent = (total ? fmt(page) + " / " + fmt(total) : fmt(page)) +
@@ -238,21 +261,22 @@
     renderJob(s);
     $("schedule").setAttribute("aria-pressed", String(s.scheduled));
     $("schedule").textContent = s.sample_timer ? "关闭每日采样" : s.scheduled ? "关闭定时采集" : "开启定时采集";
-    $("windows").hidden=!!s.sample_timer;
-    $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || !s.catalog.total || s.catalog.busy || s.busy || s.queue.length ||
+    $("schedule").disabled = pending || (!s.scheduled && (windowsDirty || planDirty || !s.catalog.total || s.catalog.busy || s.busy || s.queue.length ||
       ["paused","failed"].includes(s.job?.phase) || !!s.error));
     if (!windowsDirty) {
       $("daily-days").value = s.windows.week;
       $("weekly-days").value = s.windows.month;
     }
     const locked = pending || s.busy || s.catalog.busy || s.verifying || s.catalog.syncing || !!s.error;
+    renderPlan(s,locked);
     $("daily-days").disabled = $("weekly-days").disabled = locked;
     $("save-windows").disabled = locked || !windowsDirty;
     $("batch-label").textContent = "每 6 小时 · " + fmt(s.batch) + " 页";
-    const [kind,due] = Object.entries(s.due).sort((a,b)=>a[1]-b[1])[0];
+    const [kind,due] = Object.entries(s.due).filter(([k])=>k!=="dates"||s.catalog.missing_dates&&
+      (!s.date_budget||s.date_used<s.date_budget)).filter(([k])=>!["focus","samples"].includes(k)||s.sample_used<s.plan.budget).sort((a,b)=>a[1]-b[1])[0];
     $("next-run").textContent = s.sample_timer ? "仅执行每日采样 · "+fmt(s.sample_used)+" / "+fmt(s.sample_timer.budget)+" 次 · 下次 "+stamp(s.next_sample) :
       s.scheduled ? (s.busy ? "当前任务结束后将检查其他到期任务。" :
-      "下次" + (s.windows[kind] ? windowName(s.windows[kind]) : labels[kind]) + (due*1000 <= Date.now() ? "即将开始。" : "将于 " + stamp(due) + " 开始。")) +
+      "下次" + (s.plan.tiered ? planNames[kind] : s.windows[kind] ? windowName(s.windows[kind]) : labels[kind]) + (due*1000 <= Date.now() ? "即将开始。" : "将于 " + stamp(due) + " 开始。")) +
       "历史补全从第 " + fmt(s.history_page) + " 页继续。" :
       "默认关闭。开启后按顺序执行到期任务，暂停或重启服务后需重新开启。";
     if (!dirty) {
@@ -350,7 +374,20 @@
       render(state);
     } else if (result) {
       if (url === endpoint) {
-        if(data.action==="preview"){
+        if(data.action==="estimate"){
+          const d=result.daily;
+          $("plan-estimate").hidden=false;
+          $("plan-estimate").textContent="按本地日期估算，列表按每页 100 部、每小时增量 2 页计算。每天约 "+
+            fmt(Math.ceil(d.incremental+d.quick+d.daily+d.weekly+d.history))+" 页，两项采样合计最多 "+fmt(d.focus)+
+            " 次，待补日期 "+fmt(d.dates)+" 部，符合复查条件 "+fmt(d.recheck)+" 部。按 "+result.interval+
+            " 秒间隔约需 "+(result.seconds/3600).toFixed(1)+" 小时，轮查一遍约 "+fmt(result.sweep_days)+
+            " 天。未计入标签、边界补查、重试和等待。";
+          note(area,result.seconds>86400?"预估超过一天，请缩小窗口或降低预算。":"已预估，没有发送源站请求。",result.seconds>86400?"unknown":"ok");
+          render(state);later();return;
+        } else if(data.action==="plan"){
+          planDirty=false;
+          note(area,"已保存"+(result.plan.tiered?"分层刷新与采样":"常规定时")+"方案。请单独开启定时采集。","ok");
+        } else if(data.action==="preview"){
           showPreview(result);
           render(state);
           later();
@@ -415,6 +452,48 @@
     if(mayQueue(state))return send("task-note","正在保存排队任务…",{...data,action:"enqueue",priority:rank()});
     send("task-note","正在启动采集…",data);
   };
+  $("plan-form").oninput=()=>{
+    planDirty=true;$("plan-estimate").hidden=true;
+    note("plan-note","方案已修改，保存后生效。","unknown");render(state);
+  };
+  $("plan-form").onsubmit=e=>{
+    e.preventDefault();send("plan-note","正在保存采集方案…",{action:"plan",options:planValues()});
+  };
+  $("estimate-plan").onclick=()=>{
+    if($("plan-form").reportValidity())send("plan-note","正在按本地目录估算…",{action:"estimate",options:planValues()});
+  };
+  async function tracking(nid,enabled){
+    const controls=[...document.querySelectorAll("#tracking-form button,#tracking-items button,#load-tracking")];
+    controls.forEach(b=>b.disabled=true);
+    note("tracking-note",nid?"正在保存追踪列表…":"正在读取追踪列表…");
+    let saved=false;
+    try{
+      if(nid){
+        if(!token)token=(await get("/api/status")).action_token;
+        const response=await fetch(endpoint,{method:"POST",signal:AbortSignal.timeout(15000),
+          headers:{"Content-Type":"application/json","X-Catalog-Token":token},body:JSON.stringify({action:"track",nid,enabled})});
+        const data=await response.json();
+        if(!response.ok){note("tracking-note",data.error,"error");return}
+        saved=true;
+        if(enabled)$("tracking-id").value="";
+      }
+      const r=await fetch("/api/nh/tracking",{signal:AbortSignal.timeout(10000)}),data=await r.json();
+      if(!r.ok){note("tracking-note",(saved?"已保存，列表暂无法更新。":"")+data.error,"error");return}
+      $("tracking-items").replaceChildren(...data.items.map(item=>{
+        const row=document.createElement("div"),a=document.createElement("a"),button=document.createElement("button");
+        a.href="/trends?nid="+item.id;a.textContent="#"+item.id+" · "+(item.title||"查看趋势")+
+          (item.status==="unavailable"?"（暂不可用）":"");
+        button.textContent="取消追踪";button.onclick=()=>tracking(item.id,false);
+        row.append(a,button);return row;
+      }));
+      note("tracking-note",(nid?enabled?"已加入追踪。":"已取消追踪。":"已读取。")+"共 "+fmt(data.total)+" 部。"+
+        (data.active?"今日采样剩余 "+fmt(data.remaining)+" 次。":"当前未开启分层采集。"),"ok");
+    }catch{
+      note("tracking-note",saved?"追踪已保存，暂时无法刷新列表。":nid?"连接中断，结果暂无法确认，请重新查看列表。":"无法读取列表，请重试。",nid?"unknown":"error");
+    }finally{controls.forEach(b=>b.disabled=false)}
+  }
+  $("load-tracking").onclick=()=>tracking();
+  $("tracking-form").onsubmit=e=>{e.preventDefault();tracking(Number($("tracking-id").value),true)};
   $("windows").oninput = () => {
     windowsDirty = true;
     note("windows-note",$("windows").checkValidity() ? "刷新范围已修改，请保存。" : "请填写 1～3650 之间的整数天数。","unknown");

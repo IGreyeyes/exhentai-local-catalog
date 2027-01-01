@@ -52,7 +52,7 @@
   clientForm.oninput=editing;
   ui("sync-official").onclick=()=>{selectSource(true);editing();};
   ui("sync-custom").onclick=()=>{selectSource(false);editing();ui("cloud-sync-endpoint").focus();};
-  const partNames={ex:"E/EX 收藏数",ex_history:"E/EX 历史",nh_catalog:"N 站目录",nh_counts:"N 站收藏数",nh_matches:"自动匹配",nh_history:"N 站历史"};
+  const partNames={ex:"E/EX 收藏数",ex_history:"E/EX 历史",nh_catalog:"N 站目录",nh_counts:"N 站收藏数",nh_matches:"自动匹配",nh_history:"N 站历史",ex_daily:"E/EX 每日结算",nh_daily:"N 站每日结算"};
   const downloadModes={mixed:"混合同步",full:"完整包",delta:"增量同步",blocks:"分块同步",current:"已是最新"};
   const reasons={first:"首次同步",reset:"本地目录与同步进度不一致",source:"订阅来源已变更",
     failures:"补同步此前未勾选的失败记录",gap:"缺少可衔接的增量包"};
@@ -129,7 +129,8 @@
     if(x?.time)text("sync-summary-last","上次合并 "+stamp(x.time)+(x.mode?" · "+downloadModes[x.mode]+" "+bytes(x.size):"")+
       (x.saved?" · 较完整包少 "+bytes(x.saved):"")+" · E/EX 收藏新增 "+num(x.ex_added)+"、更新 "+num(x.ex_updated)+
       " 条 · N 站作品新增 "+num(x.added)+"、资料更新 "+num(x.updated)+(x.covers?"、封面地址写入 "+num(x.covers):"")+"、日期修复 "+num(x.repaired)+"、撤回 "+num(x.withdrawn)+
-      " 条 · N 站收藏写入 "+num(x.counts)+" 条 · 双站历史新增 "+num(x.history)+" 条");
+      " 条 · N 站收藏写入 "+num(x.counts)+" 条 · 双站历史新增 "+num(x.history)+" 条"+
+      (x.daily?" · 已合并 "+num(x.daily)+" 份每日结算榜":""));
     const limited=s.phase==="limited", paused=s.phase==="paused"||limited;
     const info=[];
     if(s.component&&["error","limited","paused","waiting","download","verify"].includes(s.phase))

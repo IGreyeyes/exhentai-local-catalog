@@ -125,3 +125,13 @@
   #recent th:last-child {width:72px}
   #recent :is(td,th) {padding-inline:4px}
 }
+.n-mode,#tracking-items>div {display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px}
+.n-mode select {min-width:0;max-width:74%}
+#plan-form .n-actions {margin-top:12px}
+#tiered-options .n-plan>div {flex-wrap:wrap;gap:5px}
+#tiered-options input {width:76px;height:32px}
+#tracking-form input {min-width:90px;flex:1;width:120px}
+#tracking-items {max-height:310px;overflow:auto}
+#tracking-items>div {padding:10px 0;border-top:1px solid var(--line)}
+#tracking-items a {overflow-wrap:anywhere}
+#tracking-items button {flex-shrink:0;color:var(--accent);font-size:12px}

@@ -43,6 +43,8 @@ import personal_links
 import link_history
 import search_library
 import insights
+import rankings
+import daily_rank
 import discovery
 import discovery_alerts
 import personal_library
@@ -1049,6 +1051,7 @@ class Server(ThreadingHTTPServer):
         self.catalog_schedule_check = 0
         self.sample_worker = None
         self.alerts = discovery_alerts.AlertWorker(self.cross)
+        self.board_worker = rankings.BoardWorker(self.cross)
         self.monitor = ServerMonitor(self)
 
     def _run_due_sample(self):
@@ -1069,6 +1072,8 @@ class Server(ThreadingHTTPServer):
             if not n_sync and not (self.publisher and self.publisher.running):
                 self.nh_collector.tick()
                 self.cross.tick()
+                if not self.cloud_sync.state["running"] and not self.cross.state["busy"]:
+                    self.board_worker.tick(self.nh_collector.scheduled)
                 if (not self.cloud_sync.state["running"] and not self.nh_index.collecting
                         and not self.nh_index.state["busy"] and not self.cross.state["busy"]
                         and not (self.collector.thread and self.collector.thread.is_alive())):
@@ -1190,6 +1195,8 @@ class Server(ThreadingHTTPServer):
         threading.Thread(target=self.shutdown,daemon=True).start()
 
     def server_close(self):
+        if hasattr(self, "board_worker"):
+            self.board_worker.close()
         if hasattr(self, "alerts"):
             self.alerts.close()
         if hasattr(self, "cross"):
@@ -1375,9 +1382,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(self.server.nh_index.status())
             elif request.path == "/api/nh/collector":
                 self.reply(self.server.nh_collector.status())
+            elif request.path == "/api/nh/tracking":
+                nid = insights.identifier(query["nid"][0]) if "nid" in query else None
+                self.reply(self.server.nh_collector.tracking(nid))
             elif request.path == "/api/reading-quality":
                 with cancel_query.set(self._disconnected):
-                    self.reply(insights.reading_quality(self.server.cross))
+                    self.reply(insights.reading_quality(self.server.cross,site_filter=insights.value(query,"site","all")))
             elif request.path == "/api/cross/status":
                 with self.server.overview_gate:
                     overview = insights.quality(self.server.cross)
@@ -1393,7 +1403,7 @@ class Handler(BaseHTTPRequestHandler):
                 with cancel_query.set(self._disconnected):
                     self.reply(insights.matches(self.server.cross,query))
             elif request.path in ("/api/trend", "/api/ranking"):
-                with self.server.catalog_gate:
+                with cancel_query.set(self._disconnected):
                     method = insights.trend if request.path=="/api/trend" else insights.ranking
                     self.reply(method(self.server.cross, query))
             elif match := re.fullmatch(r"/api/nh/cover/([1-9][0-9]{0,11})(/status)?", request.path):
@@ -1554,7 +1564,12 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload,dict):
                 raise ValueError("请求格式不正确。")
-            if self.path == "/api/server-status":
+            if self.path == "/api/ranking/backfill":
+                if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
+                    raise ValueError("资料库正在维护或停止服务，请稍后再试。")
+                with cancel_query.set(self._disconnected):
+                    result = daily_rank.backfill(self.server.cross,payload,time.time())
+            elif self.path == "/api/server-status":
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping or self.server.maintenance.state.get("busy"):
                         raise ValueError("正在维护资料库或停止服务，请稍后再试。")
@@ -1647,6 +1662,12 @@ class Handler(BaseHTTPRequestHandler):
                     action = payload.pop("action", None)
                     if action == "configure":
                         result = collector.configure(payload)
+                    elif action in ("plan","estimate") and set(payload)=={"options"}:
+                        result = collector.plan(payload["options"],preview=action=="estimate")
+                    elif action=="track" and set(payload)=={"nid","enabled"}:
+                        if type(payload["enabled"]) is not bool:
+                            raise ValueError("请明确是否追踪该作品。")
+                        result = collector.tracking(payload["nid"],payload["enabled"])
                     elif action == "preview" and set(payload) <= {"criteria","direct"} and "criteria" in payload:
                         result = collector.preview(payload["criteria"], payload.get("direct",False))
                     elif action == "confirm" and set(payload) <= {"preview_id","repeat","enqueue","priority"} and "preview_id" in payload:

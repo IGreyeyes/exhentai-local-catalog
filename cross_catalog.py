@@ -183,6 +183,7 @@ class CrossIndex:
         self.search_cache = {}
         self.cache_lock = threading.Lock()
         self.rank_cache = {}
+        self.rank_views = {}
         self.review_cache = {}
         self.revision = 0
         self.view_id = None
@@ -294,6 +295,7 @@ class CrossIndex:
         self.search_cache.clear()
         self.review_cache.clear()
         self.rank_cache.clear()
+        self.rank_views.clear()
 
     def _monitor(self):
         if self.monitor is None:
@@ -711,7 +713,7 @@ class CrossIndex:
                     CREATE TABLE cx.pending(gid INTEGER PRIMARY KEY,candidates);
                     CREATE TABLE cx.rejected(gid,nid);
                     CREATE TABLE cx.dismissed(gid);
-                    CREATE TABLE cx.native(id INTEGER PRIMARY KEY,available,category,terms);
+                    CREATE TABLE cx.native(id INTEGER PRIMARY KEY,available,category,terms,pages);
                     CREATE TABLE nh.nh_covers(id INTEGER PRIMARY KEY,path);
                     CREATE TABLE cx.terms(id INTEGER PRIMARY KEY,name);
                     CREATE TABLE cx.postings(id,term);

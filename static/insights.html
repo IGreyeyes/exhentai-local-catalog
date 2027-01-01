@@ -38,31 +38,85 @@
       <header class="topbar"><span><strong id="page-title">资料库</strong></span><div class="topbar-actions"></div></header>
       <div class="main-content insight-content">
         <section id="ranking-view" hidden>
+          <div class="insight-toolbar heat-heading">
+            <h1>热门排行</h1>
+            <div class="insight-actions"><a href="/recommendations?mode=hot">个性化热门 →</a><a href="/trends">收藏趋势 →</a></div>
+          </div>
           <nav class="rank-tabs" aria-label="选择排行榜">
+            <button data-board="live">实时热榜</button>
+            <button data-board="surge">飙升榜</button>
+            <button data-board="potential">新作潜力</button>
+            <button data-board="daily">每日结算</button>
+            <button data-board="growth">增长榜</button>
+            <button data-board="revival">老作回春</button>
+            <button data-board="rate">增长率榜</button>
+            <button data-board="both_growth">双站同涨</button>
             <button data-board="popular" data-site="ex" aria-pressed="true">E/EX 收藏榜</button>
             <button data-board="popular" data-site="nh">N 站收藏榜</button>
             <button data-board="combined">双站热门</button>
-            <button data-board="growth">增长榜</button>
             <button data-board="new">新作热门</button>
           </nav>
           <div class="insight-toolbar">
-            <h1 id="board-title">E/EX 收藏榜</h1>
+            <h2 id="board-title">E/EX 收藏榜</h2>
             <div class="insight-actions">
               <label id="rank-site-wrap" hidden>站点<select id="rank-site"><option value="ex">E/EX</option><option value="nh">N 站</option></select></label>
               <label id="rank-days-wrap" hidden>周期<select id="rank-days"><option value="1">24 小时</option><option value="7" selected>7 天</option><option value="30">30 天</option></select></label>
-              <label>显示<select id="rank-limit"><option value="10">前 10 部</option><option value="30" selected>前 30 部</option><option value="100">前 100 部</option></select></label>
+              <label id="rank-hours-wrap" hidden>发布后<select id="rank-hours"><option value="6">6 小时</option><option value="24" selected>24 小时</option><option value="72">72 小时</option></select></label>
+              <label id="rank-minimum-wrap" hidden>起始至少<input id="rank-minimum" type="number" value="1000" min="1" max="10000000000" required></label>
+              <label id="rank-date-wrap" hidden>结算日<input id="rank-date" type="date" list="rank-date-list"></label>
+              <datalist id="rank-date-list"></datalist>
+              <button class="button secondary" id="latest-day" hidden>最新结算</button>
+              <label>范围<select id="rank-top"><option>100</option><option>500</option><option selected>1000</option></select></label>
+              <label>每页<select id="rank-limit"><option value="10">10 部</option><option value="30" selected>30 部</option><option value="100">100 部</option></select></label>
               <button id="refresh-ranking" class="button secondary"><i data-symbol="refresh-cw"></i>刷新</button>
+              <button id="cancel-ranking" class="button secondary" hidden>取消</button>
             </div>
           </div>
           <p class="insight-help" id="rank-method"></p>
-          <p class="result-note" role="status" id="rank-note"></p>
+          <section id="backfill-panel" hidden>
+            <div class="insight-actions">
+              <label>本地补算<select id="backfill-count"><option value="7">近 7 天</option><option value="30">近 30 天</option><option value="90">近 90 天</option></select></label>
+              <button class="button secondary" id="backfill-start">补算结算榜</button>
+              <button class="button secondary" id="backfill-stop" hidden>停止补算</button>
+              <span class="insight-help">使用已有读数，不访问源站或覆盖订阅快照。</span>
+            </div>
+            <p id="backfill-note" class="result-note" role="status"></p>
+          </section>
+          <details id="rank-filters">
+            <summary>筛选作品 <span id="filter-count"></span></summary>
+            <form id="rank-filter-form">
+              <label>语言<select name="language"><option value="">不限</option><option value="chinese">中文</option><option value="japanese">日语</option><option value="english">英语</option><option value="korean">韩语</option><option value="translated">翻译</option></select></label>
+              <label>标签<input name="tag" list="rank-tags" autocomplete="off" maxlength="200" placeholder="输入标签或译名"></label>
+              <label>作者或社团<input name="author" list="rank-authors" autocomplete="off" maxlength="200" placeholder="作者名或 group:名称"></label>
+              <datalist id="rank-tags"></datalist><datalist id="rank-authors"></datalist>
+              <label>分类<input name="category" list="rank-categories" maxlength="60" placeholder="全部分类"></label>
+              <datalist id="rank-categories"><option>Manga</option><option>Doujinshi</option><option>Artist CG</option><option>Game CG</option><option>Image Set</option><option>Non-H</option><option>Western</option><option>Cosplay</option><option>Misc</option></datalist>
+              <label>最少页数<input name="min_pages" type="number" min="0" max="100000000" placeholder="不限"></label>
+              <label>最多页数<input name="max_pages" type="number" min="1" max="100000000" placeholder="不限"></label>
+              <label>最近发布（天）<input name="within" type="number" min="1" max="36500" placeholder="不限"></label>
+              <label class="blacklist-check"><input type="checkbox" checked name="use_blacklist">使用搜索黑名单</label>
+              <div class="insight-actions"><button class="button primary">应用筛选</button><button type="button" id="clear-rank" class="button secondary">重置</button></div>
+            </form>
+            <p class="result-note" role="status" id="filter-note"></p>
+          </details>
+          <div id="rank-summary"></div>
+          <div class="insight-toolbar rank-nav"><p class="result-note" role="status" id="rank-note"></p>
+            <nav id="rank-pages" class="rank-pager" aria-label="排行榜翻页"></nav></div>
+          <div class="compare-bar" id="compare-bar" hidden>
+            <span id="compare-label" role="status"></span>
+            <button class="button primary" id="open-compare">对比趋势</button>
+            <button class="button secondary" id="clear-compare">清空</button>
+          </div>
           <div id="rank-list"></div>
+          <nav id="rank-bottom" class="rank-pager" aria-label="榜单底部翻页"></nav>
         </section>
         <section id="trend-view" hidden>
           <section class="quality" id="quality" aria-labelledby="quality-title">
             <div class="insight-toolbar">
               <h2 id="quality-title">收藏数据质量</h2>
               <div class="insight-actions">
+                <button id="quality-ex" class="button secondary">只看 E/EX</button>
+                <button id="quality-nh" class="button secondary">只看 N 站</button>
                 <button id="quality-refresh" class="button secondary">统计两站数据</button>
                 <button id="quality-cancel" class="button secondary" hidden>取消统计</button>
               </div>
@@ -79,8 +133,28 @@
               <button class="button primary" id="view-trend">查看趋势</button>
             </form>
           </div>
+          <div class="compare-form">
+            <div id="compare-inputs"></div>
+            <button id="add-work" class="text-button">＋ 添加对比作品</button>
+            <span class="insight-help">最多 5 部，已匹配的双站版本只需添加一次。</span>
+          </div>
           <p class="result-note" id="trend-note" role="status">输入编号查询，或选择下方有读数的作品。</p>
-          <article class="chart-card" id="chart-card" hidden><h2 id="trend-title"></h2><div id="chart"></div></article>
+          <article class="chart-card" id="chart-card" hidden>
+            <h2 id="trend-title"></h2>
+            <div class="insight-toolbar chart-tools">
+              <nav id="chart-modes" class="rank-tabs" aria-label="指标">
+                <button data-view="total" aria-pressed="true">累计收藏</button>
+                <button data-view="delta">每日增量</button>
+                <button data-view="hour">每小时增速</button>
+                <button data-view="day">日均增速</button>
+                <button data-view="rank">排名历史</button>
+              </nav>
+              <select id="chart-site" aria-label="图表站点"><option value="both">双站对比</option><option value="primary">按所选站点</option><option value="ex">仅 E/EX</option><option value="nh">仅 N 站</option></select>
+            </div>
+            <p id="chart-method" class="insight-help" role="status"></p>
+            <div id="chart"></div>
+            <div id="trend-facts"></div>
+          </article>
           <div class="insight-toolbar"><h2>最近获得读数的作品</h2>
             <select id="recent-site" aria-label="最近读数站点"><option value="ex">E/EX</option><option value="nh">N 站</option></select>
           </div>

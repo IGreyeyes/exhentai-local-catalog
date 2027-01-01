@@ -111,6 +111,11 @@
     const extra=create("div","discover-card-info");
     if(item.reasons){
       for(const text of item.reasons)extra.append(create("span","reason",text));
+      if(item.heat){
+        const signal=item.heat;
+        extra.append(link(date(signal.at,true)+" · 查看收藏趋势 →",
+          "/trends?"+(signal.site==="nh"?"nid="+item.nid:"gid="+item.gid),"discovery-text"));
+      }
       extra.append(row(button("不感兴趣",()=>hide(item,"hide"),"discovery-text"),
         button("减少同类",()=>hide(item,"less"),"discovery-text")));
     }else if(item.alerts){
@@ -140,12 +145,13 @@
     const cards=create("div","saved-list view-thumbnails");
     cards.append(...data.items.map(item=>card(item,data,labels)));
     const messages={alerts:"这一组暂时没有提醒。",creator:"暂无符合当前筛选的作品。",
-      recommendations:data.seed?"没有找到共同作者、社团或题材的其他可推荐作品。":"暂无符合条件的推荐，可以调整已读选项或查看综合搜索。"};
+      recommendations:data.seed?"没有找到共同作者、社团或题材的其他可推荐作品。":data.mode!=="mix"&&!data.hot_candidates?
+        "暂无可比的正增长样本。可先同步收藏历史或开启分层采集。":"暂无符合条件的推荐，可以调整已读选项或查看综合搜索。"};
     list.replaceChildren(data.items.length?cards:empty(messages[page],"浏览全部作品","/?site="+(session.cross.ready?"all":"ex")));
     pick.update(data.items);
     $("discover-count").textContent=fmt(data.total)+" 部 · 第 "+data.page+" / "+data.pages+" 页"+
       (data.pending?" · 匹配索引准备中，当前仅显示 E/EX":"");
-    $("discover-list-title").textContent=({alerts:"提醒列表",creator:"作品目录",recommendations:data.seed?"相似作品":"推荐作品"})[page];
+    $("discover-list-title").textContent=({alerts:"提醒列表",creator:"作品目录",recommendations:data.seed?"相似作品":data.mode==="mix"?"推荐作品":"热门推荐"})[page];
     const nav=$("discover-pages");
     nav.hidden=data.pages<2;nav.replaceChildren();
     const prev=button("上一页",()=>change({page:data.page-1},true));
@@ -155,24 +161,55 @@
   }
   function recommendations(data){
     const similar=!!data.seed;
-    heading.textContent=similar?"相似作品":title;
+    const hot=data.mode!=="mix";
+    heading.textContent=similar?"相似作品":hot?(data.settings.personalized?"个性化热门":"热门发现"):title;
     subtitle.textContent=similar?"与《"+data.title+"》有共同作者、社团或题材的其他作品。":
       !data.settings.personalized?"个性化已关闭。按本地热度、增长和发布时间探索作品。":
-      data.personalized?"依据 "+fmt(data.samples)+" 部近期阅读或收藏作品和 "+fmt(data.following)+" 个关注对象推荐。":
+      data.personalized?"依据 "+fmt(data.samples)+" 部近期阅读或收藏作品、"+fmt(data.following)+" 个关注对象和 "+fmt(data.preferred.length)+" 个手动偏好标签推荐。":
       "先从本地热门和近期作品逛起。关注作者、加入收藏夹或标记阅读状态后，推荐会随之调整。";
     const toggle=(key,label)=>check(label,data.settings[key],async box=>{
       const result=await mutate("feedback",{action:"settings",settings:{...data.settings,[key]:box.checked}},"正在保存推荐设置…");
       if(!result)box.checked=!box.checked;
     });
     if(similar)actions.append(link("返回为你推荐","/recommendations","button secondary"));
-    else actions.append(toggle("personalized","个性化推荐"));
+    else{
+      const nav=create("nav","rank-tabs hot-modes");
+      nav.setAttribute("aria-label","推荐范围");
+      for(const [key,title] of [["mix","综合推荐"],["hot","个性化热门"],["surge","正在飙升"],["daily","结算精选"]]){
+        const b=button(title,()=>change({mode:key}),"");
+        b.setAttribute("aria-pressed",String(data.mode===key));
+        nav.append(b);
+      }
+      body.append(nav);
+      if(hot){
+        const info=create("p","discovery-hint");
+        info.append("找到 "+fmt(data.hot_candidates)+" 部有热度变化的候选 · ",
+          link("查看热门排行","/ranking?board="+(data.mode==="hot"?"live":data.mode)+"&site="+(data.ready?"nh":"ex")));
+        body.append(info);
+      }
+      actions.append(toggle("personalized","个性化推荐"));
+      if(data.settings.personalized){
+        const tags=create("form","discovery-row hot-preferences"),field=create("input");
+        field.placeholder="偏好标签，用逗号分隔，如 artist:studio";
+        field.maxLength=2400;field.setAttribute("aria-label","偏好标签");field.value=data.preferred.join(", ");
+        const save=button("保存偏好标签");save.type="submit";
+        tags.onsubmit=e=>{
+          e.preventDefault();
+          const tags=field.value.split(/[,，]/).map(t=>t.trim()).filter(Boolean);
+          mutate("feedback",{action:"tags",tags},"正在保存偏好标签…");
+        };
+        tags.append(field,save);
+        body.append(tags,create("p","discovery-hint","可选填最多 12 个完整标签。留空保存可清除手动偏好。"));
+      }
+    }
     actions.append(toggle("skip_watched","排除看过"),toggle("skip_saved","排除已收藏"));
     const how=create("details","discover-details");
     how.append(create("summary","","推荐依据与反馈"),
-      create("p","discovery-hint","仅在本地处理。标签偏好占 30%，作者和社团占 25%，阅读与收藏偏好占 20%，热度和增长各占 10%，近期新作占 5%。从相关标签、热门和近期作品中选取候选，最多展示 240 部。"),
+      create("p","discovery-hint","仅在本地处理。综合评分按标签偏好 30%、作者和社团 25%、阅读与收藏习惯 20%、热度和增长各 10%、近期新作 5% 计算。最多展示 240 部。"),
+      create("p","discovery-hint","热门推荐从两站的 6 小时热榜、飙升榜、24 小时增长榜和最近 48 小时内的最新有效结算榜中选取。综合评分占 70%，热榜名次和增长量最高占 30%。同一作品取表现最强的一项，双站收藏数不相加。"),
       create("p","discovery-hint","默认跳过看过、已收藏、不看、黑名单和已隐藏的作品。「减少同类」还会降低相似题材和作者的权重。缺少可比读数时不计算增长。"),
       button("重置推荐偏好",()=>{
-        if(!confirm("清空不感兴趣、减少同类的反馈，恢复默认推荐选项？保留阅读记录、关注和收藏夹。")){
+        if(!confirm("清空偏好标签、不感兴趣、减少同类的反馈，恢复默认推荐选项？保留阅读记录、关注和收藏夹。")){
           note(feedback,"已取消重置。");return;
         }
         mutate("feedback",{action:"reset"},"正在重置推荐偏好…");

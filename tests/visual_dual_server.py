@@ -16,6 +16,7 @@ from test_desktop import make_library
 from test_nh_collector import source
 import nh_api
 import nh_catalog
+import daily_rank
 
 TITLES = ["白昼航线", "在落雪之前", "琥珀观测站", "风穿过的岛", "小镇来信",
           "北纬三十度", "潮声纪事", "第七次日出", "远行手册", "夜航日记", "海边的小屋", "夏天的信号"]
@@ -76,11 +77,43 @@ def library(root):
     return catalog
 
 
+def sample_heat(catalog):
+    """Deterministic three-hour intervals for the optional hot-board walkthrough."""
+    end = int(time.time())-120
+    with closing(sqlite3.connect(catalog.path.parent/"nh-catalog.sqlite3")) as db,db:
+        db.execute("DELETE FROM favorite_history")
+        for nid, in db.execute("SELECT id FROM works").fetchall():
+            days = 100 if nid%5==0 else 12 if nid==1001 else nid%7+1
+            base = 1000+nid%43*60
+            readings=[]
+            for k in range(min(days,14)*8,-1,-1):
+                if nid==1001 and 15<=k<=37:
+                    continue
+                gain = (days*8-k)*(nid%9+1)+max(0,4-k)**2*(nid%17+1)
+                readings.append((nid,end-k*10800,base+gain))
+            db.executemany("INSERT INTO favorite_history VALUES(?,?,?)",readings)
+            if nid==1001:
+                db.executemany("INSERT INTO favorite_history VALUES(?,?,?)",
+                    [(nid,end-h*3600,1700 if h==2841 else 500+(3000-h)//4) for h in range(3000,720,-3)])
+            db.execute("UPDATE nh_details SET uploaded=?,favorites=?,checked_at=? WHERE id=?",
+                       (end-(130 if nid==1001 else days)*86400,readings[-1][2],end,nid))
+    with catalog.favorites.connection() as db:
+        db.execute("DELETE FROM favorite_history")
+        for gid in range(1,79):
+            rows=[(gid,end-k*10800,800+(120-k)*(gid%11+2)+max(0,4-k)**2*gid) for k in range(112,-1,-1)]
+            db.executemany("INSERT INTO favorite_history VALUES(?,?,?)",rows)
+            db.execute("INSERT OR REPLACE INTO favorites VALUES(?,?,?,'exhentai.org','','')",
+                       (gid,rows[-1][2],end))
+
+
 if __name__=="__main__":
     os.environ["EXCATALOG_NO_BACKGROUND_SYNC"]="1"
     with tempfile.TemporaryDirectory(prefix="excatalog-ui-") as temp:
         root=Path(temp)
         catalog=library(root)
+        heat = "--heat" in sys.argv
+        if heat:
+            sample_heat(catalog)
         def cover(url):
             i=int(url.split("/")[-2] if "thumb" in url else url.split("/")[-1].split(".")[0])
             # A cover may be requested by both catalogs concurrently.
@@ -105,6 +138,10 @@ if __name__=="__main__":
             server.cross.start()
             server.cross.thread.join()
             assert server.cross.state["ready"],server.cross.state
+            if heat:
+                for site in ("nh","ex"):
+                    for i in range(7):
+                        daily_rank.ensure(server.cross,site,daily_rank.cutoff(time.time())-i*86400)
             threading.Thread(target=server.serve_forever,daemon=True).start()
             print("http://127.0.0.1:"+str(server.server_port),flush=True)
             sys.stdin.readline()

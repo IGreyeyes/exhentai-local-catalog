@@ -17,9 +17,11 @@ from nh_api import integer
 from nh_catalog import normalize, prepare_tables, storage_message, title_indexes
 from sync_pack import digest
 import sync_blocks
+import daily_rank
 
 LABELS = {"ex_history":"E/EX 历史", "nh_catalog":"N 站目录", "nh_counts":"N 站收藏数",
-          "nh_matches":"自动匹配", "nh_history":"N 站历史"}
+          "nh_matches":"自动匹配", "nh_history":"N 站历史",
+          "ex_daily":"E/EX 每日结算", "nh_daily":"N 站每日结算"}
 MAX_LINE = 256 * 1024
 MAX_ROWS = 150_000_000
 SNAPSHOT_TIMEOUT = 120
@@ -28,7 +30,7 @@ SNAPSHOT_READ_LIMIT = 20  # Well below the collector's 60-second local retry win
 
 def visible(config, name):
     return ((not name.startswith("nh_") or config.get("share_nh", False))
-            and (not name.endswith("_history") or config.get("share_history", False)))
+            and (not name.endswith(("_history","_daily")) or config.get("share_history", False)))
 
 
 def streams(data):
@@ -74,6 +76,8 @@ def source_rows(db, name, now):
 def _valid(name, row, compact=False):
     if not isinstance(row,(list,tuple)) or len(row)<2 or not integer(row[0],1,2**53-1):
         return False
+    if name.endswith("_daily"):
+        return daily_rank.valid(row)
     if name.endswith("_history"):
         return integer(row[1],1,253402300799) and (len(row)==2 or len(row)==3 and integer(row[2],0))
     if not integer(row[1],0,0):
@@ -408,6 +412,9 @@ def publish(owner, preview=False):
         db = stack.enter_context(owner.store().connection())
         for key, path in sources:
             db.execute(f"ATTACH DATABASE ? AS {key}", (path.as_uri()+"?mode=ro",))
+        catalog = bool(config.get("share_history") and owner.cross)
+        if catalog:
+            db.execute("ATTACH DATABASE ? AS catalog", (owner.cross.catalog.path.as_uri()+"?mode=ro",))
         now = int(time.time())
         for name, label in LABELS.items():
             if not visible(config,name):
@@ -417,7 +424,9 @@ def publish(owner, preview=False):
             old = channels.get(name)
             target = owner.root/(name+".tmp")
             try:
-                full = write(target,name,source_rows(db,name,now),owner._progress)
+                rows = (daily_rank.public_rows(db,name[:2],now,preview=preview,catalog=catalog)
+                        if name.endswith("_daily") else source_rows(db,name,now))
+                full = write(target,name,rows,owner._progress)
                 same = old and full["sha256"]==old["full"]["sha256"]
                 if same and (preview or name!="nh_catalog" or sync_blocks.valid(old)):
                     continue
@@ -536,7 +545,12 @@ def _catalog(db, rows, summary):
 
 
 def _batch(db, name, rows, summary):
-    if name=="nh_catalog":
+    if name.endswith("_daily"):
+        for row in rows:
+            if len(row)>2:
+                daily_rank.save(db,name[:2],row,"subscription")
+                summary["daily"] = summary.get("daily",0)+1
+    elif name=="nh_catalog":
         _catalog(db,rows,summary)
     elif name=="nh_matches":
         db.executemany("DELETE FROM nh.feed_pairs WHERE gid=?", ((r[0],) for r in rows if len(r)==2))

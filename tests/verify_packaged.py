@@ -154,6 +154,19 @@ def verify(program_directory=None):
             post("/api/search/library",dict(action="remove",id=ref),token)
             report["discovery"] = "E-only folder search and export/import, reading summary and saved filter baseline"
             nh = get("/api/nh/collector")
+            if nh["plan"]["tiered"] or nh["plan"]["quick"]!=7 or nh["plan"]["daily"]!=45 or nh["plan"]["weekly"]!=90:
+                raise AssertionError("Layered collection must be opt-in with the documented windows")
+            for board in ("live","surge","potential","daily","revival","rate"):
+                hot = get("/api/ranking?site=ex&board="+board)
+                if hot["board"]!=board or "participants" not in hot:
+                    raise AssertionError("Packaged ranking was unavailable")
+            if "ex" not in get("/api/trend?gid=1")["metrics"]:
+                raise AssertionError("Packaged trend statistics missing")
+            if get(private+"recommendations?mode=hot")["total"]:
+                raise AssertionError("A single reading cannot establish positive growth")
+            if post("/api/ranking/backfill",dict(site="ex",offset=1),token)["positive"]:
+                raise AssertionError("An empty day cannot have positive growth")
+            report["hot_rankings"]="opt-in layered plan, E-only charts, verified empty rankings and local backfill"
             if nh["job"] or nh["scheduled"] or nh["busy"] or nh["has_key"]:
                 raise AssertionError("N tasks must not start on a new client")
             post("/api/nh/collector", {"action":"configure", "interval":7, "batch":60}, token)

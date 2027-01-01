@@ -169,6 +169,34 @@
                 <h2 id="schedule-title"><span data-symbol="clock-3"></span>定时采集</h2>
                 <button class="button secondary" id="schedule" disabled aria-pressed="false">开启定时采集</button>
               </div>
+              <form id="plan-form">
+                <label class="n-mode">采集方案
+                  <select id="plan-mode" disabled><option value="classic">常规定时</option><option value="tiered">分层刷新与采样</option></select>
+                </label>
+                <div id="tiered-options" hidden>
+                  <dl class="n-plan">
+                    <div><dt>发现新作</dt><dd>每小时 · 增量列表</dd></div>
+                    <div><dt>每 3 小时</dt><dd><label class="n-days">近 <input id="plan-quick" aria-label="每三小时刷新天数" type="number" min="1" max="3650" required> 天</label></dd></div>
+                    <div><dt>每天</dt><dd><label class="n-days">近 <input id="plan-daily" aria-label="分层每天刷新天数" type="number" min="1" max="3650" required> 天</label></dd></div>
+                    <div><dt>每周</dt><dd><label class="n-days">近 <input id="plan-weekly" aria-label="分层每周刷新天数" type="number" min="1" max="3650" required> 天</label></dd></div>
+                    <div><dt>历史轮查</dt><dd><label class="n-days">每 6 小时 <input id="plan-batch" aria-label="轮查每批页数" type="number" min="1" max="1000" required> 页</label></dd></div>
+                    <div><dt>重点采样</dt><dd><label class="n-days">每轮最多 <input id="plan-limit" aria-label="每轮重点采样上限" type="number" min="1" max="2000" required> 部</label></dd></div>
+                    <div><dt>历史采样</dt><dd><label class="n-days">每日另选 <input id="plan-samples" aria-label="每日历史采样上限" type="number" min="0" max="100000" required> 部</label></dd></div>
+                    <div><dt>历史热门门槛</dt><dd><label class="n-days"><input id="plan-hot" aria-label="历史采样热门门槛" type="number" min="1" max="1000000000" required> 收藏</label></dd></div>
+                    <div><dt>采样预算</dt><dd><label class="n-days">每日 <input id="plan-budget" aria-label="每日重点采样预算" type="number" min="1" max="100000" required> 次</label></dd></div>
+                    <div><dt>暂不可用</dt><dd><label class="n-days">每日复查 <input id="plan-recheck" aria-label="每日复查上限" type="number" min="0" max="1000" required> 部</label></dd></div>
+                  </dl>
+                  <p class="n-help">每 3 小时检查追踪列表、总收藏前 100、增速提升前 100 和增长作品。按热度每 3、6 或 24 小时采样，跳过已有新读数的作品。</p>
+                  <p class="n-help">历史采样可同时开启，填 0 关闭。优先选取满一天未更新的新作和热门作品，与重点采样共用每日预算，含重试。自动补日期另用访问设置中的上限。暂不可用满 30 天才复查，填 0 关闭。</p>
+                  <div id="plan-live" class="n-help"></div>
+                </div>
+                <div class="n-actions">
+                  <button id="estimate-plan" type="button" class="button secondary" hidden>预估每日用量</button>
+                  <button id="save-plan" class="button secondary" disabled>保存方案</button>
+                </div>
+                <p id="plan-estimate" class="n-help" hidden></p>
+                <p id="plan-note" class="n-note" role="status"></p>
+              </form>
               <form id="windows">
                 <dl class="n-plan">
                   <div><dt>增量更新</dt><dd>每 6 小时</dd></div>
@@ -182,9 +210,22 @@
                 </div>
                 <p class="n-note" id="windows-note" role="status"></p>
               </form>
-              <p class="n-help">每批页数只限制定时历史补全，手动可持续到末页。收藏数全部已知时不再自动从头补全。速度按最近 12 次保存估算，暂停和限流等待不计入速度。</p>
+              <p class="n-help" id="classic-help">每批页数只限制定时历史补全，手动可持续到末页。收藏数全部已知时不再自动从头补全。速度按最近 12 次保存估算，暂停和限流等待不计入速度。</p>
               <p class="n-help" id="next-run"></p>
               <p class="n-note" id="schedule-note" role="status"></p>
+            </section>
+            <section class="n-box" aria-labelledby="tracking-title">
+              <div class="n-head">
+                <h2 id="tracking-title">重点追踪</h2>
+                <button class="button secondary" id="load-tracking">查看列表</button>
+              </div>
+              <p class="n-help">只保存在当前资料库。开启分层定时采集后按预算更新，添加作品不会立即请求源站。</p>
+              <form class="n-actions" id="tracking-form">
+                <input id="tracking-id" required inputmode="numeric" pattern="[1-9][0-9]{0,11}" placeholder="N 站作品编号" aria-label="追踪 N 站编号">
+                <button class="button secondary">加入追踪</button>
+              </form>
+              <p class="n-note" id="tracking-note" role="status"></p>
+              <div id="tracking-items"></div>
             </section>
             <section class="n-box" aria-labelledby="settings-title">
               <div class="n-head">

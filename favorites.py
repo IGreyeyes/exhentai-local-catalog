@@ -21,6 +21,7 @@ import re
 import secrets
 import sqlite3
 import observations
+import daily_rank
 import personal_library
 import collection_policy as policy
 import threading
@@ -483,6 +484,7 @@ class FavoriteStore:
                 CREATE INDEX IF NOT EXISTS record_status_opened_gid ON record_status(last_opened_at DESC,gid DESC);
             """)
             observations.install(db)
+            daily_rank.install(db)
             personal_library.install(db)
             columns = {row[1] for row in db.execute("PRAGMA table_info(favorites)")}
             for column in ("collector_id", "collector_name"):

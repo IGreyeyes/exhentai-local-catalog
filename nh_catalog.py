@@ -266,6 +266,8 @@ class NHIndex:
         self.preview_gate = threading.RLock()
         self.coverage_gate = threading.RLock()
         self.quality_gate = threading.RLock()
+        self.native_quality_gate = threading.RLock()
+        self.rank_gate = threading.RLock()
         self.review_gate = threading.RLock()
         self.discovery_gate = threading.RLock()
         self.alert_gate = threading.RLock()
@@ -285,7 +287,7 @@ class NHIndex:
     @contextmanager
     def pause_searches(self):
         with (self.search_gate, self.preview_gate, self.coverage_gate, self.quality_gate,
-              self.review_gate, self.discovery_gate, self.alert_gate):
+              self.native_quality_gate, self.review_gate, self.discovery_gate, self.alert_gate, self.rank_gate):
             yield
 
     def refresh(self):
@@ -296,7 +298,7 @@ class NHIndex:
                 self.info = metadata(self.path)
                 with closing(sqlite3.connect(self.path)) as db:
                     if db.execute("""SELECT count(*) FROM sqlite_master
-                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes','nh_tag_queue','nh_waiting_items')""").fetchone()[0] < 5:
+                            WHERE name IN ('inserted_detail','nh_smart_queue','search_changes','nh_tag_queue','nh_waiting_items','observed_at')""").fetchone()[0] < 6:
                         prepare_tables(db)
                         title_indexes(db)
                         db.commit()

@@ -198,7 +198,7 @@ def _describe(feed, start, packages, cache, reason, alternative):
 # These per-row budgets are estimates. Compressed length alone is misleading
 # for titles with repeated tags and histories containing many small numbers.
 ROW_SPACE = {"ex":512,"nh_catalog":1600,"nh_counts":224,"nh_matches":128,
-             "ex_history":64,"nh_history":64}
+             "ex_history":64,"nh_history":64,"ex_daily":256*1024,"nh_daily":256*1024}
 
 
 def space_plan(folder, packages):

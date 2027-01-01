@@ -119,3 +119,7 @@ body .saved-tag-section .creator-chip button {margin:0;border-left:1px solid var
   .watch-preset {justify-self:start}
   .discover-tabs button {font-size:13px;padding:6px 9px}
 }
+
+.hot-modes {display:flex;flex-wrap:wrap;gap:6px;margin:12px 0 18px}
+.hot-preferences input {flex:1 1 250px;width:100%}
+.discover-card-info .reason:first-child {font-weight:550}

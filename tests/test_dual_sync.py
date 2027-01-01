@@ -290,6 +290,39 @@ class DualFeedTests(unittest.TestCase):
             self.assertIn("已刷新", self.publisher.message)
             snapshot.assert_not_called()
 
+    def test_private_tracking_signed_daily_publication_and_repeated_sync(self):
+        import daily_rank
+        import insights
+        end = daily_rank.cutoff(self.stamp)
+        # Simulate a new day. Earlier releases must remain available after rollover.
+        with self.sender.favorites.connection() as db:
+            db.execute("DELETE FROM rank_days WHERE site='nh'")
+            db.execute("DELETE FROM rank_entries WHERE site='nh'")
+        with closing(sqlite3.connect(self.index.path)) as db, db:
+            db.executemany("INSERT OR REPLACE INTO favorite_history VALUES(?,?,?)",
+                           [(71,end-86400,0),(71,end,190),(71,end+5,250)])
+            db.execute("INSERT OR REPLACE INTO nh_state VALUES('tracking','[71]')")
+        self.publish()
+        rows = list(sync_channels.read(self.package("nh_daily"),"nh_daily"))
+        self.assertEqual(rows[-1],[end,0,1,1,end,[[71,end,190,end-86400,0]]])
+        self.run_sync()
+        with closing(sqlite3.connect(self.local.path)) as db:
+            self.assertNotIn("tracking",read_state(db))
+        cross = self.recipient.cross = CrossIndex(self.recipient,self.local)
+        self.addCleanup(cross.close)
+        cross.start()
+        cross.thread.join(10)
+        self.assertTrue(cross.state["ready"])
+        rank = insights.ranking(cross,dict(site=["nh"],board=["daily"]),end+18*3600)
+        self.assertEqual(rank["settlement"]["origin"],"subscription")
+        self.assertEqual(rank["items"][0]["rank"]["score"],190)
+        self.assertEqual(rank["items"][0]["nh_favorites"],190)
+        self.assertEqual(insights.trend(cross,dict(nid=["71"]),end+18*3600)["ranks"]["nh"][-1]["count"],1)
+        self.run_sync("current")
+        self.publisher.configure(dict(self.config,share_history=False))
+        names = json.loads(self.publisher.manifest())["manifest"]["channels"]
+        self.assertFalse(set(names) & {"nh_daily","ex_daily","nh_history","ex_history"})
+
     def test_private_discovery_stays_local_and_signed_changes_trigger_alerts(self):
         import discovery
         import discovery_alerts as alerts

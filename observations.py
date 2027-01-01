@@ -41,12 +41,14 @@ def install(db, *, nh=False):
     install_versions(db, nh)
     trigger = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='observe_update'").fetchone()
     if trigger and (not nh or "UPDATE OF" in trigger[0].upper()):
+        db.execute("CREATE INDEX IF NOT EXISTS observed_at ON favorite_history(stamp)")
         return
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""CREATE TABLE IF NOT EXISTS favorite_history(
             id INTEGER NOT NULL, stamp INTEGER NOT NULL, amount INTEGER NOT NULL CHECK(amount>=0),
             PRIMARY KEY(id,stamp)) WITHOUT ROWID""")
+        db.execute("CREATE INDEX IF NOT EXISTS observed_at ON favorite_history(stamp)")
         if trigger:
             # A date repair or deferred tag lookup must not replay an old observation.
             db.execute("DROP TRIGGER observe_update")

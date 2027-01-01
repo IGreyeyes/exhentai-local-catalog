@@ -2,7 +2,9 @@
 import math
 import time
 
-import dual_search
+import daily_rank
+import heat
+from rankings import ranking, growth as _growth
 from match_review import matches
 from observations import history
 
@@ -38,6 +40,30 @@ def quality(cross):
             "nh_updated":n.get("checked_at")}
 
 
+def _series(db, by_n, key, days, now):
+    if by_n:
+        row = db.execute("""SELECT l.gid,w.id,coalesce(nullif(d.english,''),w.title,d.japanese,w.jp),
+                    g.posted,d.uploaded
+                FROM nh.works w LEFT JOIN cx.links l ON l.nid=w.id LEFT JOIN gallery g ON g.gid=l.gid
+                LEFT JOIN nh.nh_details d ON d.id=w.id WHERE w.id=?""",(key,)).fetchone()
+    else:
+        row = db.execute("""SELECT g.gid,l.nid,coalesce(g.title,g.title_jpn),g.posted,d.uploaded
+                FROM gallery g LEFT JOIN cx.links l ON l.gid=g.gid
+                LEFT JOIN nh.nh_details d ON d.id=l.nid WHERE g.gid=?""",(key,)).fetchone()
+    if not row:
+        raise ValueError(("N 站" if by_n else "E/EX")+f" 本地目录未找到编号 {key}，请核对后重试。")
+    gid,nid,title,posted,uploaded = row
+    data = dict(gid=gid,nid=nid,title=title,days=days,now=now,primary="nh" if by_n else "ex",
+                ex=[],nh=[],metrics={},ranks={})
+    for site,schema,item,published in (("ex","collected",gid,posted),("nh","nh",nid,uploaded)):
+        if not item:
+            continue
+        data[site] = history(db,schema,item,days,now)
+        data["metrics"][site] = heat.points(db,schema,item,published,now,days)
+        data["ranks"][site] = daily_rank.history(db,site,item,days,now)
+    return data
+
+
 def trend(cross, query, now=None):
     now = int(time.time()) if now is None else now
     days = int(value(query,"days","30"))
@@ -45,54 +71,36 @@ def trend(cross, query, now=None):
         raise ValueError("请选择有效的趋势周期。")
     by_n = bool(value(query,"nid"))
     key = identifier(value(query,"nid" if by_n else "gid"))
-    ready = cross.state["ready"]
-    with cross.connection(empty=not by_n) as db:
-        if by_n:
-            row = db.execute("""SELECT l.gid,w.id,coalesce(d.english,w.title,d.japanese,w.jp)
-                FROM nh.works w LEFT JOIN cx.links l ON l.nid=w.id
-                LEFT JOIN nh.nh_details d ON d.id=w.id WHERE w.id=?""",(key,)).fetchone()
-        else:
-            row = db.execute("""SELECT g.gid,l.nid,coalesce(g.title,g.title_jpn)
-                FROM gallery g LEFT JOIN cx.links l ON l.gid=g.gid WHERE g.gid=?""",(key,)).fetchone()
-        if not row:
-            raise ValueError("本地目录未找到这个编号，请核对站点和编号。")
-        gid, nid, title = row
-        return dict(gid=gid, nid=nid, title=title, days=days, now=now,
-                    ex=history(db,"collected",gid,days,now),
-                    nh=history(db,"nh",nid,days,now) if ready else [])
+    choices = [(by_n,key)]
+    if len(query.get("compare",[]))>4:
+        raise ValueError("一次最多对比 5 部作品。")
+    for other in query.get("compare",[]):
+        source,_,num = other.partition(":")
+        if source not in ("ex","nh"):
+            raise ValueError("请选择对比作品的站点。")
+        choices.append((source=="nh",identifier(num)))
+    with cross.search_reader(cross.index.rank_gate,not any(n for n,_ in choices)) as db:
+        results = [_series(db,n,i,days,now) for n,i in choices]
+        if len({(w["gid"],w["nid"]) for w in results})!=len(results):
+            raise ValueError("同一作品或已配对版本只需添加一次。")
+        return dict(results[0],comparisons=results[1:])
 
 
-def _single(site):
-    if site == "nh":
-        return """SELECT l.gid,d.id AS nid,d.favorites AS amount,d.checked_at AS stamp,d.uploaded AS posted
-          FROM nh.nh_details d JOIN cx.native n ON n.id=d.id LEFT JOIN cx.links l ON l.nid=d.id
-          WHERE n.available=1 AND d.favorites IS NOT NULL"""
-    return f"""SELECT f.gid,l.nid,f.favorite_count AS amount,f.checked_at AS stamp,g.posted
-        FROM collected.favorites f JOIN gallery g ON g.gid=f.gid LEFT JOIN cx.links l ON l.gid=f.gid
-        WHERE {ACTIVE}"""
-
-
-def _growth(site, days, now):
-    window = days*DAY
-    tolerance = min(DAY,window//4)
-    table, col = ("nh","nid") if site == "nh" else ("collected","gid")
-    sql = f"""WITH latest AS ({_single(site)} AND stamp BETWEEN ? AND ?)
-        SELECT a.gid,a.nid,a.amount-h.amount AS score,h.amount AS baseline,
-            h.stamp AS start,a.stamp AS end
-        FROM latest a JOIN {table}.favorite_history h ON h.id=a.{col}
-        AND h.stamp=(SELECT max(b.stamp) FROM {table}.favorite_history b
-            WHERE b.id=a.{col} AND b.stamp BETWEEN a.stamp-? AND a.stamp-?)"""
-    return sql, (now-tolerance,now,window+tolerance,window)
-
-
-def reading_quality(cross, now=None):
+def reading_quality(cross, now=None, site_filter="all"):
     """On-demand, same snapshot and baseline windows as the growth ranking."""
     now = int(time.time()) if now is None else now
     report = {"at":now, "nh_pending":False}
-    with cross.search_reader(cross.index.quality_gate, True) as db:
-        ready = cross.state["ready"]
-        report["nh_pending"] = bool(not ready and cross.index.info.get("total"))
-        for site in (("ex","nh") if ready else ("ex",)):
+    if site_filter not in ("all","ex","nh"):
+        raise ValueError("请选择要统计的站点。")
+    for site in ("ex","nh"):
+        if site_filter not in ("all",site):
+            continue
+        gate = cross.index.native_quality_gate if site=="nh" else cross.index.quality_gate
+        with cross.search_reader(gate, True) as db:
+            ready = cross.state["ready"]
+            report["nh_pending"] = bool(not ready and cross.index.info.get("total"))
+            if site=="nh" and not ready:
+                continue
             if site == "ex":
                 source = (("cx.editions g" if ready else "gallery g") + """
                     LEFT JOIN collected.favorites f ON f.gid=g.gid
@@ -123,73 +131,3 @@ def reading_quality(cross, now=None):
                     params).fetchone())
             report[site] = data
     return report
-
-
-def _combined():
-    # Cumulative ranks are computed among ALL active works with measurements
-    # on each site, not just the intersection and never a single result page.
-    return f"""WITH ex_counts AS (
-          SELECT f.favorite_count AS amount,count(*) AS n FROM collected.favorites f
-          JOIN gallery g ON g.gid=f.gid WHERE {ACTIVE} GROUP BY f.favorite_count),
-        nh_counts AS (
-          SELECT d.favorites AS amount,count(*) AS n FROM nh.nh_details d JOIN cx.native n ON n.id=d.id
-          WHERE n.available=1 AND d.favorites IS NOT NULL GROUP BY d.favorites),
-        ex_pct AS (SELECT amount,100.0*sum(n) OVER (ORDER BY amount)/sum(n) OVER () AS pct FROM ex_counts),
-        nh_pct AS (SELECT amount,100.0*sum(n) OVER (ORDER BY amount)/sum(n) OVER () AS pct FROM nh_counts)
-        SELECT l.gid,l.nid,(x.pct+y.pct)/2 AS score,x.pct AS ex_pct,y.pct AS nh_pct
-          FROM cx.links l JOIN collected.favorites f ON f.gid=l.gid JOIN nh.nh_details d ON d.id=l.nid
-          JOIN cx.native n ON n.id=l.nid JOIN ex_pct x ON x.amount=f.favorite_count
-          JOIN nh_pct y ON y.amount=d.favorites WHERE n.available=1"""
-
-
-def ranking(cross, query, now=None):
-    explicit_now = now
-    now = int(time.time()) if now is None else now
-    board = value(query,"board","popular")
-    site = value(query,"site","ex")
-    days = int(value(query,"days","7"))
-    if board not in ("popular","combined","growth","new","recent") or site not in ("ex","nh") or days not in (1,7,30):
-        raise ValueError("请选择榜单、站点和统计周期。")
-    native = site == "nh" and board != "combined"
-    base = _single(site)
-    params = ()
-    order = "score DESC,gid DESC,nid DESC"
-    window = days*DAY
-    tolerance = min(DAY,window//4)
-    with cross.connection(empty=not native and board!="combined") as db:
-        if board == "combined":
-            sql = _combined()
-        elif board == "growth":
-            sql, params = _growth(site, days, now)
-        else:
-            sql = "SELECT *,amount AS score FROM ("+base+")"
-            if board == "new":
-                sql += " WHERE posted BETWEEN ? AND ?"
-                params = (now-window,now)
-            if board == "recent":
-                order = "stamp DESC,gid DESC,nid DESC"
-        limit = min(100,max(1,int(value(query,"limit","30"))))
-        # A bounded list keeps the percentile sort and daily growth calculation
-        # single-pass. The order is global even when only the first 100 are shown.
-        key = (cross.version(),board,site,days,explicit_now)
-        cached = cross.rank_cache.get(key)
-        if cached and value(query,"refresh")!="1" and time.monotonic()-cached[0]<60:
-            rows = cached[1]
-            snapshot = cached[2]
-        else:
-            rows = db.execute("SELECT * FROM ("+sql+") ORDER BY "+order+" LIMIT 100",params).fetchall()
-            snapshot = now
-            if len(cross.rank_cache)>=12 and key not in cross.rank_cache:
-                del cross.rank_cache[next(iter(cross.rank_cache))]
-            cross.rank_cache[key] = (time.monotonic(),rows,snapshot)
-        rows = rows[:limit]
-        items = []
-        for r in rows:
-            if board == "growth" and r["score"] <= 0:
-                continue
-            item = dual_search.card(db,r["gid"],r["nid"],prefer_n=native)
-            item["rank"] = {**dict(r),"position":len(items)+1}
-            items.append(item)
-        return dict(board=board, site=site, days=days, now=snapshot, items=items, tolerance=tolerance,
-                    accumulating=board=="growth" and not rows, limit=limit,
-                    tag_labels=dual_search.labels(cross.catalog,[t for i in items for t in i["tags"]]))

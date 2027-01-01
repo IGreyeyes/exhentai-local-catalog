@@ -94,7 +94,7 @@ class ReleaseHistory:
         for index in range(2):
             request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "ExCatalog/" + APP_VERSION})
             try:
-                handler = self.network.handler(direct_fallback=bool(index)) if self.network is not None else (ProxyHandler() if not index else ProxyHandler({}))
+                handler = self.network.handler() if self.network is not None else ProxyHandler()
                 with build_opener(handler).open(request, timeout=15) as response:
                     raw = response.read(3 * 1024**2 + 1)
                 if len(raw) > 3 * 1024**2:

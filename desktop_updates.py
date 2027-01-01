@@ -6,7 +6,7 @@ from http.client import HTTPResponse, IncompleteRead, RemoteDisconnected
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import ProxyHandler, Request, build_opener
-from network_settings import NetworkSettings
+from network_settings import NetworkSettings, proxy_handler
 import ctypes
 import errno
 import hashlib
@@ -44,6 +44,36 @@ class UpdateCancelled(Exception):
     pass
 
 
+class UpdateProxyHandler(ProxyHandler):
+    """Use the current network settings for each request, including redirects."""
+
+    def __init__(self, network, report):
+        super().__init__({})
+        self.network = network
+        self.report = report
+
+    def _route(self, request):
+        config = self.network.snapshot()
+        handler = proxy_handler(config)
+        handler.add_parent(self.parent)
+        origin = request.host
+        apply_proxy = getattr(handler, request.type + "_open", None)
+        response = apply_proxy(request) if apply_proxy else None
+        # urllib changes the connection host for both HTTP proxies and HTTPS tunnels.
+        if request.host != origin:
+            route = "自定义代理" if config["enabled"] else "系统代理"
+        elif config["enabled"]:
+            route = "直接连接（按代理列表）"
+        elif config["fallback"] == "system":
+            route = "直接连接（跟随系统）"
+        else:
+            route = "直接连接"
+        self.report(route)
+        return response
+
+    http_open = https_open = _route
+
+
 def retryable_network_error(error):
     if isinstance(error, HTTPError):
         return error.code in {408, 429, 500, 502, 503, 504}
@@ -58,7 +88,7 @@ def retryable_network_error(error):
 
 def network_failure_message(action):
     return (f"{action}失败：GitHub 连接中断、超时或服务暂不可用，已自动重试 {NETWORK_ATTEMPTS - 1} 次。"
-            "请确认系统代理已开启且可访问 GitHub，然后重试；也可在本项目发布页手动下载 "
+            "请检查「网络代理」设置和 GitHub 连接后重试。也可在本项目发布页手动下载 "
             f"{PACKAGE_NAME}。手动更新前关闭应用，只替换程序文件，保留 data、logs、backups 和作品目录压缩包。")
 
 
@@ -200,17 +230,12 @@ class ClientUpdater:
         self._startup_prompted = False
         self._startup_thread = None
         self.network = NetworkSettings(data_root)
-        # Kept as injectable system-mode openers for the existing retry policy.
-        self.opener = build_opener(ProxyHandler())
-        self.direct_opener = build_opener(ProxyHandler({}))
         self.history = ReleaseHistory(network=self.network)
         self._api_limited_until = 0
 
-    def _network_opener(self, attempt):
-        config = self.network.snapshot()
-        if config["enabled"] or config["fallback"] == "direct":
-            return build_opener(self.network.handler())
-        return self.opener if attempt % 2 == 0 else self.direct_opener
+    def _open(self, request, *, report_route):
+        opener = build_opener(UpdateProxyHandler(self.network, report_route))
+        return opener.open(request, timeout=NETWORK_TIMEOUT)
 
     def _check_cancelled(self):
         if self._cancel.is_set():
@@ -218,9 +243,9 @@ class ClientUpdater:
 
     def _retry_delay(self, attempt):
         if attempt:
-            if self.state["phase"] == "checking":
-                self.state["message"] = f"连接中断，正在第 {attempt}/{NETWORK_ATTEMPTS - 1} 次重试检查…"
-            self._cancel.wait(min(2 ** (attempt - 1), 4))
+            delay = min(2 ** (attempt - 1), 4)
+            self.state["message"] = f"连接中断，{delay} 秒后进行第 {attempt}/{NETWORK_ATTEMPTS - 1} 次重试…"
+            self._cancel.wait(delay)
         self._check_cancelled()
 
     @contextmanager
@@ -233,11 +258,13 @@ class ClientUpdater:
         self._check_cancelled()
         cancelled = self._cancel
         inbox = queue.Queue(maxsize=4)
-        opener = self._network_opener(attempt)
+        action = "正在连接下载服务器" if self.state["phase"] == "downloading" else "正在检查客户端更新"
+        retry = f"（第 {attempt}/{NETWORK_ATTEMPTS - 1} 次重试）" if attempt else ""
+        self.state.update(connection="", message=action + retry + "…")
 
         def receive():
             try:
-                with opener.open(request, timeout=NETWORK_TIMEOUT) as response:
+                with self._open(request, report_route=inbox.put) as response:
                     inbox.put(response)
                     remaining = limit
                     read = response.read1 if isinstance(response, HTTPResponse) else response.read
@@ -269,6 +296,10 @@ class ClientUpdater:
                     continue
                 if isinstance(item, Exception):
                     raise item
+                if isinstance(item, str):
+                    # Keep late redirects of a cancelled request out of the next job.
+                    self.state["connection"] = item
+                    continue
                 return item
 
         threading.Thread(target=receive, name="client-update-network", daemon=True).start()
@@ -509,8 +540,9 @@ class ClientUpdater:
             if self._cancel.is_set():
                 self.state = {"phase": "cancelled", "message": CANCELLED_CHECK, "percent": 0}
             elif failure:
-                self.state = {"phase": "error", "message": str(failure), "percent": 0}
+                self.state.update(phase="error", message=str(failure), percent=0)
             else:
+                release["connection"] = self.state["connection"]
                 self.release = release
                 self.state = {"phase": "checked", "message": "检查完成。", "percent": 100, "release": release}
             if startup:
@@ -538,9 +570,8 @@ class ClientUpdater:
         """Resume interrupted transfers, then verify the complete release digest."""
         digest, count = hashlib.sha256(), 0
         size = self.release["size"]
+        self.state.update(downloaded=0, total=size)
         for attempt in range(NETWORK_ATTEMPTS):
-            if attempt:
-                self.state["message"] = f"连接中断，正在第 {attempt}/{NETWORK_ATTEMPTS - 1} 次重试下载，保留已下载进度…"
             self._retry_delay(attempt)
             headers = {"User-Agent": "ExCatalog/" + APP_VERSION, "Accept-Encoding": "identity"}
             if count:
@@ -561,10 +592,10 @@ class ClientUpdater:
                     elif status == 200:
                         if count:
                             count, digest = 0, hashlib.sha256()
-                            self.state["percent"] = 0
+                            self.state.update(downloaded=0, percent=0)
                     else:
                         raise ValueError("更新包下载响应不正确，已拒绝安装。")
-                    self.state["message"] = "正在下载并校验客户端…"
+                    self.state["message"] = "正在续传并校验客户端…" if count else "正在下载并校验客户端…"
                     with archive.open("ab" if count else "wb") as output:
                         for chunk in chunks:
                             self._check_cancelled()
@@ -573,7 +604,7 @@ class ClientUpdater:
                                 raise ValueError("下载包大小与 GitHub 发布信息不符。")
                             output.write(chunk)
                             digest.update(chunk)
-                            self.state["percent"] = min(95, int(count * 95 / size))
+                            self.state.update(downloaded=count, percent=min(95, int(count * 95 / size)))
                 if count != size:
                     raise IncompleteRead(b"", size - count)
                 break
@@ -612,7 +643,7 @@ class ClientUpdater:
             (self.workspace / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
             with self._control:
                 self._check_cancelled()
-                self.state = {"phase": "ready", "message": "新版已准备好，点击「安装并重新打开」完成更新。", "percent": 100}
+                self.state.update(phase="ready", message="新版已准备好，点击「安装并重新打开」完成更新。", percent=100)
                 self.lock.release()
         except Exception as error:
             if self.workspace:
@@ -622,7 +653,8 @@ class ClientUpdater:
                 if self._cancel.is_set():
                     self.state = {"phase": "cancelled", "message": CANCELLED_DOWNLOAD, "percent": 0}
                 else:
-                    self.state = {"phase": "error", "message": str(error), "percent": 0}
+                    self.state = {"phase": "error", "message": str(error), "percent": 0,
+                                  "connection": self.state.get("connection", "")}
                 self.lock.release()
 
     def launch_installer(self):

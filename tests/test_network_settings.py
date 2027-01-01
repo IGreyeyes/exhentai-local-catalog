@@ -5,8 +5,10 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
+import hashlib
 import json
 import os
+import socket
 import sqlite3
 import tempfile
 import threading
@@ -226,8 +228,11 @@ class NetworkTests(unittest.TestCase):
         from release_history import ReleaseHistory
         updater = ClientUpdater(self.root)
         self.network.save(self.config)
-        for attempt in range(4):
-            self.assertTrue(any(isinstance(handler, ExplicitProxyHandler) for handler in updater._network_opener(attempt).handlers))
+        with patch.object(updater, "_retry_delay"), self.assertRaises(ValueError):
+            updater.check()
+        self.assertEqual(len(self.proxy.calls), 4)
+        self.assertEqual(updater.status()["connection"], "自定义代理")
+        self.assertNotIn(self.config["password"], str(updater.status()))
         history = ReleaseHistory(network=self.network)
         handlers = []
         with patch("release_history.build_opener") as opener:
@@ -249,7 +254,7 @@ class NetworkTests(unittest.TestCase):
         from release_history import ReleaseHistory
         self.network.save(self.config)
         updater = ClientUpdater(self.root)
-        with patch("desktop_updates.time.sleep"), self.assertRaises(ValueError):
+        with patch.object(updater, "_retry_delay"), self.assertRaises(ValueError):
             updater.check()
         self.assertEqual(len(self.proxy.calls), NETWORK_ATTEMPTS)
         self.assertTrue(all(command == "CONNECT" and target == "api.github.com:443" for command, target, _ in self.proxy.calls))
@@ -258,6 +263,82 @@ class NetworkTests(unittest.TestCase):
             ReleaseHistory(network=self.network)._request("https://api.github.com/")
         self.assertEqual(len(self.proxy.calls), 2)
         self.assertTrue(all(command == "CONNECT" and target == "api.github.com:443" for command, target, _ in self.proxy.calls))
+
+    def test_system_proxy_is_refreshed_after_launch_and_never_skipped_on_retry(self):
+        from desktop_updates import ClientUpdater
+        from release_history import ReleaseHistory
+        with patch("urllib.request.getproxies", return_value={}):
+            updater = ClientUpdater(self.root)
+        settings = {"https": f"http://127.0.0.1:{self.proxy.server_port}"}
+        connect = socket.create_connection
+
+        def local_only(address, *args, **kwargs):
+            self.assertEqual(address, ("127.0.0.1", self.proxy.server_port))
+            return connect(address, *args, **kwargs)
+
+        with patch("urllib.request.getproxies", return_value=settings), patch("urllib.request.proxy_bypass", return_value=False), \
+                patch("socket.create_connection", side_effect=local_only), patch.object(updater, "_retry_delay"):
+            updater.start_startup_check()
+            updater._startup_thread.join(5)
+            self.assertEqual(updater.startup_status()["phase"], "failed")
+            self.assertEqual(updater.status()["connection"], "系统代理")
+            with self.assertRaises(ValueError):
+                updater.check()
+            with self.assertRaises(ValueError):
+                updater._public_request("https://github.com/test-release")
+            updater.release = {"url": "https://github.com/test-package", "size": 10}
+            with self.assertRaises(ValueError):
+                updater._download_archive(self.root / "test.zip")
+            with self.assertRaises(ValueError):
+                ReleaseHistory(network=self.network)._request("https://api.github.com/")
+        self.assertEqual([(method, target) for method, target, _ in self.proxy.calls],
+                         [("CONNECT", "api.github.com:443")] * 8 + [("CONNECT", "github.com:443")] * 8
+                         + [("CONNECT", "api.github.com:443")] * 2)
+
+    def test_redirect_and_download_retry_use_updated_proxy_ports(self):
+        from desktop_updates import ClientUpdater
+        updater = ClientUpdater(self.root)
+        other, thread = start_proxy()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(other.server_close)
+        self.addCleanup(other.shutdown)
+        self.proxy.response_code = 302
+        self.proxy.redirect = "http://asset.invalid/archive"
+        other.body = b"package"
+        updater.release = {"url": "http://release.invalid/download", "size": len(other.body),
+                           "sha256": hashlib.sha256(other.body).hexdigest()}
+        first = {"http": f"http://127.0.0.1:{self.proxy.server_port}"}
+        second = {"http": f"http://127.0.0.1:{other.server_port}"}
+        archive = self.root / "download.zip"
+        with patch("urllib.request.proxy_bypass", return_value=False), \
+                patch("urllib.request.getproxies", side_effect=[first, second, first, second]), \
+                patch.object(updater, "_retry_delay"):
+            updater._download_archive(archive)
+            self.assertEqual(other.calls[0][1], self.proxy.redirect)
+            self.proxy.response_code, self.proxy.redirect = 503, ""
+            updater._download_archive(archive)
+        self.assertEqual(other.calls[1][1], updater.release["url"])
+        self.assertEqual(archive.read_bytes(), other.body)
+        self.assertEqual(updater.status()["connection"], "系统代理")
+        self.assertEqual(updater.status()["downloaded"], len(other.body))
+
+    def test_update_route_respects_explicit_direct_domain_list_and_system_exclusions(self):
+        from desktop_updates import ClientUpdater
+        updater = ClientUpdater(self.root)
+        with patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:12345"}), \
+                patch("urllib.request.proxy_bypass", return_value=True):
+            for config, label in ((DEFAULTS, "直接连接（跟随系统）"),
+                                  ({**DEFAULTS, "fallback": "direct"}, "直接连接"),
+                                  ({**self.config, "domains": ["other.invalid"]}, "直接连接（按代理列表）"),
+                                  ({**self.config, "domains": ["github.com"]}, "自定义代理")):
+                routes = []
+                request = Request("https://api.github.com/")
+                with self.subTest(route=label), patch.object(updater.network, "snapshot", return_value=config), \
+                        patch("urllib.request.HTTPSHandler.https_open", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+                    updater._open(request, report_route=routes.append)
+                self.assertEqual(routes, [label])
+                expected = f"127.0.0.1:{self.proxy.server_port}" if label == "自定义代理" else "api.github.com"
+                self.assertEqual(request.host, expected)
 
 
 class NetworkApiTests(unittest.TestCase):

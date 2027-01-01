@@ -166,7 +166,7 @@ class ReleaseHistoryTests(unittest.TestCase):
             updater=ClientUpdater(directory)
             document={"tag_name":"v"+NEXT_VERSION,"body":"- 最新功能","assets":[{"name":"ExCatalog-Windows-x64.zip","size":4,"digest":"sha256:"+"0"*64,"browser_download_url":f"https://github.com/{REPOSITORY}/releases/download/v{NEXT_VERSION}/ExCatalog-Windows-x64.zip"}]}
             from io import BytesIO
-            with patch.object(updater.opener,"open",return_value=BytesIO(json.dumps(document).encode())),patch.object(updater.history,"refresh",side_effect=ValueError("模拟离线")) as refresh:
+            with patch.object(updater,"_open",return_value=BytesIO(json.dumps(document).encode())),patch.object(updater.history,"refresh",side_effect=ValueError("模拟离线")) as refresh:
                 result=updater.check()
             self.assertTrue(result["available"])
             self.assertEqual(result["sha256"],"0"*64)

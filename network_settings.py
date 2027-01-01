@@ -208,13 +208,10 @@ class NetworkSettings:
             self._signature = None
             return self.status()
 
-    def handler(self, legacy_proxy="", direct_fallback=False):
+    def handler(self, legacy_proxy=""):
         config = self.snapshot()
-        if not config["enabled"] and config["fallback"] == "system":
-            if legacy_proxy:
-                return ProxyHandler({"http": legacy_proxy, "https": legacy_proxy})
-            if direct_fallback:
-                return ProxyHandler({})
+        if legacy_proxy and not config["enabled"] and config["fallback"] == "system":
+            return ProxyHandler({"http": legacy_proxy, "https": legacy_proxy})
         return proxy_handler(config)
 
     def test(self, values, target, cover_url=None):

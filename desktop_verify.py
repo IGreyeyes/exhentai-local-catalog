@@ -51,19 +51,22 @@ def verify_first_run(report_path):
                 raise AssertionError("Update UI did not reach " + condition)
 
             stalled = threading.Event()
-            def stall(*args, **kwargs):
+            def stall(request, *, report_route):
+                report_route("系统代理")
                 stalled.set()
                 release_network.wait(20)
                 return io.BytesIO(b"")
 
             updater = api._updates
             wait_ui("!!document.querySelector('#client-check-update:enabled')")
-            updater.opener.open = stall
+            updater._open = stall
             window.evaluate_js("document.querySelector('#client-check-update').click()")
             assert stalled.wait(3)
             wait_ui("document.querySelector('#client-notes-read').textContent==='取消检查'")
+            wait_ui("document.querySelector('#client-update-transfer').textContent==='系统代理'")
             window.evaluate_js("document.querySelector('#client-notes-read').click()")
             wait_ui("document.querySelector('#client-update-title').textContent==='已取消检查'")
+            wait_ui("document.querySelector('#client-update-transfer').hidden")
             assert updater.status()["phase"] == "cancelled" and not updater.lock.locked()
             report["checks"].append("cancelled a stalled release check in WebView2 before the connection returned")
 
@@ -72,14 +75,16 @@ def verify_first_run(report_path):
             future = ".".join([*APP_VERSION.split(".")[:2], str(int(APP_VERSION.split(".")[2]) + 1)])
             asset = {"name": PACKAGE_NAME, "size": 1, "digest": "sha256:" + "0"*64,
                      "browser_download_url": f"https://github.com/{REPOSITORY}/releases/download/v{future}/{PACKAGE_NAME}"}
-            updater.opener.open = lambda *a, **kw: io.BytesIO(json.dumps({"tag_name": "v"+future, "assets": [asset]}).encode())
+            updater._open = lambda *a, **kw: io.BytesIO(json.dumps({"tag_name": "v"+future, "assets": [asset]}).encode())
             window.evaluate_js("document.querySelector('#client-retry-check').click()")
             wait_ui("!document.querySelector('#client-install-update').hidden")
             stalled.clear()
-            updater.opener.open = stall
+            updater._open = stall
             window.evaluate_js("document.querySelector('#client-install-update').click()")
             assert stalled.wait(3)
             wait_ui("document.querySelector('#client-notes-read').textContent==='取消更新'")
+            wait_ui("document.querySelector('#client-update-transfer').textContent.includes('系统代理 · 已下载')")
+            report["checks"].append("update dialog shows the active route and download size and clears stale status on cancel")
             assert updater.state["phase"] == "downloading"
             report["closing_with_stalled_download"] = True
 
@@ -225,10 +230,10 @@ def verify_desktop(report_path, fixture_root=None):
             raise AssertionError("Packaged cross-catalog index unavailable")
         api = DesktopApi(session)
         startup_requests=[]
-        def mock_release(request,timeout):
+        def mock_release(request,**kwargs):
             startup_requests.append(request.full_url)
             return io.BytesIO(json.dumps({"tag_name":APP_VERSION,"body":"隔离验证：当前版本已是最新版。"}).encode())
-        api._updates.opener.open=mock_release
+        api._updates._open=mock_release
         notes_pending = api._updates.info()["show_notes"]
         expected_view = session.server.catalog.favorites.get_record_view() or "thumbnails"
         report["initial_saved_view"] = expected_view
@@ -498,7 +503,7 @@ def verify_desktop(report_path, fixture_root=None):
                         super().__init__(raw)
                         self.url=url;self.headers=headers or {};self.status=200
                     def geturl(self):return self.url
-                def mock_public_release(request,timeout):
+                def mock_public_release(request,**kwargs):
                     address=request.full_url
                     public_requests.append(address)
                     if address.startswith('https://api.github.com/'):
@@ -514,8 +519,7 @@ def verify_desktop(report_path, fixture_root=None):
                 updater=api._updates
                 old_release,old_limit=updater.release,updater._api_limited_until
                 try:
-                    with patch.object(updater,'_network_opener') as public_opener:
-                        public_opener.return_value.open.side_effect=mock_public_release
+                    with patch.object(updater, '_open', side_effect=mock_public_release):
                         for _ in range(2):
                             public=updater.check()
                             if not public['available'] or public['latest_version']!=future or public['sha256']!=fake_digest or public['size']!=15:

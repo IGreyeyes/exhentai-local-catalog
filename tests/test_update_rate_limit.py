@@ -57,15 +57,13 @@ class RateLimitUpdateTests(unittest.TestCase):
         self.api_enabled=False
         self.public_error=None
         self.final_url=None
-        self.opener=patch.object(self.updater.opener,'open',side_effect=self.respond)
+        self.opener=patch.object(self.updater,'_open',side_effect=self.respond)
         self.opener.start()
-        self.direct=patch.object(self.updater.direct_opener,'open',side_effect=self.respond)
-        self.direct.start()
         self.sleeps=patch('desktop_updates.ClientUpdater._retry_delay')
         self.sleeps.start()
 
     def tearDown(self):
-        self.opener.stop();self.direct.stop();self.sleeps.stop()
+        self.opener.stop();self.sleeps.stop()
         self.directory.cleanup()
 
     def respond(self,request,**options):
@@ -161,7 +159,7 @@ class RateLimitUpdateTests(unittest.TestCase):
         self.page_override=b'\xff'
         with self.assertRaisesRegex(ValueError,'内容无法读取'):self.check()
 
-    def test_public_check_retries_connection_errors_and_preserves_proxy_fallback(self):
+    def test_public_check_retries_only_the_interrupted_request(self):
         original=self.respond
         interrupted=False
         def respond(request,**options):
@@ -170,14 +168,15 @@ class RateLimitUpdateTests(unittest.TestCase):
                 interrupted=True
                 raise URLError(ConnectionResetError('simulated connection reset'))
             return original(request,**options)
-        with patch.object(self.updater.opener,'open',side_effect=respond),patch.object(self.updater.direct_opener,'open',side_effect=respond) as direct:
+        with patch.object(self.updater,'_open',side_effect=respond) as network:
             self.assertTrue(self.check()['available'])
-        self.assertEqual(direct.call_count,1)
+        self.assertEqual(network.call_count,5)
+        self.assertEqual(network.call_args_list[1].args[0].full_url, network.call_args_list[2].args[0].full_url)
 
     def test_fallback_digest_is_still_enforced_by_archive_download(self):
         release=self.check()
         self.assertTrue(release['available'])
-        with patch.object(self.updater.opener,'open',return_value=Response(b'bad',release['url'])):
+        with patch.object(self.updater,'_open',return_value=Response(b'bad',release['url'])):
             with self.assertRaisesRegex(ValueError,'SHA-256'):
                 self.updater._download_archive(self.root/'test-package.zip')
 

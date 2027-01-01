@@ -46,10 +46,21 @@
     const title=make("h2"),body=make("div","client-update-body"),notes=make("div","client-release-notes"),message=make("p","client-update-message"),progress=make("progress"),actions=make("div","client-update-actions"),close=make("button","button secondary","关闭"),install=make("button","button primary","下载并更新");
     const manual=make("a","button secondary","打开发布页手动下载");manual.id="client-manual-download";manual.target="_blank";manual.rel="noopener noreferrer";manual.hidden=true;
     const retry=make("button","button secondary","重新检查");retry.id="client-retry-check";retry.hidden=true;
+    const transfer=make("p","client-update-transfer");transfer.id="client-update-transfer";transfer.hidden=true;
+    function showTransfer(state){
+      const parts=[];
+      if(state?.connection)parts.push(state.connection);
+      if(state?.total){
+        const mib=bytes=>(bytes/1048576).toFixed(2);
+        parts.push(`已下载 ${mib(state.downloaded)} / ${mib(state.total)} MiB`);
+      }
+      transfer.textContent=parts.join(" · ");
+      transfer.hidden=!parts.length;
+    }
     title.id="client-update-title";message.id="client-update-message";dialog.setAttribute("aria-labelledby",title.id);dialog.setAttribute("aria-describedby",message.id);icon.setAttribute("aria-hidden","true");
     message.setAttribute("role","status");
     progress.max=100;progress.hidden=true;install.hidden=true;install.id="client-install-update";close.id="client-notes-read";
-    heading.append(eyebrow,title);header.append(icon,heading);body.append(notes,message,manual,progress);actions.append(retry,close,install);dialog.append(header,body,actions);document.body.append(dialog);
+    heading.append(eyebrow,title);header.append(icon,heading);body.append(notes,message,transfer,manual,progress);actions.append(retry,close,install);dialog.append(header,body,actions);document.body.append(dialog);
     let info=null,release=null,currentNotes=false,active=null,phase="idle",poll=null,startupPending=false,startupTimer=null,startupPolling=false,navigating=false;
     const guideLocation=()=>location.pathname==="/maintenance"&&new URLSearchParams(location.search).get("upload-guide")==="1";
     const guideVisible=()=>{const card=document.getElementById("cloud-upload-guide");return card&&!card.hidden;};
@@ -96,7 +107,7 @@
     });
     dialog.addEventListener("close",()=>{currentNotes=false;if(!navigating)pollStartupCheck();});
     addEventListener("catalog-upload-guide-done",pollStartupCheck);
-    function showRelease(){manual.hidden=true;retry.hidden=true;currentNotes=false;message.classList.remove("error");icon.textContent=release.available?"↑":"✓";close.textContent=release.available?"稍后更新":"关闭";title.textContent=release.available?`发现新版 v${release.latest_version}`:`当前版本 v${info.version}`;renderNotes(release.notes);message.textContent=release.available?(info.can_install?"是否现在更新？更新将保留本地资料；安装时安全退出，并自动重新打开客户端。":"当前正在运行源码，请用 GitHub Desktop 更新源码或从 Releases 下载完整客户端。"):"当前客户端已是最新发布版本，或比最新发布版本更新。";if(release.history_message)message.textContent+=" "+release.history_message;if(release.check_message)message.textContent+=" "+release.check_message;show();buttons();}
+    function showRelease(){manual.hidden=true;retry.hidden=true;currentNotes=false;message.classList.remove("error");icon.textContent=release.available?"↑":"✓";close.textContent=release.available?"稍后更新":"关闭";title.textContent=release.available?`发现新版 v${release.latest_version}`:`当前版本 v${info.version}`;renderNotes(release.notes);message.textContent=release.available?(info.can_install?"是否现在更新？更新将保留本地资料；安装时安全退出，并自动重新打开客户端。":"当前正在运行源码，请用 GitHub Desktop 更新源码或从 Releases 下载完整客户端。"):"当前客户端已是最新发布版本，或比最新发布版本更新。";if(release.history_message)message.textContent+=" "+release.history_message;if(release.check_message)message.textContent+=" "+release.check_message;showTransfer(phase==="ready"?null:release);show();buttons();}
     function fail(error){message.textContent=error.message||String(error);message.classList.add("error");offerManualDownload();show();}
     close.onclick=async()=>{
       if(active){cancelUpdate();return;}
@@ -108,6 +119,7 @@
       clearTimeout(poll);
       const task={kind,started,cancelling};
       active=task;
+      showTransfer(null);
       manual.hidden=retry.hidden=true;currentNotes=false;renderNotes("");
       icon.textContent="↻";message.classList.remove("error");
       title.textContent=cancelling?"正在取消":kind==="checking"?"正在检查客户端更新":kind==="installing"?"正在安装更新":"正在下载客户端更新";
@@ -122,6 +134,7 @@
           if(query||cancelling){
             active=null;progress.hidden=true;close.textContent="关闭";icon.textContent="!";
             title.textContent="暂时无法确认更新状态";
+            showTransfer(null);
             message.textContent="未能确认操作结果，请重新获取状态或关闭客户端。"+error.message;
             message.classList.add("error");retry.hidden=false;retry.textContent="重新获取状态";
             retry.onclick=()=>track(kind,api.client_update_status(),false,true);
@@ -131,8 +144,12 @@
         }
         if(active!==task)return;
         if(state.message)message.textContent=state.message;
+        showTransfer(state);
         if(state.phase==="cancelling"){task.cancelling=true;buttons();}
-        if(state.phase==="downloading"&&state.percent>0)progress.value=state.percent;
+        if(state.phase==="downloading"){
+          if(state.percent>0)progress.value=state.percent;
+          else progress.removeAttribute("value");
+        }
         if(["checking","downloading","cancelling","installing"].includes(state.phase)||state.installing){
           poll=setTimeout(()=>refresh(api.client_update_status(),true),state.phase==="cancelling"?120:450);
           return;

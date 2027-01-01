@@ -10,6 +10,7 @@
 .client-update-heading h2 {font-size:18px}
 .client-update-body {padding:20px 22px;overflow:auto;overscroll-behavior:contain}
 .client-update-message {font-size:13px;white-space:pre-line}
+.client-update-transfer {margin-top:8px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .client-update-body progress {margin-top:14px}
 .client-update-body a {overflow-wrap:anywhere}
 .client-update-actions {justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--line)}

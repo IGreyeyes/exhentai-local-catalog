@@ -2,7 +2,6 @@ from pathlib import Path
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, build_opener
 from unittest.mock import patch
 import hashlib
 import io
@@ -118,7 +117,7 @@ class ClientUpdateTests(unittest.TestCase):
             entered.set()
             if not finish.wait(5):raise TimeoutError("Test release check timed out")
             return io.BytesIO(document)
-        with patch.object(self.updater.opener,"open",side_effect=response) as network:
+        with patch.object(self.updater,"_open",side_effect=response) as network:
             self.updater.start_startup_check()
             self.assertTrue(entered.wait(2))
             self.assertEqual(self.updater.start_startup_check()["phase"],"checking")
@@ -130,21 +129,21 @@ class ClientUpdateTests(unittest.TestCase):
         self.assertFalse(self.updater.take_startup_prompt()["prompt"])
         self.assertIsNone(self.updater.workspace)
         reopened=updates.ClientUpdater(self.root)
-        with patch.object(reopened.opener,"open",return_value=io.BytesIO(document)) as network:
+        with patch.object(reopened,"_open",return_value=io.BytesIO(document)) as network:
             reopened.start_startup_check();reopened._startup_thread.join(5)
             self.assertEqual(network.call_count,1)
         self.assertTrue(reopened.take_startup_prompt()["prompt"])
 
     def test_startup_check_without_update_or_when_offline_stays_quiet(self):
-        with patch.object(self.updater.opener,"open",return_value=io.BytesIO(json.dumps({"tag_name":APP_VERSION}).encode())):
+        with patch.object(self.updater,"_open",return_value=io.BytesIO(json.dumps({"tag_name":APP_VERSION}).encode())):
             self.updater.start_startup_check();self.updater._startup_thread.join(5)
         self.assertEqual(self.updater.startup_status()["phase"],"completed")
         self.assertFalse(self.updater.take_startup_prompt()["prompt"])
         offline=updates.ClientUpdater(self.root)
-        with patch.object(offline.opener,"open",side_effect=TimeoutError("Offline test")) as network, patch.object(offline.direct_opener,"open",side_effect=TimeoutError("Offline test")) as direct, patch("desktop_updates.ClientUpdater._retry_delay"):
+        with patch.object(offline,"_open",side_effect=TimeoutError("Offline test")) as network, patch("desktop_updates.ClientUpdater._retry_delay"):
             offline.start_startup_check();offline._startup_thread.join(5)
             self.assertEqual(offline.start_startup_check()["phase"],"failed")
-            self.assertEqual(network.call_count + direct.call_count, updates.NETWORK_ATTEMPTS)
+            self.assertEqual(network.call_count, updates.NETWORK_ATTEMPTS)
         self.assertFalse(offline.take_startup_prompt()["prompt"])
 
     def wait_for_update(self, seconds=2):
@@ -166,14 +165,14 @@ class ClientUpdateTests(unittest.TestCase):
             return LateResponse(json.dumps(self.release()).encode())
 
         try:
-            with patch.object(self.updater.opener, "open", side_effect=stalled):
+            with patch.object(self.updater, "_open", side_effect=stalled):
                 self.updater.start_startup_check()
                 self.assertTrue(entered.wait(2))
                 self.assertEqual(self.updater.cancel()["phase"], "cancelling")
                 self.assertEqual(self.wait_for_update()["phase"], "cancelled")
             self.assertEqual(self.updater.start_startup_check()["phase"], "cancelled")
             self.assertFalse(self.updater.take_startup_prompt()["prompt"])
-            with patch.object(self.updater.opener, "open", return_value=io.BytesIO(json.dumps({"tag_name": APP_VERSION}).encode())):
+            with patch.object(self.updater, "_open", return_value=io.BytesIO(json.dumps({"tag_name": APP_VERSION}).encode())):
                 self.assertEqual(self.updater.check(background=True)["phase"], "checking")
                 self.assertFalse(self.wait_for_update()["release"]["available"])
         finally:
@@ -192,14 +191,12 @@ class ClientUpdateTests(unittest.TestCase):
                 original(3)  # Four seconds unless interrupted.
 
         with patch.object(self.updater, "_retry_delay", side_effect=delay), \
-                patch.object(self.updater.opener, "open", side_effect=TimeoutError()) as first, \
-                patch.object(self.updater.direct_opener, "open") as retry:
+                patch.object(self.updater, "_open", side_effect=TimeoutError()) as first:
             self.updater.check(background=True)
             self.assertTrue(waiting.wait(2))
             self.updater.cancel()
             self.assertEqual(self.wait_for_update()["phase"], "cancelled")
             self.assertEqual(first.call_count, 1)
-            retry.assert_not_called()
         self.assertIsNone(self.updater.release)
 
     def test_cancel_stalled_http_body_cleans_partial_and_allows_new_download(self):
@@ -232,7 +229,7 @@ class ClientUpdateTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         program = self.installed_fixture()
-        self.updater.opener = build_opener(ProxyHandler({}))
+        self.enterContext(patch("urllib.request.getproxies", return_value={}))
         self.updater.release = updates.release_info(self.release(raw))
         self.updater.release["url"] = f"http://127.0.0.1:{server.server_port}/archive"
         try:
@@ -271,7 +268,7 @@ class ClientUpdateTests(unittest.TestCase):
             self.updater.cancel()
             check_cancelled()
 
-        with patch("sys.frozen", True, create=True), patch.object(self.updater.opener, "open", return_value=io.BytesIO(raw)), \
+        with patch("sys.frozen", True, create=True), patch.object(self.updater, "_open", return_value=io.BytesIO(raw)), \
                 patch.object(updates, "unpack_package", side_effect=cancel_unpack):
             self.updater.prepare()
             self.assertEqual(self.wait_for_update()["phase"], "cancelled")
@@ -344,29 +341,24 @@ class ClientUpdateTests(unittest.TestCase):
         self.updater.release = updates.release_info(self.release(raw))
         if checksum:
             self.updater.release["sha256"] = checksum
-        with patch.object(self.updater.opener, "open", return_value=io.BytesIO(raw)), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
+        with patch.object(self.updater, "_open", return_value=io.BytesIO(raw)), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
             self.updater.prepare()
             self.assertTrue(self.updater.lock.acquire(timeout=5))
             self.updater.lock.release()
         return self.updater.state
 
-    def test_updater_uses_system_proxy_with_separate_direct_fallback(self):
-        with patch("desktop_updates.ProxyHandler", wraps=ProxyHandler) as handler:
-            updates.ClientUpdater(self.root)
-        self.assertEqual(handler.call_args_list[0].args, ())
-        self.assertEqual(handler.call_args_list[1].args, ({},))
-
-    def test_release_check_recovers_from_reset_and_uses_direct_fallback(self):
-        with patch.object(self.updater.opener, "open", side_effect=URLError(ConnectionResetError(10054, "simulated reset"))), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(json.dumps(self.release()).encode())) as direct, patch("desktop_updates.ClientUpdater._retry_delay"):
+    def test_release_check_recovers_from_reset(self):
+        responses = [URLError(ConnectionResetError(10054, "simulated reset")), io.BytesIO(json.dumps(self.release()).encode())]
+        with patch.object(self.updater, "_open", side_effect=responses) as network, patch.object(self.updater, "_retry_delay"):
             self.assertTrue(self.updater.check()["available"])
-        self.assertEqual(direct.call_count, 1)
+        self.assertEqual(network.call_count, 2)
         self.assertFalse(self.updater.lock.locked())
 
     def test_incomplete_release_response_is_retried(self):
         document = json.dumps(self.release()).encode()
         short = DownloadResponse(document[:37])
         short.headers["Content-Length"] = str(len(document))
-        with patch.object(self.updater.opener, "open", return_value=short), patch.object(self.updater.direct_opener, "open", return_value=io.BytesIO(document)), patch("desktop_updates.ClientUpdater._retry_delay"):
+        with patch.object(self.updater, "_open", side_effect=[short, io.BytesIO(document)]), patch("desktop_updates.ClientUpdater._retry_delay"):
             self.assertTrue(self.updater.check()["available"])
 
     def simulated_download(self, raw, responses, checksum=None):
@@ -381,7 +373,7 @@ class ClientUpdateTests(unittest.TestCase):
             if isinstance(value, Exception):
                 raise value
             return value
-        with patch.object(self.updater.opener, "open", side_effect=open_response), patch.object(self.updater.direct_opener, "open", side_effect=open_response), patch("desktop_updates.ClientUpdater._retry_delay"), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
+        with patch.object(self.updater, "_open", side_effect=open_response), patch("desktop_updates.ClientUpdater._retry_delay"), patch("sys.frozen", True, create=True), patch("sys.executable", str(program / "ExCatalog.exe")):
             self.updater.prepare()
             self.assertTrue(self.updater.lock.acquire(timeout=5))
             self.updater.lock.release()
@@ -447,12 +439,11 @@ class ClientUpdateTests(unittest.TestCase):
                 self.assertFalse(updates.retryable_network_error(error))
             if isinstance(error, HTTPError):
                 error.close()
-        with patch.object(self.updater.opener, "open", side_effect=HTTPError("https://example.invalid", 404, "not found", {}, None)) as network, patch.object(self.updater.direct_opener, "open") as direct:
+        with patch.object(self.updater, "_open", side_effect=HTTPError("https://example.invalid", 404, "not found", {}, None)) as network:
             with self.assertRaises(HTTPError) as failed:
                 self.updater.check()
             failed.exception.close()
         self.assertEqual(network.call_count, 1)
-        direct.assert_not_called()
         self.assertFalse(self.updater.lock.locked())
 
     def test_temporary_http_failure_retries_but_oversized_package_does_not(self):
@@ -489,7 +480,7 @@ class ClientUpdateTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            self.updater.opener = build_opener(ProxyHandler({}))
+            self.enterContext(patch("urllib.request.getproxies", return_value={}))
             self.updater.release = updates.release_info(self.release(raw))
             self.updater.release["url"] = f"http://127.0.0.1:{server.server_port}/package.zip"
             with patch("desktop_updates.ClientUpdater._retry_delay"):
@@ -536,7 +527,7 @@ class ClientUpdateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "正在退出"):
             self.updater.check(background=True)
         self.updater.set_closing(False)
-        with patch.object(self.updater.opener, "open", return_value=io.BytesIO(json.dumps(self.release()).encode())):
+        with patch.object(self.updater, "_open", return_value=io.BytesIO(json.dumps(self.release()).encode())):
             self.updater.start_startup_check()
             self.assertEqual(self.wait_for_update()["phase"], "checked")
         self.assertEqual(self.updater.cancel()["phase"], "cancelled")

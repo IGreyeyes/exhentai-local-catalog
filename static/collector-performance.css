@@ -1,0 +1,83 @@
+#collector-performance {
+  margin:0 0 16px;min-width:0;container-type:inline-size;
+  font-size:13px;color:var(--text);font-variant-numeric:tabular-nums
+}
+#collector-performance summary {cursor:pointer}
+#collector-performance>summary {flex-wrap:wrap}
+#collector-performance #perf-summary {overflow-wrap:anywhere}
+#collector-performance .perf-row,.perf-nav,.perf-form,.perf-legend {display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+#collector-performance .perf-row {justify-content:space-between}
+#collector-performance h3,#collector-performance h4 {margin:0;color:var(--ink);font-size:15px;font-weight:600}
+#collector-performance h4 {font-size:14px;margin:16px 0 8px}
+#collector-performance small {font-size:12px;color:var(--muted);font-weight:400}
+#collector-performance h3 small {margin-inline-start:6px;color:var(--positive);font-weight:500}
+#collector-performance .field-hint {margin:6px 0}
+#collector-performance .button,#collector-performance select,#perf-threshold {
+  min-height:34px;max-width:100%;font-size:13px;border-radius:6px;padding:5px 11px;line-height:1.5
+}
+#collector-performance select,#perf-threshold {border:1px solid var(--edge);background:var(--paper);color:var(--text)}
+#collector-performance :is(select,.button):disabled {cursor:default}
+#collector-performance .perf-feedback {color:var(--positive);margin:7px 0;overflow-wrap:anywhere}
+#collector-performance .perf-feedback:empty,#collector-performance .perf-table:empty {display:none}
+#collector-performance .perf-feedback.error {color:var(--accent)}
+#perf-warning,.perf-health,.perf-empty {margin:12px 0;padding:10px 14px;line-height:1.7;border-radius:6px;overflow-wrap:anywhere}
+#perf-warning,.perf-health {background:var(--notice);color:var(--gold)}
+.perf-empty {text-align:center;background:var(--aside);color:var(--muted)}
+.perf-section {margin:18px 0 0;border-top:1px solid var(--line);padding-top:16px}
+.perf-help {margin-top:12px}
+#collector-performance .perf-help summary {display:list-item;font-size:13px;font-weight:500;color:var(--text);padding:0;background:none}
+#collector-performance .perf-help p {color:var(--muted);margin:6px 0;font-size:12px;line-height:1.8}
+.perf-table {margin-top:10px}
+.perf-table table {border-collapse:collapse;width:100%;font-size:12px;color:var(--text);line-height:1.5}
+.perf-table th,.perf-table td {text-align:right;border-bottom:1px solid var(--line);padding:9px 6px;overflow-wrap:anywhere}
+.perf-table th {color:var(--muted);background:var(--aside);font-weight:500}
+.perf-table :is(th,td):first-child {text-align:left;padding-left:10px}
+.perf-table :is(th,td):last-child {padding-right:10px}
+.perf-table td:first-child {color:var(--ink);font-weight:600}
+.perf-table .perf-focus {color:var(--positive);font-weight:600}
+.perf-table .perf-bad {color:var(--accent);font-weight:600}
+.perf-caption {margin:9px 0}
+.perf-legend {gap:7px 18px;color:var(--muted);font-size:12px;margin:9px 0 4px}
+.perf-legend span::before {content:"";display:inline-block;width:13px;height:3px;background:var(--blue);margin:0 6px 3px 0}
+.perf-legend span:nth-child(2)::before {background:var(--positive)}
+.perf-legend span:nth-child(3)::before,.perf-legend span:nth-child(4)::before {background:var(--gold);height:10px;width:3px;margin-bottom:0}
+.perf-legend span:nth-child(4)::before {background:var(--accent)}
+#perf-chart {display:block;width:100%;height:242px;touch-action:pan-y;cursor:crosshair;font-size:11px}
+#perf-chart text {fill:var(--muted)}
+#perf-chart .perf-grid {stroke:var(--line);stroke-width:1}
+#perf-chart .perf-cross {stroke:var(--quiet);stroke-width:1;stroke-dasharray:3 3}
+#perf-chart .perf-alert {stroke:var(--accent);stroke-width:2}
+#perf-chart .perf-slow {stroke:var(--gold);stroke-width:2;stroke-dasharray:5 3}
+#perf-chart .perf-avg {stroke:var(--blue)}
+#perf-chart .perf-rate {stroke:var(--positive)}
+#perf-chart .perf-path {fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#perf-cursor {display:block;width:calc(100% - 64px);margin:0 12px 7px 52px;accent-color:var(--blue);cursor:pointer;min-height:22px}
+.perf-readout {font-size:12px;line-height:1.7;background:var(--aside);color:var(--text);padding:9px 12px;border-radius:6px;overflow-wrap:anywhere}
+#perf-events {padding:0;margin:8px 0 0;list-style:none;max-height:320px;overflow:auto}
+#perf-events li {display:flex;gap:4px 16px;flex-wrap:wrap;padding:7px 4px;border-bottom:1px solid var(--line);font-size:12px}
+#perf-events time {color:var(--muted)}
+#perf-events li.perf-bad {color:var(--accent)}
+#collector-performance .perf-form {gap:10px 18px;margin:12px 0 6px}
+#collector-performance .perf-form label {display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0}
+#perf-threshold {width:96px}
+#collector-performance .perf-retention {margin:18px 0 0}
+@container (max-width:920px) {
+  #collector-performance .perf-table :is(table,tbody) {display:block}
+  #collector-performance .perf-table thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  #collector-performance .perf-table tr {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px 12px;background:var(--aside);border-radius:6px;margin:7px 0;padding:9px 12px}
+  #collector-performance .perf-table td {display:block;padding:2px 0;border:none;text-align:left}
+  #collector-performance .perf-table td:first-child {grid-column:1/-1;font-size:13px}
+  #collector-performance .perf-table td:not(:first-child)::before {content:attr(data-label);display:block;color:var(--muted);font-weight:400}
+}
+@container (max-width:570px) {
+  #collector-performance .perf-table tr {grid-template-columns:repeat(3,minmax(0,1fr));gap:3px 6px}
+  #collector-panel #collector-performance .settings-content {padding:12px}
+  #collector-performance .perf-nav {gap:6px}
+  #collector-performance .perf-nav :is(.button,select) {font-size:12px;padding:5px 8px}
+  #collector-performance #perf-summary {flex-basis:100%;order:3}
+  #collector-performance .perf-form {align-items:flex-start;flex-direction:column}
+  #collector-performance #perf-chart {height:218px}
+}
+@container (max-width:345px) {
+  #collector-performance .perf-table tr {grid-template-columns:repeat(2,minmax(0,1fr))}
+}

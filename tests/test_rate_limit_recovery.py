@@ -155,6 +155,8 @@ class RateLimitRecoveryTests(unittest.TestCase):
         self.assertFalse(state['verified'])
         self.assertIsNone(state['rate_limit_recovery'])
         self.assertGreater(state['cooldown_until'], time.time() + 100)
+        recent = self.collector.performance.report()["windows"][0]
+        self.assertEqual((recent["requests"], recent["limited"], recent["network"]), (1,1,0))
 
     def test_retry_after_extends_wait_and_success_resumes_exact_saved_queue(self):
         self.mock_origin(GALLERY, RESTRICTED_PAGE, (429, b'Too many requests', 10800))
@@ -167,6 +169,11 @@ class RateLimitRecoveryTests(unittest.TestCase):
         self.assertEqual((state['job']['state'], state['job']['succeeded'], state['job']['failed']), ('completed', 4, 0))
         self.assertEqual(state['cooldown_until'], 0)
         self.assertEqual(state['rate_limit_recovery']['phase'], 'succeeded')
+        perf = self.collector.performance.report()
+        self.assertEqual([r["value"] for r in perf["events"] if r["kind"] == "limited"], [429, 200])
+        self.assertEqual(len([e for e in perf["events"] if e["kind"] == "cooldown"]), 2)
+        recent = perf["windows"][0]
+        self.assertEqual((recent["requests"], recent["saved"], recent["limited"], recent["retries"]), (6,4,2,2))
         with self.collector.store.connection() as db:
             self.assertEqual([tuple(row) for row in db.execute('SELECT gid, attempts FROM tasks ORDER BY gid')],
                              [(1, 1), (2, 1), (3, 1), (4, 1)])

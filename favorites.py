@@ -28,6 +28,7 @@ import threading
 import time
 
 from collector_diagnostics import CollectorDiagnostics, network_reason
+from collector_performance import CollectorPerformance, guard_settings
 from collector_identity import read_identity, validate_collector
 from credentials import _dpapi
 
@@ -826,6 +827,12 @@ class Collector:
                 self.saved_auto_pause = DEFAULT_AUTO_PAUSE.copy()
             saved = db.execute("SELECT value FROM app_settings WHERE key='collector_auto_resume_rate_limit'").fetchone()
             self.saved_auto_resume_rate_limit = bool(saved and saved[0] == "true")
+            saved = db.execute("SELECT value FROM app_settings WHERE key='collector_slow_guard'").fetchone()
+            try:
+                guard = guard_settings(json.loads(saved[0])) if saved else None
+            except (ValueError, TypeError):
+                guard = None
+            self.performance = CollectorPerformance(self.diagnostics.path, guard)
             interrupted = db.execute("UPDATE jobs SET state='paused',message='服务重启后已暂停。请重新配置并验证登录信息，再继续。' WHERE state IN ('running','preparing') RETURNING id").fetchall()
             row = db.execute("SELECT MAX(cooldown_until) FROM jobs").fetchone()
             self.cooldown_until = row[0] or 0
@@ -853,6 +860,7 @@ class Collector:
                 schedule = None
             return {
                 "diagnostic_warning": self.diagnostics.write_error,
+                "performance": self.performance.state(),
                 "configured": bool(self.settings), "verified": self.verified,
                 "verification_unavailable": len(self.verification_unavailable),
                 "verification_deferred": len(self.verification_issues),
@@ -877,6 +885,30 @@ class Collector:
                 "busy": bool(self.thread and self.thread.is_alive()),
                 "cooldown_until": self.cooldown_until, "cooldown_probe_after": self.cooldown_probe_after, "job": job,
             }
+
+    def configure_performance(self, values):
+        guard = guard_settings(values)
+        with self.lock:
+            with self.store.connection() as db:
+                db.execute("""INSERT INTO app_settings(key,value) VALUES('collector_slow_guard',?)
+                           ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(guard),))
+            self.performance.configure(guard)
+        return {"guard": guard}
+
+    def _pause_if_slow(self, job_id):
+        with self.lock:
+            if self.interrupt.is_set() or not self.performance.should_pause():
+                return False
+            message = ("降速保护已暂停采集。连续 3 组各 100 条成功请求的响应中位数达到 "
+                       f"{self.performance.guard['threshold_ms']} 毫秒。已保留队列，请检查网络和源站后手动继续。")
+            with self.store.connection() as db:
+                changed = db.execute("""UPDATE jobs SET state='paused',message=?,updated_at=?
+                                      WHERE id=? AND state='running'""", (message,int(time.time()),job_id)).rowcount
+            if changed:
+                self.performance.suspend("guard", self.performance.guard["threshold_ms"])
+                self.diagnostics.record("任务", "触发降速保护，采集暂停", job=job_id, reason="成功响应持续偏慢")
+                self.on_interruption("成功响应持续偏慢")
+            return True
 
     def save_proxy(self, value):
         with self.lock:
@@ -1646,6 +1678,8 @@ class Collector:
                         updated = db.execute("UPDATE jobs SET message=?,updated_at=? WHERE id=? AND state='running'", (message,int(time.time()),job_id)).rowcount
                     if not updated:
                         return False
+                    if resting:
+                        self.performance.suspend("resting", math.ceil(time.time()+settings["auto_pause_rest_minutes"]*60))
                     self.diagnostics.record("任务", "定时休息开始" if resting else "休息结束，继续采集", job=job_id,
                                             until=math.ceil(time.time()+settings["auto_pause_rest_minutes"]*60) if resting else 0)
                     self.schedule = schedule = {**schedule, "phase": "resting" if resting else "collecting",
@@ -1793,6 +1827,7 @@ class Collector:
                             message=f"第 {round_limit} 轮已处理完。"+("已自动停止，进度已保存；点击“继续下一轮”后才会继续。" if has_next else "全部轮次已处理完，进度已保存。")+(f"有 {failed} 条失败项，可单独重试。" if failed else "")
                         updated=db.execute("UPDATE jobs SET state=?,message=?,updated_at=? WHERE id=? AND state='running'", ("awaiting_next" if has_next else "completed_with_errors" if failed else "completed",message,int(time.time()),job_id)).rowcount
                 if row is None:
+                    self.performance.suspend()
                     if updated:
                         self.diagnostics.record("任务", "本轮结束，等待继续" if has_next else "任务处理结束",
                                                 job=job_id, reason=f"本次成功 {saved} 条，任务累计失败 {failed} 条")
@@ -1800,11 +1835,16 @@ class Collector:
                         try:self.on_completed(job_id)
                         except Exception:pass
                     return
+                if self._pause_if_slow(job_id):
+                    return
                 phase = "等待请求或定时休息"
                 if self.interrupt.is_set() or (not checking_recovery and not self._wait_for_request(job_id, settings, retry_after)):
                     return
                 retry_after = 0
                 self.network_retry_at = 0
+                trace = None
+                outcome = "other"
+                is_retry = checking_recovery or row["attempts"] > 0
                 try:
                     if sampling:
                         with self.store.connection() as db:
@@ -1819,6 +1859,7 @@ class Collector:
                             db.executemany("INSERT OR REPLACE INTO collector_state VALUES(?,?)",
                                            (("sample_day",policy.today()), ("sample_used",used+1)))
                     phase = "读取网页"
+                    self.performance.before(settings["host"], settings["interval"])
                     trace = {}
                     self.session_requests += 1
                     count = self._fetch(settings, row["gid"], row["token"], trace)
@@ -1839,6 +1880,7 @@ class Collector:
                                 db.execute("""UPDATE jobs SET message='网络已恢复，正在继续原采集队列。'
                                     WHERE id=? AND state='running'""", (job_id,))
                         saved += 1
+                        outcome = "saved"
                         self.session_saved = saved
                         if resumed:
                             self.diagnostics.record("限流恢复", "自动验证成功，继续原队列", job=job_id,
@@ -1861,6 +1903,7 @@ class Collector:
                     checking_recovery = False
                     extra_attempts = 0
                 except (RetryableFetch, GalleryUnavailable, GalleryAccessUncertain) as error:
+                    outcome = ("server" if (trace.get("status") or 0) >= 500 else "network") if isinstance(error, RetryableFetch) else "unavailable"
                     if checking_recovery:
                         phase = "保存限流恢复结果"
                         self._record_source_pause(job_id, error, recovery_attempts, trace, checking=True)
@@ -1904,6 +1947,8 @@ class Collector:
                         retry_after = time.monotonic()+delay
                 except CollectionPaused as error:
                     phase = "保存暂停状态"
+                    if isinstance(error, RateLimitPaused):
+                        outcome = "limited"
                     delay = None
                     if (isinstance(error, RateLimitPaused) and settings.get("auto_resume_rate_limit")
                             and recovery_attempts < len(RATE_LIMIT_RETRY_DELAYS)):
@@ -1914,6 +1959,10 @@ class Collector:
                         return
                 finally:
                     self.last_request = time.monotonic()
+                    if trace is not None:
+                        self.performance.record(outcome, trace, retry=is_retry, waiting=bool(retry_after))
+                        if recovery_wait is not None:
+                            self.performance.suspend("cooldown", self.cooldown_until)
         except Exception as error:
             kind, code, advice = collection_error_details(error)
             # Do not log exception messages, response bodies, URLs, credentials or paths.
@@ -1940,6 +1989,7 @@ class Collector:
                 kind, code, _ = collection_error_details(pause_error)
                 logging.getLogger(__name__).error("Collector pause state could not be saved: type=%s sqlite=%s", kind, code or "none")
         finally:
+            self.performance.suspend()
             with self.lock:
                 self.network_retry_at = 0
                 if self.next_sample:

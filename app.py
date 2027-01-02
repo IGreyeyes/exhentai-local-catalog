@@ -1363,6 +1363,11 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path in ("/api/collector/diagnostics", "/api/nh/diagnostics"):
                 worker = self.server.nh_collector if request.path == "/api/nh/diagnostics" else self.server.collector
                 self.reply(worker.diagnostics.page(query.get("category", [""])[0], query.get("before", [""])[0]))
+            elif request.path == "/api/collector/performance":
+                if set(query) - {"hours", "end"} or any(len(v) != 1 or not re.fullmatch(r"[0-9]{1,12}", v[0]) for v in query.values()):
+                    raise ValueError("请检查采集性能的时间范围。")
+                self.reply(self.server.collector.performance.report(
+                    int(query.get("hours", ["24"])[0]), int(query.get("end", ["0"])[0])))
             elif request.path == "/api/network":
                 self.reply(self.server.network.status())
             elif request.path == "/api/network/cover":
@@ -1479,6 +1484,8 @@ class Handler(BaseHTTPRequestHandler):
                 files["/server-status.js"] = ("server-status.js", "text/javascript")
                 files["/server-status.css"] = ("server-status.css", "text/css")
                 files["/smart-collection.js"] = ("smart-collection.js", "text/javascript")
+                files["/collector-performance.js"] = ("collector-performance.js", "text/javascript")
+                files["/collector-performance.css"] = ("collector-performance.css", "text/css")
                 files["/nh-collector.css"] = ("nh-collector.css", "text/css")
                 files["/tag-suggestions.js"] = ("tag-suggestions.js", "text/javascript")
                 files["/tag-exclusions.js"] = ("tag-exclusions.js", "text/javascript")
@@ -1988,6 +1995,8 @@ class Handler(BaseHTTPRequestHandler):
                     collector=self.server.collector
                     if self.path == "/api/collector/settings":
                         result=collector.configure(payload)
+                    elif self.path == "/api/collector/performance":
+                        result=collector.configure_performance(payload)
                     elif self.path == "/api/collector/proxy":
                         if set(payload) != {"proxy"}:
                             raise ValueError("请只提交采集代理地址。")

@@ -19,6 +19,7 @@
   <script src="/tag-suggestions.js" defer></script>
   <script src="/app.js" defer></script>
   <script src="/smart-collection.js" defer></script>
+  <script src="/collector-performance.js" defer></script>
   <script src="/collector.js" defer></script>
   <script src="/service.js" defer></script>
   <link rel="stylesheet" href="/workspace.css">
@@ -28,6 +29,7 @@
   <link rel="stylesheet" href="/dual.css">
   <link rel="stylesheet" href="/review.css">
   <link rel="stylesheet" href="/discovery.css">
+  <link rel="stylesheet" href="/collector-performance.css">
 </head>
 <body class="search-page">
   <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -197,6 +199,75 @@
               <div class="collector-buttons"><button class="button primary" id="collector-next-round" hidden>继续下一轮</button><button class="button secondary" id="collector-pause">暂停本轮</button><button class="button primary" id="collector-resume">继续本轮</button><button class="button secondary" id="collector-retry">重试失败项</button><button class="button primary" id="collector-next-batch" hidden>预估并追加下一批</button><a class="button secondary collector-records-link" href="/records">查看已记录作品 ↗</a><button class="button secondary" id="collector-refresh-results">刷新搜索结果</button><button class="button secondary" id="collector-cancel">结束任务</button></div>
               <p class="round-save-note" id="collector-save-note" hidden>关闭服务后仍保留队列、轮次和剩余数量。重新打开后，应用并验证源站访问即可接着抓取。</p>
             </section>
+            <p id="perf-warning" role="alert" hidden></p>
+            <details class="settings-group" id="collector-performance">
+              <summary><span data-symbol="chart-no-axes-column"></span>采集性能监测<span id="perf-summary">响应耗时、速度与档位对比</span><i data-symbol="chevron-down"></i></summary>
+              <div class="settings-content">
+                <div class="perf-row"><h3>近期表现 <small id="perf-profile"></small></h3>
+                  <div class="perf-row"><small id="perf-updated"></small><button type="button" class="button secondary" id="perf-refresh">刷新统计</button></div>
+                </div>
+                <p id="perf-feedback" class="perf-feedback" role="status"></p>
+                <p id="perf-connection" class="perf-feedback error" role="status"></p>
+                <p id="perf-last" class="field-hint"></p>
+                <div id="perf-live" class="perf-table"></div>
+                <p class="perf-health" id="perf-health" hidden></p>
+                <details class="perf-help">
+                  <summary>这些指标怎么算？</summary>
+                  <p>按当前或最后一次实际采集的源站和间隔统计，含当前分钟。平均、中位数、P95 只计成功请求的网页读取和解析耗时。P95 表示 95% 的成功请求在这个时间内完成。样本少时数值容易波动。</p>
+                  <p>成功速度按活跃时间折算，包含请求间隔、保存和重试等待，扣除定时休息、暂停和限流冷却。重试和自动恢复验证已计入请求，手动验证和缓存跳过不计。失败率按请求次数计算，含不可用作品。网络异常、服务端 5xx 和明确限流分开记录。</p>
+                </details>
+                <section class="perf-section" aria-labelledby="perf-history-heading">
+                  <div class="perf-row"><h3 id="perf-history-heading">采集趋势</h3>
+                    <div class="perf-nav">
+                      <select id="perf-range" aria-label="查看时长">
+                        <option value="1">1 小时</option><option value="6">6 小时</option><option value="24" selected>24 小时</option>
+                        <option value="168">7 天</option><option value="720">30 天</option><option value="2160">90 天</option>
+                      </select>
+                      <button type="button" class="button secondary" id="perf-prev" disabled>前一段</button>
+                      <button type="button" class="button secondary" id="perf-next" disabled>后一段</button>
+                      <button type="button" class="button secondary" id="perf-now" disabled>回到最新</button>
+                    </div>
+                  </div>
+                  <div class="perf-row perf-caption">
+                    <small id="perf-period"></small>
+                    <select id="perf-series" aria-label="曲线的源站与间隔" hidden></select>
+                  </div>
+                  <p id="perf-range-feedback" class="perf-feedback" role="status"></p>
+                  <div id="perf-plot" hidden>
+                    <div class="perf-legend"><span>平均响应（毫秒）</span><span>成功速度（条/小时）</span><span>持续偏慢</span><span>明确限流</span></div>
+                    <svg id="perf-chart" role="img" aria-label="平均响应耗时与每小时采集成功量"></svg>
+                    <input type="range" id="perf-cursor" min="0" max="1" value="1" aria-label="选择曲线时间点">
+                    <div id="perf-inspect" class="perf-readout" role="status"></div>
+                    <p class="field-hint">移动指针、轻触曲线或用滑块查看时段。空白表示休息或没有可用样本。</p>
+                  </div>
+                  <p class="perf-empty" id="perf-empty" hidden></p>
+                  <h4>同一时段的档位对比</h4>
+                  <div id="perf-comparison" class="perf-table"></div>
+                  <details class="perf-help" id="perf-event-panel" hidden>
+                    <summary id="perf-event-summary">采集与异常时间线</summary>
+                    <ol id="perf-events"></ol>
+                  </details>
+                </section>
+                <section class="perf-section" aria-labelledby="perf-guard-title">
+                  <h3 id="perf-guard-title">持续降速提醒与保护</h3>
+                  <p class="field-hint">每 100 条成功请求为一组。响应中位数达到阈值时提醒，连续 3 组达到阈值时可自动暂停并保留队列。仅凭变慢无法确认源站限流。</p>
+                  <form id="perf-guard" class="perf-form">
+                    <label>响应阈值（毫秒）<input id="perf-threshold" type="number" min="100" max="60000" step="1" value="1000" required disabled></label>
+                    <label class="checkbox"><input id="perf-enabled" type="checkbox" disabled>持续降速时自动暂停</label>
+                    <button class="button secondary" id="perf-save" type="submit" disabled>保存降速设置</button>
+                  </form>
+                  <p id="perf-guard-value" class="field-hint"></p>
+                  <p id="perf-guard-feedback" class="perf-feedback" role="status"></p>
+                  <p class="field-hint">修改后独立生效，重新分组，不改变请求间隔。定时休息、冷却和手动续采后重新分组。触发保护后须手动继续。</p>
+                </section>
+                <details id="perf-reference" class="perf-help" hidden>
+                  <summary>升级前的百条进度参考</summary>
+                  <p>仅统计旧诊断日志中已知档位、相邻且未跨休息的整百条进度。耗时包括间隔、失败和重试。旧日志未记录所有响应，以下估算不计入新版统计。</p>
+                  <div class="perf-table" id="perf-reference-rows"></div>
+                </details>
+                <p class="field-hint perf-retention">按分钟汇总，保留最近 90 天。关闭页面仍会记录，不额外访问源站。仅保存在运行采集的设备上。</p>
+              </div>
+            </details>
             <p id="diagnostic-warning" role="alert" hidden></p>
             <details class="settings-group" id="collector-diagnostics">
               <summary><span data-symbol="chart-no-axes-column"></span>采集诊断日志<span>中断、重试与恢复</span><i data-symbol="chevron-down"></i></summary>
@@ -217,7 +288,8 @@
                 </div>
               </div>
             </details>
-            <form id="collector-settings" autocomplete="off">
+            <p id="collector-settings-loading" class="field-hint" role="status">正在读取已保存的采集设置，请稍候…</p>
+            <form id="collector-settings" autocomplete="off" inert>
               <h3 class="step-heading"><span>01</span> 访问与采集设置</h3>
               <div class="sample-schedule" id="sample-schedule" hidden>
                 <span role="status" id="sample-schedule-note"></span>
@@ -274,7 +346,7 @@
               <div id="collector-failure-policy" hidden><label class="checkbox skip-existing"><input id="collector-retry-previous-failures" type="checkbox" aria-describedby="collector-failure-hint">重新采集之前的失败项（评分全库）</label><p class="field-hint" id="collector-failure-hint" role="status" aria-live="polite">默认关闭：沿用同一源站、同一作品链接的失败记录，不重新请求。选择会在应用设置后保存。</p></div>
               <p class="field-hint" id="collector-policy-hint">超过缓存天数后，再次创建任务时才会刷新；不会自动重新抓取。</p></div></details>
               </div>
-              <div class="collector-actions"><span id="collector-config-state">尚未配置</span><button class="button secondary" id="collector-save" type="submit">应用本次设置</button></div>
+              <div class="collector-actions"><span id="collector-config-state">正在载入设置</span><button class="button secondary" id="collector-save" type="submit" disabled>应用本次设置</button></div>
             </form>
             <div class="collector-step"><h3 class="step-heading"><span>02</span> 预估与开始</h3><p class="field-hint">先应用设置并验证源站访问，再预估数量与耗时。确认后才开始批量采集。</p><details class="inline-help"><summary>验证方式与异常处理说明</summary><p class="field-hint">预估只读取本地数据，不访问源站。「刷新近 X 天」和「智能补缺与采样」验证成功只检查访问，不改写收藏数。其他模式验证优先从原范围内的缓存、已完成记录随机取样，只检查访问，不改写已有数据；无缓存样本时随机检查待处理作品。每次最多尝试 3 条，正式采集仍按原队列进行。不可用提示后再次验证会临时换其他候选；若浏览器也打不开，可点击“确认不可访问并跳过”，继续原任务时不再请求这条。暂缓验证本身不记录失败；正式批量采集会自动记录不可用作品并继续队列。登录、浏览器验证和限流仍会停止请求；处理后可点击“重新验证失败作品”。批量采集须在预估后单独确认。</p></details><div class="collector-buttons"><button class="button secondary" id="collector-verify" disabled>随机验证源站访问</button><button class="button secondary" id="collector-reverify" disabled hidden>重新验证失败作品</button><button class="button secondary" id="collector-recover" type="button" disabled hidden>浏览器已恢复，单次验证</button><button class="button primary" id="collector-start" disabled>开始采集</button></div></div>
             <p id="collector-cooldown-note" class="field-hint" role="status" hidden></p>

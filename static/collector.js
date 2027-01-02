@@ -8,6 +8,8 @@
   const verificationWaitSeconds=120;
   const ui=id=>document.getElementById(id);
   function acceptState(data){
+    if(!state)restoreSettings(data);
+    window.collectorPerformance?.update(data, token);
     ui("diagnostic-warning").hidden=!data.diagnostic_warning;
     ui("diagnostic-warning").textContent=data.diagnostic_warning||"";
     state=data;statusReceivedAt=performance.now();render();
@@ -240,7 +242,7 @@
     const crossQuery=submittedFilters&&changesScope(submittedFilters);
     const hasSearch=Boolean(responseData?.total&&submittedFilters&&!searching&&!crossQuery);
     const fullLibrary=libraryMode(),recent=recentMode(),intelligent=smartMode(),hasScope=fullLibrary||recent||intelligent||hasSearch;
-    const busy=actionBusy||verificationUnconfirmed||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
+    const busy=!state||!token||actionBusy||verificationUnconfirmed||Boolean(state?.busy)||Boolean(window.catalogMaintenanceActive)||Boolean(window.catalogStopped);
     const cooling=Boolean(state?.cooldown_until>Date.now()/1000),autoRecovering=automaticRecoveryActive();
     for(const control of ui("collector-settings").elements)control.disabled=busy;
     smart.show(intelligent,busy);
@@ -466,18 +468,29 @@
     pollBusy=true;
     const checkingUnconfirmed=verificationUnconfirmed;
     const controller=new AbortController();
-    const deadline=setTimeout(()=>controller.abort(),8000);
+    const deadline=setTimeout(()=>controller.abort(),state?8000:20000);
     try{
+      if(!token){
+        const status=await fetch("/api/status",{signal:controller.signal});
+        if(!status.ok)throw new Error();
+        token=(await status.json()).action_token||"";
+        if(!token)throw new Error();
+      }
       const response=await fetch("/api/collector",{signal:controller.signal});
-      if(response.ok){
-        const data=await response.json();
-        if(!actionBusy){
-          if(checkingUnconfirmed)verificationUnconfirmed=false;
-          acceptState(data);
-        }
+      if(!response.ok)throw new Error();
+      const data=await response.json();
+      if(!actionBusy){
+        if(checkingUnconfirmed)verificationUnconfirmed=false;
+        acceptState(data);
       }
     }
-    catch(error){ /* The next local status poll can recover. */ }
+    catch(error){
+      if(!state){
+        const notice=ui("collector-settings-loading");
+        notice.textContent="暂时无法读取已保存的采集设置，正在重连。载入前不能提交设置或导入登录文件。";
+        notice.classList.add("error");
+      }
+    }
     finally{clearTimeout(deadline);pollBusy=false;}
   }
   async function requestAction(path,payload){
@@ -608,6 +621,7 @@
   }
   ui("collector-settings").onsubmit=event=>{
     event.preventDefault();
+    if(!state||!token)return;
     action("settings",settingsPayload(true));
   };
   ui("credential-export").onclick=exportCredentials;
@@ -715,24 +729,39 @@
   ui("collector-refresh-results").onclick=()=>search(responseData?.page||1,false,false);
   window.collectorUI={updateControls,refresh,invalidatePreview};
   if(location.hash==="#collector-panel")ui("collector-panel").open=true;
-  (async()=>{
-    try{
-      const response=await fetch("/api/status");
-      const data=await response.json();token=data.action_token||"";
-      await refresh();
-      savedProxy=state?.proxy_error?null:(state?.saved_proxy??state?.proxy);
-      if(state?.proxy_error)proxyFeedback(state.proxy_error,true);
-      else if(savedProxy)proxyFeedback("已恢复上次保存的采集代理；应用本次设置后生效。");
-      if(state&&!settingsDirty){
-        const days=state.recent_days||7;
-        ui("collector-recent").value=[1,7,30].includes(days)?String(days):"custom";
-        ui("collector-recent-days").value=[1,7,30].includes(days)?14:days;
-        ui("collector-auto-resume-rate-limit").checked=Boolean(state.auto_resume_rate_limit);
-        rateLimitFeedback(state.auto_resume_rate_limit?"已恢复上次保存的设置。遇到限流会等待并自动尝试恢复。":"限流后自动继续当前关闭。修改后点击「应用本次设置」保存。");
-      }
-      if(state&&!settingsDirty){smart.load(state.smart);ui("collector-host").value=state.configured?state.host:(state.job?.host||state.host);ui("collector-proxy").value=savedProxy??state.proxy;ui("collector-interval").value=[0.5,1,1.5,2,2.5,3].includes(state.interval)?String(state.interval):"custom";ui("collector-custom-interval").value=state.interval;ui("collector-refresh").value=[1,7,30].includes(state.refresh_days)?String(state.refresh_days):"custom";ui("collector-custom-days").value=state.refresh_days;ui("collector-skip-existing").checked=Boolean(state.skip_existing);ui("collector-retry-previous-failures").checked=Boolean(state.retry_previous_failures);ui("collector-auto-pause").checked=Boolean(state.auto_pause_enabled);ui("collector-work-minutes").value=state.auto_pause_work_minutes??60;ui("collector-rest-minutes").value=state.auto_pause_rest_minutes??10;scheduleFeedback(state.auto_pause_enabled?`已恢复定时休息：每采集 ${state.auto_pause_work_minutes} 分钟，休息 ${state.auto_pause_rest_minutes} 分钟。`:"定时休息当前关闭；修改后点击「应用本次设置」保存。");ui("collector-mode").value=state.collection_mode||"rounds";ui("collector-batch-size").value=[100,300,1000,3000,5000].includes(state.batch_size)?String(state.batch_size):"custom";ui("collector-custom-batch-size").value=state.batch_size||1000;ui("collector-rating-priority").checked=Boolean(state.rating_priority);settingsDirty=Boolean(state.configured&&savedProxy!==null&&savedProxy!==state.proxy);render();}
-    }catch(error){feedback("采集工具尚未连接，请重新启动服务后刷新页面。",true);}
-  })();
+  // A slow initial request may be overtaken by a poll. Restore on the first
+  // usable response, and never overwrite edits on later refreshes.
+  function restoreSettings(data){
+    savedProxy=data.proxy_error?null:(data.saved_proxy??data.proxy);
+    if(data.proxy_error)proxyFeedback(data.proxy_error,true);
+    else if(savedProxy)proxyFeedback("已恢复上次保存的采集代理；应用本次设置后生效。");
+    const days=data.recent_days||7;
+    ui("collector-recent").value=[1,7,30].includes(days)?String(days):"custom";
+    ui("collector-recent-days").value=[1,7,30].includes(days)?14:days;
+    ui("collector-auto-resume-rate-limit").checked=Boolean(data.auto_resume_rate_limit);
+    rateLimitFeedback(data.auto_resume_rate_limit?"已恢复上次保存的设置。遇到限流会等待并自动尝试恢复。":"限流后自动继续当前关闭。修改后点击「应用本次设置」保存。");
+    smart.load(data.smart);
+    ui("collector-host").value=data.configured?data.host:(data.job?.host||data.host);
+    ui("collector-proxy").value=savedProxy??data.proxy;
+    ui("collector-interval").value=[0.5,1,1.5,2,2.5,3].includes(data.interval)?String(data.interval):"custom";
+    ui("collector-custom-interval").value=data.interval;
+    ui("collector-refresh").value=[1,7,30].includes(data.refresh_days)?String(data.refresh_days):"custom";
+    ui("collector-custom-days").value=data.refresh_days;
+    ui("collector-skip-existing").checked=Boolean(data.skip_existing);
+    ui("collector-retry-previous-failures").checked=Boolean(data.retry_previous_failures);
+    ui("collector-auto-pause").checked=Boolean(data.auto_pause_enabled);
+    ui("collector-work-minutes").value=data.auto_pause_work_minutes??60;
+    ui("collector-rest-minutes").value=data.auto_pause_rest_minutes??10;
+    scheduleFeedback(data.auto_pause_enabled?`已恢复定时休息：每采集 ${data.auto_pause_work_minutes} 分钟，休息 ${data.auto_pause_rest_minutes} 分钟。`:"定时休息当前关闭；修改后点击「应用本次设置」保存。");
+    ui("collector-mode").value=data.collection_mode||"rounds";
+    ui("collector-batch-size").value=[100,300,1000,3000,5000].includes(data.batch_size)?String(data.batch_size):"custom";
+    ui("collector-custom-batch-size").value=data.batch_size||1000;
+    ui("collector-rating-priority").checked=Boolean(data.rating_priority);
+    settingsDirty=Boolean(data.configured&&savedProxy!==null&&savedProxy!==data.proxy);
+    ui("collector-settings-loading").hidden=true;
+    ui("collector-settings").inert=false;
+  }
+  refresh();
   setInterval(()=>{if(!document.hidden)refresh();},3000);
   setInterval(()=>{if(!document.hidden){renderSchedule();renderRateLimitRecovery();renderVerificationElapsed();}},1000);
 })();

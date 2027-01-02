@@ -19,6 +19,39 @@ class MockCollector(Collector):
         self.thread.start()
 
 
+def sample_timings(collector):
+    """Create synthetic queue and pause periods without sleeping or making requests."""
+    import math
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    monitor = collector.performance
+    now = int(time.time())
+    for offset, title, reason in [
+        (-40000, "开始或继续采集", "exhentai.org · 间隔 0.9 秒"),
+        (-39850, "本次已成功采集 100 条", ""), (-39710, "本次已成功采集 200 条", "")]:
+        with patch("collector_diagnostics.time.time", return_value=now+offset):
+            collector.diagnostics.record("任务", title, reason=reason, job=1)
+    t = now - 18000
+    monitor.clock = SimpleNamespace(time=lambda:t, monotonic=lambda:t)
+    for gap, end in [(1, now-13800), (.8, now-7200), (.8, now-2)]:
+        n = 0
+        while t < end-3:
+            monitor.before("exhentai.org",gap)
+            ms = round(530 + 68*math.sin(n/167) + 25*math.sin(n/11) + (780 if 450<n<1100 and gap<1 else 0))
+            t += ms/1000
+            error = n in (227, 2025)
+            monitor.record("server" if error else "saved", {"elapsed":ms,"status":503 if error else 200},
+                           retry=n in (228,2026), waiting=error)
+            t += 10 if error else gap
+            n += 1
+        if end == now-2:
+            monitor.suspend()
+        else:
+            monitor.suspend("resting",t+3600)
+            t += 3600
+    monitor.clock = time
+
+
 def main():
     path = Path(sys.argv[1]) / 'catalog.sqlite3'
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -30,7 +63,7 @@ def main():
                 CREATE TABLE gid_tid(gid INTEGER,tid INTEGER,PRIMARY KEY(gid,tid));
                 INSERT INTO tag VALUES(1,'language:english');
             """)
-            count={'auto-pause':32,'search-views':46,'record-pages':86,'exclusions':86}.get(sys.argv[2] if len(sys.argv)>2 else '',10001)
+            count={'auto-pause':32,'performance':12,'search-views':46,'record-pages':86,'exclusions':86}.get(sys.argv[2] if len(sys.argv)>2 else '',10001)
             db.executemany("INSERT INTO gallery(gid,token,title,title_jpn,category,posted,filecount,rating) VALUES (?,'abcdef0123','示例作品','','Non-H',1760000000,10,'4.0')",((gid,) for gid in range(1,count+1)))
             db.executemany('INSERT INTO gid_tid VALUES(?,1)',((gid,) for gid in range(1,count+1)))
     if len(sys.argv)>2 and sys.argv[2]=='search-views':
@@ -89,6 +122,8 @@ def main():
         if len(sys.argv)>2 and sys.argv[2]=='auto-pause':time.sleep(0.3)
         return gid%100
     server.collector = MockCollector(catalog,fetch)
+    if len(sys.argv)>2 and sys.argv[2]=='performance':
+        sample_timings(server.collector)
     print(f'http://127.0.0.1:{server.server_port}',flush=True)
     try:server.serve_forever()
     finally:server.server_close()

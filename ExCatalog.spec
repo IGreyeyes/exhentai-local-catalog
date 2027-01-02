@@ -6,6 +6,7 @@ from PyInstaller.utils.hooks import collect_data_files
 project = Path(SPECPATH)
 static_names = """
     app.js changelog.css changelog.html changelog.js client-updates.css cloud-sync.js collector.js
+    collector-performance.css collector-performance.js
     contact.css contact.html cover-placeholder.svg cover-retry.js favicon.svg gallery-cards.js
     icons.svg index.html maintenance.css maintenance.html maintenance.js network-settings.css network-settings.js
     dual.css insights.css insights.html insights.js trends.js review.js review-dialog.js review.css

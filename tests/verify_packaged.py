@@ -105,8 +105,21 @@ def verify(program_directory=None):
             token = get("/api/status")["action_token"]
             if get("/api/collector/diagnostics") != {"events": [], "more": False, "warning": ""}:
                 raise AssertionError("A fresh isolated library should have an empty journal")
+            performance = get("/api/collector/performance?hours=6")
+            if performance["chart"] or performance["guard"]["enabled"] or len(performance["windows"]) != 3:
+                raise AssertionError("Unexpected initial performance history or protection policy")
+            policy = {"enabled": True, "threshold_ms": 1800}
+            post("/api/collector/performance", policy, token)
+            if get("/api/collector")["performance"]["guard"] != policy:
+                raise AssertionError("Packaged collection monitor did not apply its guard policy")
+            post("/api/collector/performance", performance["guard"], token)
+            for name in ("collector-performance.css", "collector-performance.js"):
+                with opener.open(base + "/" + name, timeout=10) as response:
+                    if b"collector-performance" not in response.read():
+                        raise AssertionError("Missing collection monitor assets")
             with opener.open(base + "/", timeout=10) as response:
-                if b'id="collector-diagnostics"' not in response.read():
+                page = response.read()
+                if b'id="collector-diagnostics"' not in page or b'id="collector-performance"' not in page:
                     raise AssertionError("Missing collector diagnostics UI")
             network = get("/api/network")
             if network["enabled"] or network["has_password"] or network["fallback"] != "system":

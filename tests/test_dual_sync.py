@@ -417,6 +417,49 @@ class DualFeedTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT english FROM nh_details WHERE id=72").fetchone()[0],"My copy")
             self.assertEqual(db.execute("SELECT count(*) FROM favorite_history WHERE id=71").fetchone()[0],2)
 
+    def test_old_monthly_format_after_sync_rebuild_is_optional_and_preserves_next_delta(self):
+        self.local._fetch=mock_source
+        self.local.start()
+        self.local.thread.join(8)
+        self.run_sync()
+        def snapshot():
+            with closing(sqlite3.connect(self.local.path)) as db:
+                return {name:sorted(db.execute("SELECT * FROM "+name))
+                        for name in ("works","nh_details","nh_covers","nh_state","feed_pairs",
+                                     "feed_only","favorite_history","nh_waiting_items")}
+        with closing(sqlite3.connect(self.local.path)) as db,db:
+            db.execute("PRAGMA user_version=0")
+            db.execute("INSERT INTO nh_waiting_items VALUES('pending',1,71)")
+            db.execute("UPDATE nh_details SET status='unavailable' WHERE id=102")
+        self.local.refresh()
+        before=snapshot()
+        self.assertTrue(self.local.info["catalog_synced_at"])
+        self.assertTrue(self.local.info["counts_synced_at"])
+        with patch.object(self.local,"_fetch",side_effect=mock_source) as fetch:
+            self.local.start(check_only=True)
+            self.local.thread.join(5)
+            plan=self.local.status()["archive_plan"]
+            self.assertEqual((plan["kind"],plan["download_count"],plan["added"],plan["changed"]),
+                             ("rebuild",2,[],[]))
+            self.assertEqual(fetch.call_count,1)
+            self.assertEqual(before,snapshot())
+            self.local.start(plan_id=plan["id"])
+            self.local.thread.join(8)
+            self.assertEqual(fetch.call_count,3)
+        self.assertEqual(self.local.status()["phase"],"success")
+        self.assertTrue(self.local.info["extended"])
+        self.assertEqual(snapshot(),before)
+        self.run_sync("current")
+        with closing(sqlite3.connect(self.index.path)) as db,db:
+            db.execute("UPDATE nh_details SET favorites=901,checked_at=? WHERE id=151",(self.stamp+2,))
+        self.publish()
+        delta=self.run_sync("ready","check")["remote"]["channels"]
+        self.assertEqual(delta["nh_catalog"]["size"],0)
+        self.assertTrue(delta["nh_counts"]["delta"])
+        self.assertEqual(self.run_sync()["summary"]["counts"],1)
+        with closing(sqlite3.connect(self.local.path)) as db:
+            self.assertEqual(db.execute("SELECT favorites FROM nh_details WHERE id=151").fetchone()[0],901)
+
     def test_independent_sources_and_one_count_only_delta(self):
         self.client.configure(dict(self.options,ex_enabled=False))
         self.run_sync()

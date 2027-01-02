@@ -152,19 +152,28 @@
       (preview.criteria.target==="sample"?"确认开启每日采样":"无需采集"):mayQueue(state)?"确认加入队列":"确认开始采集";
   }
   function archive(c) {
-    const summary = c.last ? "历史文件至 " + c.last : "尚未导入历史目录";
+    const summary = c.last ? "GitHub 历史文件至 " + c.last : "尚未导入 GitHub 历史目录";
     $("archive-summary").textContent = c.total
-      ? summary + " · 使用 N 站 API 单独采集，不改变 E/EX 记录。"
-      : "建议先从 GitHub 导入月度目录，为目录和索引预留数 GB 空间。仅采集作品信息和收藏数。";
-    $("archive-label").textContent = c.busy && !c.dates_only ? "正在导入…" : c.last ? "更新历史目录" : "导入历史目录";
+      ? summary + " · 历史目录不更新收藏数，日常可使用在线同步或采集。"
+      : "可先在线同步，或检查 GitHub 公开月度目录后导入。请为目录和索引预留数 GB 空间。";
+    $("archive-label").textContent = c.busy && !c.dates_only ? (c.check_only?"正在检查…":"正在导入…") : "检查历史目录";
     $("archive").disabled = pending || c.busy || state.busy || state.verifying || c.syncing;
+    const plan=c.archive_plan;
+    $("apply-archive").hidden=!plan||c.busy;
+    $("apply-archive").disabled=$("archive").disabled;
+    $("archive-plan").hidden=!plan||c.busy;
+    if(plan){
+      $("apply-archive").textContent={import:"确认导入",rebuild:"确认重建",update:"确认更新"}[plan.kind];
+      $("archive-plan").textContent=(plan.added.length&&plan.kind==="update"?"新增月份 "+plan.added.join("、")+"。":"")+
+        "保留已同步和采集的数据及断点。确认后开始处理，完成后更新跨站索引。";
+    }
     $("repair-dates").disabled = $("archive").disabled || !c.total;
     $("repair-dates").textContent = c.busy && c.dates_only ? "正在回填…" : "批量回填上传时间";
     $("date-hint").hidden = !c.total;
     $("date-hint").textContent = (c.missing_dates ? "已采作品中有 " + fmt(c.missing_dates) +
       " 部缺少上传时间。" : "") + "批量回填从 GitHub 月度目录补全本地作品，只填空值，保留采集断点，不逐部请求详情。";
-    $("cancel-archive").hidden = !c.busy;
-    $("cancel-archive").textContent = c.dates_only ? "取消回填" : "取消导入";
+    $("cancel-archive").hidden = !c.busy && !plan;
+    $("cancel-archive").textContent = plan ? "暂不处理" : c.dates_only ? "取消回填" : c.check_only ? "取消检查" : "取消导入";
     $("cancel-archive").disabled = pending || c.phase === "cancelling";
     $("archive-progress").hidden = !c.busy;
     $("archive-progress").setAttribute("aria-label", c.dates_only ? "上传时间回填进度" : "历史目录导入进度");
@@ -427,10 +436,11 @@
     } else render(state);
     later();
   }
-  $("archive").onclick = () => send("archive-note","正在启动历史目录导入…",{},"/api/nh/update");
+  $("archive").onclick = () => send("archive-note","正在读取 GitHub 月份清单…",{},"/api/nh/check");
+  $("apply-archive").onclick = () => send("archive-note","正在启动历史目录更新…",{plan_id:state.catalog.archive_plan?.id},"/api/nh/update");
   $("repair-dates").onclick = () => send("archive-note","正在启动上传时间回填…",{},"/api/nh/repair-dates");
   $("retry-tags").onclick = () => send("task-note","正在读取待补标签队列…",{action:"start",kind:"tags"});
-  $("cancel-archive").onclick = () => send("archive-note","正在请求取消…",{},"/api/nh/cancel");
+  $("cancel-archive").onclick = () => send("archive-note","正在请求取消…",{plan_id:state.catalog.archive_plan?.id},"/api/nh/cancel");
   $("kind").onchange = ()=>{discardPreview("已切换任务，原预估已取消。");showHint()};
   $("smart-options").oninput=()=>{discardPreview("条件已修改，请重新预估。");showHint()};
   $("smart-repeat").onchange=showHint;

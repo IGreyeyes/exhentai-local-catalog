@@ -316,67 +316,105 @@
           </div>
         </section>
         <section class="maintenance-card maintenance-section" id="catalog-section" aria-labelledby="catalog-title">
-          <div class="maintenance-heading"><div><h2 id="catalog-title">更新作品目录</h2><p id="catalog-current" class="field-hint"></p></div></div>
-          <section id="rating-index" aria-labelledby="rating-index-title">
+          <div id="catalog-online">
+            <div class="directory-head">
+              <h2 id="catalog-title">E/EX 作品目录</h2>
+              <div class="directory-actions">
+                <button class="button secondary" id="catalog-cancel" type="button" hidden>取消更新</button>
+                <button class="button primary" id="catalog-run" type="button" disabled>立即更新</button>
+              </div>
+            </div>
+            <dl class="directory-stats" id="catalog-current">
+              <div><dt>本地作品</dt><dd id="catalog-count">—</dd></div>
+              <div><dt>标签数量</dt><dd id="catalog-tags">—</dd></div>
+              <div><dt>最新作品发布日</dt><dd id="catalog-date">—</dd></div>
+            </dl>
+            <p id="catalog-last-time" class="field-hint"></p>
+            <div class="catalog-options">
+              <label class="checkbox"><input id="catalog-backup" type="checkbox" disabled>更新前完整备份</label>
+              <label class="checkbox"><input id="catalog-auto" type="checkbox" role="switch" disabled>自动更新 · 每天 14:00（北京时间）</label>
+            </div>
+            <p class="field-hint" id="catalog-schedule"></p>
+            <p class="field-hint" id="catalog-setting-result" role="status" hidden></p>
+            <div class="catalog-meters" id="catalog-meters">
+              <div><label for="catalog-download-progress">下载压缩包</label><span id="catalog-bytes">等待检查</span>
+                <progress id="catalog-download-progress" value="0" max="1"></progress>
+              </div>
+              <div><label for="catalog-update-progress">更新目录</label><span id="catalog-steps">等待更新</span>
+                <progress id="catalog-update-progress" value="0" max="8"></progress>
+              </div>
+            </div>
+            <p id="catalog-online-result" role="status" class="field-hint"></p>
+            <p id="catalog-online-error" role="alert" class="field-hint error" hidden></p>
+            <div id="catalog-last-result" class="catalog-last-result" hidden>
+              <div class="directory-head"><strong id="catalog-last-title"></strong><a href="/" id="catalog-view">前往搜索，查看新目录 →</a></div>
+              <div id="catalog-last-message"></div>
+              <p id="catalog-last-backup"></p>
+            </div>
+          </div>
+          <details id="catalog-local">
+            <summary>从本地压缩包更新</summary>
+            <p>可从 <a id="catalog-download" href="https://github.com/URenko/e-hentai-db/releases/tag/nightly" target="_blank" rel="noopener noreferrer">GitHub 发布页 ↗</a> 下载 <code>e-hentai.db.zstd</code>，无需解压。放到以下位置后可离线更新。</p>
+            <p class="path-hint" id="archive-path">—</p><p id="archive-state" class="field-hint"></p>
+            <label class="maintenance-hash">SHA-256 校验值（可选）<input id="archive-sha256" type="text" maxlength="64" placeholder="可粘贴发布文件的 SHA-256" autocomplete="off" spellcheck="false"></label>
+            <label class="checkbox"><input id="allow-older-import" type="checkbox" disabled>仅本次允许使用较旧的本地快照</label>
+            <div class="directory-head">
+              <span id="catalog-local-note" class="field-hint" role="status"></span>
+              <button class="button secondary" id="catalog-local-run" type="button" disabled>从本地文件更新</button>
+            </div>
+          </details>
+          <details id="rating-index" aria-labelledby="rating-index-title">
+            <summary id="rating-index-title">平均评分索引 <span id="rating-summary"></span></summary>
             <div class="rating-head">
-              <h3 id="rating-index-title">平均评分索引</h3>
+              <p>为旧目录加快评分排序，无需下载目录。补建时会暂停 E/EX 采集，提交前可以取消。</p>
               <div class="rating-actions">
                 <button class="button secondary" id="rating-check" disabled>检查索引</button>
                 <button class="button primary" id="rating-build" hidden>补建索引</button>
                 <button class="button secondary" id="rating-cancel" hidden>取消补建</button>
               </div>
             </div>
-            <p class="field-hint">为旧目录加快评分排序，无需下载目录。补建期间会暂停 E/EX 采集并暂时占用目录，可在提交前取消。</p>
             <progress id="rating-progress" aria-label="索引补建阶段" max="4" hidden></progress>
             <p id="rating-note" class="field-hint" role="status"></p>
-          </section>
-          <div id="catalog-online" hidden>
-            <div class="maintenance-row">
-              <h3>服务器在线更新</h3>
-              <button type="button" class="button primary" id="catalog-run" disabled>立即更新</button>
-            </div>
-            <div class="catalog-options">
-              <label class="checkbox"><input id="catalog-auto" type="checkbox" role="switch" disabled>自动更新 · 每天 14:00（北京时间）</label>
-              <label class="checkbox"><input id="catalog-backup" type="checkbox" disabled>在线更新前完整备份</label>
-            </div>
-            <p class="field-hint" id="catalog-schedule"></p>
-            <p class="field-hint" id="catalog-setting-result" role="status" hidden></p>
-            <div class="catalog-meters">
-              <div><label for="catalog-download-progress">下载压缩包</label><span id="catalog-bytes"></span>
-                <progress id="catalog-download-progress" value="0" max="1"></progress>
-              </div>
-              <div><label for="catalog-update-progress">更新目录</label><span id="catalog-steps"></span>
-                <progress id="catalog-update-progress" value="0" max="8"></progress>
-              </div>
-            </div>
-            <p id="catalog-online-result" role="status" class="field-hint"></p>
-            <p id="catalog-online-error" role="alert" class="field-hint error" hidden></p>
-          </div>
-          <div class="catalog-download-guide" aria-labelledby="catalog-download-title">
-            <div class="catalog-download-heading"><div><h3 id="catalog-download-title">先下载新版作品目录</h3><p>打开 GitHub 发布页，在附件中下载目录压缩包，无需手动解压。</p></div><a id="catalog-download" class="button primary" href="https://github.com/URenko/e-hentai-db/releases/tag/nightly" target="_blank" rel="noopener noreferrer">前往 GitHub 下载目录 ↗</a></div>
-            <ol class="catalog-download-steps">
-              <li><span aria-hidden="true">1</span><div><strong>下载新版文件</strong><p>选择 <code>e-hentai.db.zstd</code></p></div></li>
-              <li><span aria-hidden="true">2</span><div><strong>放到指定位置</strong><p>保存到下方显示的文件位置</p></div></li>
-              <li><span aria-hidden="true">3</span><div><strong>检查后确认应用</strong><p>点击下方检查按钮，核对后应用更新</p></div></li>
-            </ol>
-          </div>
-          <p class="path-hint" id="archive-path">—</p><p id="archive-state" class="field-hint"></p>
-          <div class="catalog-backup-info"><p>备份保存目录：<code id="catalog-backup-path">—</code></p><p id="catalog-backup-count">正在统计备份数量…</p><a href="#backup-section">查看最近备份 / 修改保存位置</a></div>
-          <label class="maintenance-hash">SHA-256 校验值（可选）<input id="archive-sha256" type="text" maxlength="64" placeholder="粘贴发布文件的校验值，或留空" autocomplete="off" spellcheck="false"></label>
-          <div class="maintenance-row"><span>自动解压 → 检查完整性 → 建立索引</span><button class="button primary" id="maintenance-prepare" disabled>检查并准备新版目录</button></div>
-          <div id="catalog-feedback" class="catalog-feedback" role="status" aria-live="polite"><div class="catalog-feedback-heading"><strong id="catalog-phase">正在读取目录状态…</strong><span id="catalog-elapsed"></span></div><progress id="catalog-progress" aria-label="作品目录维护正在进行" hidden></progress><p id="catalog-message">检查只准备新版目录；确认应用后才会切换。</p><p id="catalog-connection-error" class="error" hidden></p><p id="catalog-task-backup" hidden></p></div>
-          <div id="catalog-last-result" class="catalog-last-result" hidden><strong id="catalog-last-title"></strong><p id="catalog-last-message"></p><p id="catalog-last-backup"></p><a id="catalog-view" class="button secondary" href="/" hidden>前往搜索，查看新目录</a></div>
-          <div id="prepared-import" class="prepared-import" hidden><h3>新版目录已准备好</h3><table><thead><tr><th>项目</th><th>当前目录</th><th>准备导入</th></tr></thead><tbody><tr><td>作品记录</td><td id="import-old-count">—</td><td id="import-new-count">—</td></tr><tr><td>标签数量</td><td id="import-old-tags">—</td><td id="import-new-tags">—</td></tr><tr><td>最新作品发布日</td><td id="import-old-date">—</td><td id="import-new-date">—</td></tr></tbody></table><p id="import-warning" class="maintenance-warning" hidden></p><label id="allow-older-label" class="checkbox" hidden><input id="allow-older-import" type="checkbox">我确认要使用这个较旧的快照</label><p class="field-hint">推荐先完整备份再应用。两种方式都会暂停采集，并保留收藏数、阅读状态、任务进度和中文词库。</p><div class="catalog-apply-actions"><button class="button primary" id="maintenance-apply">备份旧版并应用更新</button><button class="button secondary catalog-skip-backup" id="maintenance-apply-no-backup">不备份直接应用更新</button></div><p class="field-hint">不备份时，切换失败仍尝试回退旧版；成功后不会保留一份可供日后恢复的旧版备份。</p></div>
+          </details>
           <section id="nh-directory" aria-labelledby="nh-directory-title">
-            <div class="maintenance-row">
-              <h3 id="nh-directory-title">N 站作品目录 <span class="field-hint">可选</span></h3>
-              <div class="nh-actions"><button id="nh-update" class="button secondary" type="button" disabled>下载 N 站目录</button>
-              <button id="nh-cancel" class="button secondary" type="button" hidden>取消</button></div>
+            <div class="directory-head">
+              <div class="directory-actions">
+                <h2 id="nh-directory-title">N 站作品目录</h2>
+                <span id="nh-source">正在读取同步状态…</span>
+              </div>
+              <a class="button primary" id="nh-sync-link" href="#cloud-sync-section" hidden>前往在线同步 →</a>
             </div>
-            <p id="nh-summary" class="field-hint">正在检查本地目录…</p>
-            <p class="field-hint">从 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive">GitHub 公开月度目录 ↗</a> 下载历史资料，无需 Cookie，请为目录、索引及更新预留数 GB 空间。更新会保留已采集的数据。要补齐近期作品和收藏数，请前往 <a href="/nh-collector">N 站采集</a>。</p>
-            <progress id="nh-progress" hidden aria-label="N 站目录更新进度"></progress>
-            <p id="nh-result" role="status" aria-live="polite"></p>
+            <dl class="directory-stats" id="nh-summary" hidden>
+              <div><dt>本地作品</dt><dd id="nh-total">—</dd></div>
+              <div><dt>已有收藏数</dt><dd id="nh-known">—</dd></div>
+              <div><dt>收藏数未知</dt><dd id="nh-unknown">—</dd></div>
+            </dl>
+            <p id="nh-sync-times" class="field-hint" hidden></p>
+            <div class="directory-head">
+              <p id="nh-guidance" class="field-hint"></p><a href="/nh-collector" id="nh-collector-link">前往 N 站采集 →</a>
+            </div>
+            <details id="nh-archive">
+              <summary>GitHub 历史目录 <span>可选</span></summary>
+              <div class="nh-archive-body">
+                <div class="directory-head">
+                  <strong id="nh-last-month">正在读取本地目录…</strong>
+                  <button id="nh-update" class="button secondary" type="button" disabled>检查历史目录</button>
+                </div>
+                <p>使用 <a target="_blank" rel="noopener noreferrer" href="https://github.com/van-geaux/nh-metadata-archive/tree/main/by_month">公开月度文件 ↗</a> 补充历史作品和缺失的上传时间，不更新收藏数。检查只获取清单。</p>
+                <p id="nh-blocked" class="field-hint" hidden></p>
+                <progress id="nh-progress" hidden aria-label="N 站目录更新进度"></progress>
+                <p id="nh-result" role="status" aria-live="polite"></p>
+                <div id="nh-plan" hidden>
+                  <p id="nh-months"></p>
+                  <p>保留已同步和已采集的作品资料、收藏数、历史记录及同步进度。完成后后台更新跨站索引，请为目录和索引预留数 GB 空间。</p>
+                </div>
+                <div class="directory-actions">
+                  <button id="nh-cancel" class="button secondary" type="button" hidden>取消</button>
+                  <button id="nh-apply" class="button primary" type="button" hidden>确认更新</button>
+                </div>
+              </div>
+            </details>
+            <p id="nh-error" role="alert" class="field-hint error" hidden></p>
           </section>
         </section>
         <section class="maintenance-card maintenance-section" id="translations-section" aria-labelledby="translations-title">

@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from pathlib import Path
+import hashlib
 import json
 import os
 import sqlite3
@@ -85,6 +86,7 @@ def prepare_library(root, progress=None):
         raise MissingCatalogError(root)
     with preparation_lock(data):
         database = data / "catalog.sqlite3"
+        archive_hash = None
         if not database.is_file():
             archive = root / CATALOG_ARCHIVE
             if not archive.is_file():
@@ -92,10 +94,15 @@ def prepare_library(root, progress=None):
             if database.with_suffix(".sqlite3.partial").exists():
                 raise ValueError("上次解压未完成。请确认没有其他准备任务，核对并另存 data/catalog.sqlite3.partial 后再重试；不要将未完成文件直接改名为正式数据库。")
             progress("[1/3] 首次准备：正在解压作品目录，请保持窗口打开…")
+            archive_stat = archive.stat()
             prepare(archive, database, None)
+            with archive.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if archive.stat().st_mtime_ns == archive_stat.st_mtime_ns and archive.stat().st_size == archive_stat.st_size:
+                archive_hash = digest
         if not catalog_prepared(database):
             progress("[2/3] 正在检查作品目录并建立查询索引…")
-            initialize(database)
+            initialize(database, archive_sha256=archive_hash)
         else:
             progress("作品目录已准备好，继续使用现有资料。")
         if not (data / "tag-translations.json").is_file():

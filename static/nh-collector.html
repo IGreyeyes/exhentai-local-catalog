@@ -42,13 +42,15 @@
               <p id="archive-summary">仅采集作品信息和收藏数，不下载图片。</p>
             </div>
             <div class="n-actions">
-              <button class="button secondary" id="archive" disabled><span data-symbol="archive"></span><span id="archive-label">导入历史目录</span></button>
+              <button class="button secondary" id="archive" disabled><span data-symbol="archive"></span><span id="archive-label">检查历史目录</span></button>
+              <button class="button primary" id="apply-archive" hidden>确认更新</button>
               <button class="button secondary" id="repair-dates" disabled>批量回填上传时间</button>
               <button class="button secondary" id="cancel-archive" hidden>取消导入</button>
             </div>
           </div>
           <progress id="archive-progress" aria-label="历史目录导入进度" hidden></progress>
           <p class="n-note" id="archive-note" role="status"></p>
+          <p class="n-help" id="archive-plan" hidden></p>
           <p class="n-help" id="date-hint" hidden></p>
           <dl class="n-metrics">
             <div><dt>已收录作品</dt><dd id="total">—</dd></div>

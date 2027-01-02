@@ -303,7 +303,10 @@ class MonitorTests(unittest.TestCase):
         self.start_http()
         idx=self.server.nh_index
         idx._fetch=mock_source
-        self.call("/api/nh/update",{})
+        self.call("/api/nh/check",{})
+        idx.thread.join(5)
+        plan = self.call("/api/nh/status")["archive_plan"]
+        self.call("/api/nh/update",{"plan_id":plan["id"]})
         idx.thread.join(5)
         self.server.cross.tick()
         self.server.cross.thread.join(6)

@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import threading
 from urllib.error import HTTPError
@@ -169,17 +170,26 @@ def bind(catalog, payload):
     return {"gid":gid, "id":nid, "batch":batch}
 
 
-def read_manifest(fetch):
+def read_manifest(fetch, sizes=None):
     try:
         data = json.loads(fetch(TREE, 5 << 20))
         revision = data["sha"]
         if data.get("truncated"):
             raise ValueError("目录清单不完整。")
-        months = {m[1]: item["sha"] for item in data["tree"]
-                  if (m := re.fullmatch(MONTH, item["path"])) and item["type"] == "blob"}
+        months = {}
+        for item in data["tree"]:
+            match = re.fullmatch(MONTH, item["path"])
+            if not match or item["type"] != "blob":
+                continue
+            months[match[1]] = item["sha"]
+            size = item.get("size")
+            if sizes is not None and type(size) is int and size > 0:
+                sizes[match[1]] = size
     except (OSError, ValueError, KeyError, TypeError) as exc:
         if isinstance(exc, HTTPError):
             exc.close()
+        if sizes is not None:
+            sizes.clear()
         # Public GitHub API quotas can be exhausted even when normal downloads work.
         source = fetch(DIRECTORY, 6 << 20).decode()
         ref = re.search(r'"currentOid"\s*:\s*"([a-f0-9]{40})"', source)
@@ -252,6 +262,12 @@ def metadata(path):
                 WHERE checked_at IS NOT NULL AND favorites IS NOT NULL""").fetchone()[0]
             result["missing_dates"] = db.execute(
                 "SELECT count(*) FROM nh_details WHERE uploaded IS NULL AND status='active'").fetchone()[0]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='nh_state'").fetchone():
+            # These are the actual N library's last successful merges, even after a restore.
+            row = db.execute("""SELECT json_extract(value,'$.nh_catalog.time'),json_extract(value,'$.nh_counts.time')
+                FROM nh_state WHERE key='subscription' AND json_valid(value)""").fetchone()
+            if row:
+                result.update(catalog_synced_at=row[0], counts_synced_at=row[1])
         return result
 
 
@@ -272,6 +288,7 @@ class NHIndex:
         self.discovery_gate = threading.RLock()
         self.alert_gate = threading.RLock()
         self.cancel = threading.Event()
+        self.pending_archive = None
         self.thread = None
         self.closed = False
         self.revision = 0
@@ -310,7 +327,12 @@ class NHIndex:
 
     def status(self):
         with self.lock:
+            if self.pending_archive and self.pending_archive[3] != self.revision:
+                self.pending_archive = None
+                self.state.update(phase="changed", message="检查后本地资料已变化，请重新检查历史目录。")
             return {**self.info, **self.state, "collecting": self.collecting, "syncing": self.syncing,
+                    "indexing": self.indexing, "verifying": self.verifying,
+                    "archive_plan": self.pending_archive[0] if self.pending_archive else None,
                     "available": bool(self.info.get("total"))}
 
     def resolve(self, items, store):
@@ -334,7 +356,7 @@ class NHIndex:
                     item.pop("nh", None)
                 self.refresh()
 
-    def start(self, *, dates_only=False):
+    def start(self, *, dates_only=False, check_only=False, plan_id=None):
         with self.lock:
             if self.closed or self.state["busy"]:
                 raise ValueError("服务正在关闭或已有 N 站目录任务运行。")
@@ -344,17 +366,34 @@ class NHIndex:
                 raise ValueError("请先暂停 N 站采集，等当前请求结束后再更新历史目录。")
             if dates_only and not self.info.get("total"):
                 raise ValueError("请先准备 N 站目录。")
+            checked = None
+            if plan_id is not None:
+                if not self.pending_archive or plan_id != self.pending_archive[0]["id"]:
+                    raise ValueError("历史目录检查结果已失效，请重新检查。")
+                _, revision, months, local_revision = self.pending_archive
+                if local_revision != self.revision:
+                    self.pending_archive = None
+                    raise ValueError("检查后本地资料已变化，请重新检查历史目录。")
+                checked = (revision, months)
+            self.pending_archive = None
             self.cancel.clear()
-            self.state.update(busy=True, phase="running", message="正在核对本地缺失日期…" if dates_only
-                              else "正在读取 GitHub 月份清单…", done=0, months=0,
-                              dates_only=dates_only, repaired=0, remaining_dates=None)
-            self.thread = threading.Thread(target=self._run, name="nh-catalog", daemon=True)
+            self.state.update(busy=True, phase="running", operation_id=secrets.token_hex(8),
+                              message="正在核对本地缺失日期…" if dates_only
+                              else "正在准备历史目录…" if checked else "正在读取 GitHub 月份清单…",
+                              done=0, months=0, check_only=check_only, dates_only=dates_only,
+                              repaired=0, remaining_dates=None)
+            self.thread = threading.Thread(target=self._run, args=(checked,), name="nh-catalog", daemon=True)
             self.thread.start()
             return self.status()
 
-    def stop(self):
+    def stop(self, plan_id=None):
         with self.lock:
-            if self.state["busy"]:
+            if plan_id is not None:
+                if self.state["busy"] or not self.pending_archive or plan_id != self.pending_archive[0]["id"]:
+                    raise ValueError("历史目录检查结果已变化，请核对当前状态。")
+                self.pending_archive = None
+                self.state.update(phase="cancelled", message="已取消，未下载月度文件。")
+            elif self.state["busy"]:
                 self.cancel.set()
                 self.state.update(phase="cancelling", message="正在取消，等待当前请求结束…")
             return self.status()
@@ -572,12 +611,62 @@ class NHIndex:
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("新目录未通过完整性检查。")
 
-    def _update_archive(self):
-        revision, months = read_manifest(self._fetch)
+    def _plan_archive(self):
+        if not self.info["available"] and self.path.is_file():
+            raise ValueError("目录信息无法读取，为保留现有资料，请先核对文件和备份。")
+        sizes = {}
+        revision, months = read_manifest(self._fetch, sizes)
+        self._check()
+        old, cached = {}, {}
+        if self.info["available"]:
+            with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)) as db:
+                old = dict(db.execute("SELECT month,blob FROM imports"))
+        extended = self.info.get("extended", False)
+        same = revision == self.info.get("revision")
+        added = [m for m in months if m not in old]
+        changed = [m for m, blob in months.items() if m in old and not same and (not blob or blob != old[m])]
+        removed = sorted(old.keys() - months.keys())
+        if extended and (same or not (added or changed or removed)):
+            return "GitHub 历史文件没有变化，无需下载。"
+        stage = self.path.with_suffix(".partial")
+        if stage.is_file() and not stage.is_symlink():
+            with closing(sqlite3.connect(stage.as_uri()+"?mode=ro", uri=True)) as db:
+                if db.execute("PRAGMA user_version").fetchone()[0] >= ARCHIVE_VERSION and not db.execute(
+                        "SELECT 1 FROM info LIMIT 1").fetchone():
+                    cached = {m:(b,r) for m,b,r in db.execute("SELECT * FROM imports")}
+        needed = []
+        for month, blob in months.items():
+            if month in cached and (cached[month][1] == revision or blob and cached[month][0] == blob):
+                continue
+            if not (extended and blob and old.get(month) == blob):
+                needed.append(month)
+        size = sum(sizes[m] for m in needed) if all(m in sizes for m in needed) else None
+        kind = "import" if not old else "update" if extended else "rebuild"
+        plan = dict(id=secrets.token_hex(12), kind=kind, latest=max(months), added=added, changed=changed,
+                    removed=removed, download_count=len(needed), download_size=size, total=len(months))
+        if kind == "rebuild":
+            reason = ("公开历史文件没有变化，" if same else "") + "本地历史目录格式较旧，可按需重建。"
+        elif kind == "import":
+            reason = f"可导入截至 {max(months)} 的公开历史文件。"
+        else:
+            reason = f"新增 {len(added)} 个月，变更 {len(changed)} 个月，移除 {len(removed)} 个月。"
+        if size is None:
+            estimate = "大小暂不可用"
+        else:
+            estimate = f"约 {size/1024**2:,.1f} MiB" if size >= 1024**2 else f"{size:,} 字节"
+        with self.lock:
+            self._check()
+            self.pending_archive = (plan, revision, months, self.revision)
+        return reason + (f"需下载 {len(needed)} 个文件（{estimate}）。" if needed else "可复用本地文件，无需下载。")
+
+    def _update_archive(self, checked=None):
+        revision, months = checked or read_manifest(self._fetch)
         self._check()
         if revision == self.info.get("revision") and self.info.get("extended"):
             return "N 站历史目录已是当前公开版本。"
         stage = self.path.with_suffix(".partial")
+        if stage.is_symlink():
+            raise ValueError("目录暂存文件不能是符号链接。")
         self._build(revision, months, stage)
         info = metadata(stage)
         with self.pause_searches(), self.lock:
@@ -588,15 +677,23 @@ class NHIndex:
             self.on_replace()
         return "已更新 N 站历史目录。跨站索引将在后台更新。"
 
-    def _run(self):
+    def _run(self, checked=None):
         dates_only = self.state["dates_only"]
+        check_only = self.state["check_only"]
         try:
-            message = self._repair_dates() if dates_only else self._update_archive()
+            if dates_only:
+                message = self._repair_dates()
+            elif check_only:
+                message = self._plan_archive()
+            else:
+                message = self._update_archive(checked)
             phase = "success"
         except Exception as exc:
             phase = "failed"
             if self.cancel.is_set() or isinstance(exc, Cancelled):
                 phase, message = "cancelled", "已取消回填。" if dates_only else "已取消。下次可复用已完成的月份。"
+                if check_only:
+                    message = "已取消检查，未下载月度文件。"
             elif isinstance(exc, HTTPError):
                 message = f"GitHub 返回 HTTP {exc.code}，请稍后重试。"
             elif isinstance(exc, (ValueError, csv.Error)) and not isinstance(exc, UnicodeError):
@@ -604,7 +701,8 @@ class NHIndex:
             elif isinstance(exc, (sqlite3.Error, PermissionError)) or getattr(exc, "errno", None) == errno.ENOSPC:
                 message = storage_message(exc)
             else:
-                message = "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。"
+                message = ("无法读取 GitHub 月份清单，请检查网络与代理，未下载月度文件。" if check_only
+                           else "N 站目录下载失败，请检查 GitHub 连接、代理和本地磁盘后重试。")
         if dates_only:
             if phase != "success":
                 if self.state["repaired"]:
@@ -621,5 +719,5 @@ class NHIndex:
                     phase, message = "failed", message + "缺口统计暂无法确认。" + storage_message(exc)
         with self.lock:
             self.state.update(busy=False, phase=phase, message=message)
-        if phase == "success" or self.state["repaired"]:
+        if (phase == "success" and not check_only) or self.state["repaired"]:
             self.on_change()

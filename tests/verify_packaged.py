@@ -195,7 +195,10 @@ def verify(program_directory=None):
                         raise AssertionError("Packaged cover retry button missing")
                     if page == "/maintenance" and (b'value="cover"' not in page_body or b'id="network-cover-url"' not in page_body):
                         raise AssertionError("Packaged cover connection test is missing")
-                    if page == "/maintenance" and any(marker not in page_body for marker in (b'id="catalog-download"',b'class="catalog-download-steps"',b'id="favorites-operation"',b'id="favorites-phase"',b'id="favorites-progress"')):
+                    if page == "/maintenance" and any(marker not in page_body for marker in (
+                        b'id="catalog-run"',b'id="catalog-local-run"',b'id="catalog-cancel"',b'id="catalog-download"',
+                        b'id="nh-archive"',b'id="nh-apply"',b'id="nh-sync-link"',
+                        b'id="favorites-operation"',b'id="favorites-phase"',b'id="favorites-progress"')):
                         raise AssertionError("Packaged download guide or merge feedback is missing")
             report["cover_retry"] = "retry API, script and all three page controls included"
             cloud = get("/api/cloud-sync")
@@ -339,8 +342,10 @@ def verify(program_directory=None):
                 raise AssertionError('Packaged search or backup modified the catalog')
             for gid,create_backup in ((2,False),(3,True)):
                 archive_with_new_record(gid)
-                state=wait_task(post('/api/maintenance/prepare',{},token))
-                state=wait_task(post('/api/maintenance/apply',{'prepared_id':state['prepared']['id'],'create_backup':create_backup},token))
+                settings=post('/api/maintenance/catalog-settings',{'catalog_backup':create_backup},token)
+                if not settings['online_catalog'] or settings['settings']['catalog_backup']!=create_backup:
+                    raise AssertionError("Packaged catalog controls are not enabled")
+                state=wait_task(post('/api/maintenance/catalog-local',{},token))
                 if state['catalog_info']['gallery_count']!=gid or get('/api/search?tag=language%3Aenglish')['total']!=gid:
                     raise AssertionError('Packaged catalog update did not become active')
                 if state['backup_summary']['total']!=(2 if create_backup else 1):
@@ -351,8 +356,8 @@ def verify(program_directory=None):
                     with closing(sqlite3.connect(Path(saved['path'])/'data/catalog.sqlite3')) as db:
                         if db.execute('SELECT COUNT(*) FROM gallery').fetchone()[0]!=2:
                             raise AssertionError('Protection backup does not contain the previous catalog')
-                state=wait_task(post('/api/maintenance/prepare',{},token))
-                last=next(task for task in reversed(state['catalog_tasks']) if task['kind']=='apply')
+                state=wait_task(post('/api/maintenance/catalog-local',{},token))
+                last=next(task for task in reversed(state['catalog_tasks']) if task['kind']=='catalog-local' and task['result'].get('new'))
                 if not state['result']['same_archive'] or last['result']['backup']!=saved:
                     raise AssertionError('Recheck lost the packaged application result')
             snapshot = post('/api/maintenance/favorites-export', {}, token)

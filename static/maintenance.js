@@ -5,12 +5,12 @@
   const date=value=>value?new Date(value*1000).toLocaleDateString("zh-CN",{timeZone:"Asia/Hong_Kong"}):"—";
   const size=bytes=>Number(bytes)>=1024**3?`${(bytes/1024**3).toFixed(2)} GiB`:`${(Number(bytes||0)/1024**2).toFixed(1)} MiB`;
   const element=(tag,className,text="")=>{const node=document.createElement(tag);node.className=className;node.textContent=text;return node;};
-  let state=null,token="",busy=false,polling=false,preparedId="",restoreId="",backupsKey="",directoryLoaded=false;
+  let state=null,token="",busy=false,polling=false,restoreId="",backupsKey="",directoryLoaded=false;
   let favoritesTaskId="",favoritesFileKey="",favoritesPreparedId="";
   let favoritesLocalMessage=null,favoritesRequest=null,favoritesConnectionError="";
   let identityLoadedKey="",identityChecked=null,identityLocalMessage=null,identityEditing=false;
-  let catalogRequest=null,catalogLocalError="",catalogConnectionError="",catalogUnconfirmed=false,actionRevision=0;
-  let onlinePending=false,onlineError="",onlineUnknownId=null;
+  let catalogConnectionError="",actionRevision=0,updatePending="",updateError="",unconfirmed=null,localError=false;
+  const isUpdate=kind=>kind==="catalog-online"||kind==="catalog-local";
   let ratingChecked=null,ratingLocal="",ratingIssue=false,ratingLastId="";
   const indexSize=bytes=>bytes>0&&bytes<1024**2?number(Math.ceil(bytes/1024))+" KiB":size(bytes);
   function ratingNote(text,bad=false){
@@ -20,6 +20,8 @@
   function renderRating(working){
     const task=state?.kind==="rating-build"?state:null;
     const running=Boolean(task?.busy);
+    const present=ratingChecked?.present??task?.result?.present??state?.rating_index;
+    ui("rating-summary").textContent=running?"补建中":present?"已就绪":present===false?"待补建":"";
     if(task&&ratingLastId!==task.id){
       ratingLastId=task.id;
       ratingLocal="";
@@ -120,17 +122,17 @@
   }
   function message(text,error=false){ui("maintenance-status").textContent=text;ui("maintenance-status").classList.toggle("error",error);}
   function controls(){
-    const working=Boolean(busy||catalogUnconfirmed||favoritesRequest?.awaiting||state?.busy||window.catalogStopped||!token||!state);
+    const working=Boolean(busy||favoritesRequest?.awaiting||state?.busy||window.catalogStopped||!token||!state);
     renderRating(working);
-    for(const id of ["catalog-run","catalog-auto","catalog-backup"])ui(id).disabled=working||!state?.online_catalog;
-    ui("catalog-run").textContent=onlinePending||state?.busy&&state.kind==="catalog-online"?"正在更新…":"立即更新";
-    ["maintenance-backup","backup-full","maintenance-prepare","archive-sha256","maintenance-stop","maintenance-stop-request","backup-directory","backup-save-directory","backup-default-directory","backup-automatic","backup-browse","restore-browse","restore-directory","restore-full","maintenance-check-restore"].forEach(id=>ui(id).disabled=working);
-    ui("maintenance-apply").disabled=working||!state?.prepared||(state.prepared.older&&!ui("allow-older-import").checked);
-    ui("maintenance-apply-no-backup").disabled=ui("maintenance-apply").disabled;
-    const catalogTask=catalogRequest||(state?.busy&&["prepare","apply"].includes(state.kind)?state:null);
-    ui("maintenance-prepare").textContent=catalogTask?.kind==="prepare"?"正在检查并准备…":"检查并准备新版目录";
-    ui("maintenance-apply").textContent=catalogTask?.kind==="apply"&&catalogTask.create_backup!==false?"正在备份并应用…":"备份旧版并应用更新";
-    ui("maintenance-apply-no-backup").textContent=catalogTask?.kind==="apply"&&catalogTask.create_backup===false?"正在直接应用…":"不备份直接应用更新";
+    for(const id of ["catalog-run","catalog-auto","catalog-backup","catalog-local-run","archive-sha256","allow-older-import"])
+      ui(id).disabled=working||!state?.online_catalog||!!catalogConnectionError;
+    const kind=updatePending||(state?.busy?state.kind:"");
+    ui("catalog-run").textContent=kind==="catalog-online"?"正在更新…":"立即更新";
+    ui("catalog-local-run").textContent=kind==="catalog-local"?"正在更新…":"从本地文件更新";
+    ui("catalog-cancel").hidden=!state?.busy||!isUpdate(state.kind);
+    ui("catalog-cancel").disabled=busy||!state?.can_cancel||!token;
+    ui("catalog-cancel").textContent=state?.phase==="cancelling"||kind==="catalog-cancel"?"正在取消…":state?.busy&&!state.can_cancel?"切换中…":"取消更新";
+    ["maintenance-backup","backup-full","maintenance-stop","maintenance-stop-request","backup-directory","backup-save-directory","backup-default-directory","backup-automatic","backup-browse","restore-browse","restore-directory","restore-full","maintenance-check-restore"].forEach(id=>ui(id).disabled=working);
     const restore=state?.prepared_restore;
     const matches=restore&&ui("restore-directory").value.trim()===restore.source&&ui("restore-full").checked===restore.include_catalog;
     ui("restore-confirm").disabled=working||!matches;
@@ -208,72 +210,78 @@
     ui("translation-feedback").textContent=task?.message||(local.error||"点击「检查更新」查询官方版本；检查本身不会安装词库。");
     ui("translation-feedback").classList.toggle("error",Boolean(failed||local.error));
   }
-  function renderOnlineCatalog(){
-    ui("catalog-online").hidden=!state.online_catalog;
-    if(!state.online_catalog)return;
-    ui("catalog-download-title").textContent="从已上传的压缩包导入";
-    const settings=state.settings||{};
-    ui("catalog-auto").checked=!!settings.catalog_auto;
-    ui("catalog-backup").checked=!!settings.catalog_backup;
-    const due=settings.catalog_due;
-    const schedule=!settings.catalog_auto?"自动更新已关闭":due*1000<=Date.now()?"等待执行本次自动检查":"下次检查 "+shareTime(due);
-    ui("catalog-schedule").textContent=schedule+"。新包校验通过后替换旧压缩包。切换目录会暂停采集，需手动继续。";
-    const task=onlinePending?null:state.kind==="catalog-online"?state:[...(state.catalog_tasks||[])].reverse().find(t=>t.kind==="catalog-online");
-    if(onlineUnknownId!==null&&task&&task.id!==onlineUnknownId){onlineError="";onlineUnknownId=null;}
-    const total=task?.download_size||0,bytes=task?.downloaded||0;
-    const done=task?.phase==="completed",same=!!task?.result?.same_archive;
-    const download=ui("catalog-download-progress"),apply=ui("catalog-update-progress");
-    download.max=total||1;
-    download.value=bytes;
-    if(onlinePending||task?.busy&&!total)download.removeAttribute("value");
-    const format=n=>n<1024**2?number(n)+" B":size(n);
-    ui("catalog-bytes").textContent=task?.reused?"已复用本地文件":total?format(bytes)+" / "+format(total)+" · "+Math.floor(bytes*100/total)+"%":onlinePending||task?.busy?"检查中":"未下载";
-    const step=task?.update_step||0;
-    apply.value=done&&!same?8:Math.max(0,step-1);
-    ui("catalog-steps").textContent=same?"无需更新":done?"已完成":step?"第 "+step+" / 8 步":task&&!task.busy?"未更新":"等待更新";
-    const result=ui("catalog-online-result");
-    result.textContent=onlinePending?"正在提交在线更新请求…":task?
-      (task.automatic?"自动":"手动")+" · "+shareTime(task.started_at)+" · "+task.message:
-      "来源为 GitHub 上的 URenko/e-hentai-db nightly。";
-    result.classList.toggle("error",["failed","interrupted"].includes(task?.phase));
-    const error=ui("catalog-online-error");
-    error.textContent=onlineError||state.catalog_schedule_error||catalogConnectionError;
-    error.hidden=!error.textContent;
+  function elapsed(start,end=Date.now()){
+    const seconds=Math.max(0,Math.floor((new Date(end)-new Date(start))/1000));
+    return seconds>=60?Math.floor(seconds/60)+" 分 "+seconds%60+" 秒":seconds+" 秒";
+  }
+  function catalogTask(){
+    return isUpdate(state.kind)?state:[...(state.catalog_tasks||[])].reverse().find(t=>isUpdate(t.kind));
   }
   function renderCatalog(){
     if(!state)return;
-    renderOnlineCatalog();
+    const info=state.catalog_info||{},settings=state.settings||{},tasks=state.catalog_tasks||[];
+    const last=[...tasks].reverse().find(t=>t.phase==="completed"&&t.result?.new&&(t.kind==="apply"||isUpdate(t.kind)));
     const counts=state.backup_summary||{total:(state.backups||[]).length};
-    const countText=`当前目录共有 ${number(counts.total)} 份成功备份${counts.full!==undefined?`（完整 ${number(counts.full)} 份，轻量 ${number(counts.data)} 份）`:""}。列表显示最近 10 份，未完成的备份不计入。`;
-    ui("backup-count").textContent=countText;ui("catalog-backup-count").textContent=countText;
-    ui("catalog-backup-path").textContent=state.backup_directory||"—";
-    const info=state.catalog_info||{};
-    ui("catalog-current").textContent=info.gallery_count!==undefined?`当前已生效目录：${number(info.gallery_count)} 条作品，${number(info.tag_count)} 个标签，最新作品发布日期 ${date(info.latest_posted)}。`:"";
-    const tasks=state.catalog_tasks||state.recent_tasks||[];
-    const task=catalogRequest||(["prepare","apply"].includes(state.kind)?state:[...tasks].reverse().find(item=>["prepare","apply"].includes(item.kind)));
-    const running=Boolean(task?.busy),failed=Boolean(catalogLocalError||task?.phase==="failed"||task?.phase==="interrupted");
-    const label=catalogLocalError?"操作未提交":running?(task.kind==="prepare"?"正在检查并准备新版目录":"正在应用作品目录更新"):task?.phase==="interrupted"?"上次目录操作被中断":failed?"目录操作未完成":task?.kind==="apply"?"作品目录更新完成":task?.result?.same_archive?"当前压缩包已应用":state.prepared?"新版已准备好，等待确认应用":"检查与应用是两个步骤";
-    ui("catalog-phase").textContent=label;
-    ui("catalog-feedback").classList.toggle("running",running);ui("catalog-feedback").classList.toggle("error",failed);
-    ui("catalog-feedback").setAttribute("aria-busy",String(running));ui("catalog-progress").hidden=!running;
-    ui("catalog-message").textContent=catalogLocalError||task?.message||"检查只准备新版目录；确认应用后才会切换。";
-    if(running&&task.started_at){
-      const seconds=Math.max(0,Math.floor((Date.now()-new Date(task.started_at).getTime())/1000));
-      ui("catalog-elapsed").textContent=`已用时 ${Math.floor(seconds/60)} 分 ${seconds%60} 秒`;
-    }else ui("catalog-elapsed").textContent=task?.updated_at?new Date(task.updated_at).toLocaleString("zh-CN",{timeZone:"Asia/Hong_Kong"}):"";
-    ui("catalog-connection-error").hidden=!catalogConnectionError;ui("catalog-connection-error").textContent=catalogConnectionError;
-    const backup=task?.backup||task?.result?.backup;
-    ui("catalog-task-backup").hidden=task?.kind!=="apply";
-    ui("catalog-task-backup").textContent=backup?`本次旧版完整备份已保存：${backup.path}`:task?.create_backup===false?"本次选择不备份，不会生成新的备份文件夹。":running?"本次旧版完整备份尚未完成，以完成后的路径提示为准。":"本次未生成成功备份。";
-    const last=[...tasks].reverse().find(item=>item.kind==="apply"||item.kind==="catalog-online"&&item.result?.new);
-    ui("catalog-last-result").hidden=!last;
+    ui("backup-count").textContent="当前目录共有 "+number(counts.total)+" 份成功备份"+
+      (counts.full!==undefined?"（完整 "+number(counts.full)+" 份，轻量 "+number(counts.data)+" 份）":"")+"。列表显示最近 10 份，未完成的备份不计入。";
+    ui("catalog-count").textContent=info.gallery_count==null?"—":number(info.gallery_count);
+    ui("catalog-tags").textContent=info.tag_count==null?"—":number(info.tag_count);
+    ui("catalog-date").textContent=date(info.latest_posted);
+    ui("catalog-last-time").textContent=last?"上次成功更新 "+shareTime(last.updated_at):
+      info.prepared_at?"当前目录建立于 "+shareTime(info.prepared_at):"尚无目录更新记录";
+    ui("catalog-auto").checked=!!settings.catalog_auto;
+    ui("catalog-backup").checked=!!settings.catalog_backup;
+    const due=settings.catalog_due;
+    const schedule=!settings.catalog_auto?"":!due||due*1000<=Date.now()?"等待自动检查。":"下次检查 "+shareTime(due)+"，错过时将在下次启动后补检。";
+    ui("catalog-schedule").textContent=schedule+"切换目录时会暂停 E/EX 采集，需手动继续。"+
+      (settings.catalog_backup?"备份位置 "+state.backup_directory:"未勾选备份时，成功后不保留旧版副本。");
+    const pending=isUpdate(updatePending),task=pending?null:catalogTask();
+    if(unconfirmed&&task&&(task.id!==unconfirmed.id||unconfirmed.cancel&&(!task.busy||task.phase==="cancelling"))){
+      updateError="";
+      unconfirmed=null;
+    }
+    const total=task?.download_size||0,bytes=task?.downloaded||0;
+    const done=task?.phase==="completed",same=!!task?.result?.same_archive;
+    const download=ui("catalog-download-progress"),apply=ui("catalog-update-progress");
+    const local=(pending?updatePending:task?.kind)==="catalog-local";
+    const running=task?.busy||pending;
+    download.max=total||1;
+    download.value=bytes;
+    if(running&&!total)download.removeAttribute("value");
+    const format=n=>n<1024?number(n)+" B":indexSize(n);
+    ui("catalog-bytes").textContent=task?.reused?"已复用本地文件":same?"无需下载":total?
+      format(bytes)+" / "+format(total)+" · "+Math.floor(bytes*100/total)+"%"+(task?.busy&&task.speed?" · "+format(task.speed)+"/秒":""):
+      running?"正在核对…":"未下载";
+    const step=task?.update_step||0;
+    apply.value=done&&!same?8:Math.max(0,step-1);
+    ui("catalog-steps").textContent=same?"无需更新":done?"已完成":task?.phase==="cancelled"?"已取消":step?"第 "+step+" / 8 步":running?"等待更新":"未更新";
+    const result=ui("catalog-online-result");
+    const source=local?"本地文件":task?.automatic?"自动更新":"在线更新";
+    result.textContent=pending?"正在提交"+source+"任务…":updatePending==="catalog-cancel"?"正在请求取消…":task?
+      source+" · "+(task.busy?"已用 "+elapsed(task.started_at):shareTime(task.updated_at||task.started_at))+" · "+task.message+
+      (!task.busy&&!done&&task.backup?" 已完成的备份保存在 "+task.backup.path:""):
+      "从 GitHub 获取 URenko/e-hentai-db 的最新目录，校验通过后自动建立索引并切换。";
+    result.classList.toggle("error",["failed","interrupted"].includes(task?.phase));
+    result.classList.toggle("catalog-success",done);
+    const error=ui("catalog-online-error");
+    error.textContent=updateError||catalogConnectionError||state.catalog_schedule_error||"";
+    error.hidden=!error.textContent;
+    ui("catalog-local-note").textContent=localError&&updateError?updateError:local?(error.textContent||result.textContent):
+      settings.catalog_backup?"本地更新前也会完整备份。":"本地更新沿用上方设置，本次不创建备份。";
+    ui("catalog-local-note").classList.toggle("error",!!(localError&&updateError||local&&(error.textContent||result.classList.contains("error"))));
+    ui("catalog-last-result").hidden=!last||running;
     if(last){
-      const saved=last.backup||last.result?.backup,success=last.phase==="completed";
-      ui("catalog-last-result").classList.toggle("error",!success);
-      ui("catalog-last-title").textContent=`最近一次应用${success?"已完成":"未完成"} · ${new Date(last.updated_at).toLocaleString("zh-CN",{timeZone:"Asia/Hong_Kong"})}`;
-      ui("catalog-last-message").textContent=success?`已生效：${number(last.result.new.gallery_count)} 条作品，${number(last.result.new.tag_count)} 个标签，最新作品发布日期 ${date(last.result.new.latest_posted)}。`:last.message;
-      ui("catalog-last-backup").textContent=saved?`旧版完整备份保存于：${saved.path}`:last.create_backup===false?"该次应用未创建备份。":"该次应用没有成功完成备份。";
-      ui("catalog-view").hidden=!success;
+      const saved=last.backup||last.result.backup;
+      ui("catalog-last-title").textContent="最近一次目录切换 · 用时 "+elapsed(last.started_at,last.updated_at);
+      const old=last.result.old||{},next=last.result.new;
+      const change=key=>{
+        if(old[key]==null)return number(next[key]);
+        const delta=next[key]-old[key];
+        return number(old[key])+" → "+number(next[key])+"（"+(delta>0?"+":"")+number(delta)+"）";
+      };
+      ui("catalog-last-message").textContent="作品 "+change("gallery_count")+" · 标签 "+change("tag_count")+
+        " · 最新发布日 "+(old.latest_posted?date(old.latest_posted)+" → ":"")+date(next.latest_posted);
+      ui("catalog-last-backup").textContent=saved?"完整备份已保存至 "+saved.path:"该次更新未创建备份。";
     }
   }
   function render(){
@@ -285,7 +293,7 @@
     ui("backup-path").textContent=state.backup_directory;
     if(!directoryLoaded){ui("backup-directory").value=state.backup_directory;directoryLoaded=true;}
     ui("archive-path").textContent=state.archive_path;
-    ui("archive-state").textContent=state.archive_exists?"已发现本地压缩包，准备时会校验文件完整性。":"尚未发现 e-hentai.db.zstd，请先下载并放入项目文件夹。";
+    ui("archive-state").textContent=state.archive_exists?"已发现本地压缩包，将检查文件完整性后自动应用。":"尚未发现压缩包，请先放入上方位置。";
     ui("backup-catalog-size").textContent=`（约 ${size(state.catalog_size)}）`;
     ui("backup-automatic").checked=Boolean(state.settings.backup_on_completion);
     const covers=state.cover_cache||{};
@@ -307,16 +315,6 @@
         row.append(title,detail,path,button);return row;
       });
       ui("backup-list").replaceChildren(...(rows.length?rows:[element("p","backup-empty","这个位置还没有备份，点击「立即备份」保存第一份。") ]));
-    }
-    const candidate=state.prepared;
-    ui("prepared-import").hidden=!candidate;
-    if(candidate){
-      if(preparedId!==candidate.id){preparedId=candidate.id;ui("allow-older-import").checked=false;}
-      ui("import-old-count").textContent=number(candidate.old.gallery_count);ui("import-new-count").textContent=number(candidate.new.gallery_count);
-      ui("import-old-tags").textContent=number(candidate.old.tag_count);ui("import-new-tags").textContent=number(candidate.new.tag_count);
-      ui("import-old-date").textContent=date(candidate.old.latest_posted);ui("import-new-date").textContent=date(candidate.new.latest_posted);
-      const warnings=[];if(candidate.older)warnings.push("候选目录的最新作品日期比当前目录旧，请核对下载文件。");if(candidate.fewer_records)warnings.push("候选目录的作品记录数较少，请确认这是你要使用的快照。");
-      ui("import-warning").textContent=warnings.join(" ");ui("import-warning").hidden=!warnings.length;ui("allow-older-label").hidden=!candidate.older;
     }
     const restore=state.prepared_restore;
     if(restore&&restoreId!==restore.id){
@@ -359,7 +357,7 @@
     try{
       const response=await fetch("/api/maintenance",{signal:AbortSignal.timeout(15000)});if(!response.ok)throw new Error("无法读取维护信息，请重启服务后刷新。");
       const updated=await response.json();if(revision!==actionRevision||busy)return;
-      state=updated;catalogConnectionError="";favoritesConnectionError="";if(catalogUnconfirmed)catalogLocalError="";catalogUnconfirmed=false;
+      state=updated;catalogConnectionError="";favoritesConnectionError="";
       if(favoritesRequest?.awaiting){
         const request=favoritesRequest,task=[state,...(state.recent_tasks||[])].find(item=>item.kind===request.kind&&!request.knownIds.has(item.id));
         favoritesRequest=null;
@@ -381,21 +379,19 @@
     actionRevision++;
     const rating=name==="rating-build"||name==="rating-cancel";
     if(rating){ratingIssue=false;ratingLocal=name==="rating-build"?"正在提交补建任务…":"正在请求取消…"}
-    const catalogAction=["prepare","apply"].includes(name);
-    const onlineAction=name==="catalog-online",catalogSettings=name==="catalog-settings";
+    const catalogAction=isUpdate(name)||name==="catalog-cancel",catalogSettings=name==="catalog-settings";
     const settingFeedback=ui("catalog-setting-result");
-    if(onlineAction){onlinePending=true;onlineError="";onlineUnknownId=null;renderOnlineCatalog();}
+    if(catalogAction){updatePending=name;localError=name==="catalog-local";updateError="";unconfirmed=null;renderCatalog();}
     if(catalogSettings){settingFeedback.hidden=false;settingFeedback.classList.remove("error");settingFeedback.textContent="正在保存目录设置…";}
     const favoritesAction=name.startsWith("favorites-"),prepareFavorites=name==="favorites-prepare";
     if(favoritesAction){
       favoritesRequest={kind:name,fileKey:prepareFavorites?fileKey(payload):"",knownIds:new Set([state?.id,...(state?.recent_tasks||[]).map(task=>task.id)])};favoritesConnectionError="";
       favoritesMessage(prepareFavorites?"正在上传并检查收藏数与失败记录文件…":"正在提交合并请求，随后会暂停采集、备份并合并记录…","running",prepareFavorites?"正在检查记录文件":"正在合并记录");
     }
-    if(catalogAction){catalogLocalError="";catalogConnectionError="";catalogRequest={kind:name,busy:true,create_backup:payload.create_backup!==false,started_at:new Date().toISOString(),message:name==="prepare"?"正在提交检查请求，完成后仍需确认应用。":payload.create_backup===false?"正在提交直接应用请求，本次不创建备份…":"正在提交应用请求，先完整备份旧版再切换…"};renderCatalog();}
     busy=true;controls();message(name==="stop"?"正在暂停采集并等待当前请求结束，请稍候…":"正在提交维护操作…");
     try{
       const timeout=prepareFavorites?15000+Math.ceil(payload.size/1024**2)*5000:15000;
-      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction||catalogSettings||onlineAction?{signal:AbortSignal.timeout(timeout)}:{})});
+      const response=await fetch(`/api/maintenance/${name}`,{method:"POST",headers:{"Content-Type":prepareFavorites?"application/octet-stream":"application/json","X-Catalog-Token":token},body:prepareFavorites?payload:JSON.stringify(payload),...(catalogAction||favoritesAction||catalogSettings?{signal:AbortSignal.timeout(timeout)}:{})});
       const result=await response.json();if(!response.ok){const error=new Error(result.error||"操作失败");error.rejected=true;throw error;}
       if(rating)ratingLocal="";
       if(favoritesAction){if(prepareFavorites){favoritesTaskId=result.requested_id;favoritesFileKey=fileKey(payload);}favoritesLocalMessage=null;favoritesRequest=null;}
@@ -405,8 +401,10 @@
         document.querySelectorAll("button,input,select").forEach(control=>control.disabled=true);ui("maintenance-stop-confirm").hidden=true;
       }else{
         if(catalogSettings)settingFeedback.textContent="目录更新设置已保存。";
-        onlinePending=false;
-        catalogRequest=null;state={...result,cover_cache:result.cover_cache||state?.cover_cache};render();
+        updatePending="";
+        if(isUpdate(name)){ratingChecked=null;ratingLocal="";ui("rating-note").textContent="";}
+        if(name==="catalog-local")ui("allow-older-import").checked=false;
+        state={rating_index:state?.rating_index,...result,cover_cache:result.cover_cache||state?.cover_cache};render();
         if(name==="settings"){
           ui("backup-directory").value=state.backup_directory;
           message("备份设置已保存。当前备份位置："+state.backup_directory);
@@ -420,22 +418,21 @@
       }
       if(catalogSettings){
         settingFeedback.textContent=error.rejected?error.message:"暂时无法确认设置是否保存，正在重新读取。";
-        settingFeedback.classList.add("error");renderOnlineCatalog();
+        settingFeedback.classList.add("error");renderCatalog();
       }
-      if(onlineAction){
-        onlinePending=false;
-        onlineError=error.rejected?error.message:"暂时无法确认在线更新是否启动，请先核对后台进度。";
-        if(!error.rejected)onlineUnknownId=[...(state.catalog_tasks||[])].reverse().find(t=>t.kind==="catalog-online")?.id||"";
-        renderOnlineCatalog();
+      if(catalogAction){
+        updatePending="";
+        updateError=error.rejected?error.message:name==="catalog-cancel"?"取消结果暂时无法确认，正在核对更新状态。":"更新是否已启动暂时无法确认，请先核对后台进度。";
+        if(!error.rejected)unconfirmed={id:catalogTask()?.id,cancel:name==="catalog-cancel"};
+        renderCatalog();
       }
       if(favoritesAction){
         if(error.rejected){favoritesRequest=null;favoritesMessage(error.message,"error",prepareFavorites?"文件检查失败":"合并失败");}
         else{favoritesRequest.awaiting=true;favoritesMessage("未能确认请求结果，操作可能仍在后台运行。正在重新读取状态，请勿重复合并。","warning","结果待确认");}
       }
-      if(catalogAction){catalogRequest=null;catalogUnconfirmed=!error.rejected;catalogLocalError=catalogUnconfirmed?"未能确认请求结果，将自动读取后台状态。请勿重复应用。":error.message;renderCatalog();}
       message(error.message==="Failed to fetch"?"无法连接本地服务，请先双击启动搜索。":error.message,true);return false;
     }
-    finally{busy=false;catalogRequest=null;if(!window.catalogStopped)controls();}
+    finally{busy=false;if(!window.catalogStopped)controls();}
   }
   function invalidateRestore(){ui("restore-confirm").checked=false;ui("prepared-restore").hidden=true;controls();}
   async function chooseDirectory(purpose){
@@ -462,7 +459,8 @@
   ui("restore-directory").oninput=invalidateRestore;ui("restore-full").onchange=invalidateRestore;ui("restore-confirm").onchange=controls;
   ui("maintenance-check-restore").onclick=()=>{ui("restore-confirm").checked=false;action("prepare-restore",{path:ui("restore-directory").value.trim(),include_catalog:ui("restore-full").checked});};
   ui("maintenance-restore").onclick=()=>{if(state?.prepared_restore&&ui("restore-confirm").checked)action("restore",{prepared_id:state.prepared_restore.id});};
-  ui("maintenance-prepare").onclick=()=>action("prepare",{sha256:ui("archive-sha256").value.trim()});
+  ui("catalog-local-run").onclick=()=>action("catalog-local",{sha256:ui("archive-sha256").value.trim(),allow_older:ui("allow-older-import").checked});
+  ui("catalog-cancel").onclick=()=>action("catalog-cancel",{id:state?.id});
   ui("catalog-run").onclick=()=>action("catalog-online");
   ui("catalog-auto").onchange=()=>action("catalog-settings",{catalog_auto:ui("catalog-auto").checked});
   ui("catalog-backup").onchange=()=>action("catalog-settings",{catalog_backup:ui("catalog-backup").checked});
@@ -521,13 +519,6 @@
     await action("favorites-prepare",file);
   };
   ui("favorites-import").onclick=()=>{if(favoritesMatches()&&ui("favorites-confirm").checked){favoritesLocalMessage=null;action("favorites-import",{prepared_id:state.prepared_favorites.id});}};
-  ui("allow-older-import").onchange=controls;
-  ui("maintenance-apply").onclick=()=>{if(state?.prepared)action("apply",{prepared_id:state.prepared.id,allow_older:ui("allow-older-import").checked});};
-  ui("maintenance-apply-no-backup").onclick=()=>{
-    if(!state?.prepared||ui("maintenance-apply-no-backup").disabled)return;
-    if(!confirm("本次不创建旧版备份。更新成功后，无法使用本次操作恢复旧版目录；切换失败仍会尝试回退。收藏数、阅读状态和任务进度会保留。确定直接应用更新吗？"))return;
-    action("apply",{prepared_id:state.prepared.id,allow_older:ui("allow-older-import").checked,create_backup:false});
-  };
   function showStop(){ui("maintenance-stop-confirm").hidden=false;ui("maintenance-stop-confirm").scrollIntoView({block:"nearest",behavior:"smooth"});}
   ui("maintenance-stop-request").onclick=showStop;
   ui("maintenance-stop-cancel").onclick=()=>ui("maintenance-stop-confirm").hidden=true;
@@ -536,6 +527,8 @@
   controls();
   (async()=>{try{const response=await fetch("/api/status");if(!response.ok)throw new Error();const data=await response.json();token=data.action_token||"";window.nhLinks.setupMaintenance(data.nh_catalog,token);await refresh();}catch(error){message("维护工具未连接，请重启服务后刷新。",true);}})();
   setInterval(refresh,3000);
-  setInterval(()=>{if(state?.kind==="rating-build"&&state.busy)renderRating(true)},1000);
-  setInterval(()=>{if(catalogRequest||state?.busy&&["prepare","apply"].includes(state.kind))renderCatalog();},1000);
+  setInterval(()=>{
+    if(state?.kind==="rating-build"&&state.busy)renderRating(true);
+    if(state?.busy&&isUpdate(state.kind))refresh();
+  },1000);
 })();

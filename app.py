@@ -1047,7 +1047,8 @@ class Server(ThreadingHTTPServer):
                                        start=not self.publisher and not self.publish_error
                                        and os.getenv("EXCATALOG_NO_BACKGROUND_SYNC") != "1", index=self.nh_index)
         self.maintenance.sync_running = lambda: bool(
-            self.cloud_sync.state["running"] or (self.publisher and self.publisher.running))
+            self.cloud_sync.state["running"] or (self.publisher and self.publisher.running)
+            or self.nh_index.state["busy"])
         self.catalog_schedule_check = 0
         self.sample_worker = None
         self.alerts = discovery_alerts.AlertWorker(self.cross)
@@ -1376,10 +1377,16 @@ class Handler(BaseHTTPRequestHandler):
             elif request.path == "/api/release-history":
                 self.reply(self.server.release_history.info())
             elif request.path == "/api/maintenance":
-                self.reply({**self.server.maintenance.status(), "cover_cache": self.server.cover_cache.stats(),
+                self.reply({**self.server.maintenance.status(), "rating_index":self.server.catalog.rating_index,
+                            "cover_cache": self.server.cover_cache.stats(),
                             "nh_cover_cache": {**self.server.nh_covers.stats(), "public_host":"nhentai.net"}})
             elif request.path == "/api/nh/status":
-                self.reply(self.server.nh_index.status())
+                sync = self.server.cloud_sync.status()
+                self.reply({**self.server.nh_index.status(), "subscription": {
+                    "publisher":bool(self.server.publisher or self.server.publish_error),
+                    "enabled":sync["nh_enabled"], "running":sync["running"] and sync["nh_enabled"],
+                    "unavailable":bool((sync.get("remote") or {}).get("nh_missing"))},
+                    "maintenance_busy":bool(self.server.maintenance.state.get("busy"))})
             elif request.path == "/api/nh/collector":
                 self.reply(self.server.nh_collector.status())
             elif request.path == "/api/nh/tracking":
@@ -1691,7 +1698,7 @@ class Handler(BaseHTTPRequestHandler):
                         result = {"pause": collector.pause, "resume": collector.start, "end": collector.end}[action]()
                     else:
                         raise ValueError("N 站采集操作或参数不正确。")
-            elif self.path in {"/api/nh/update", "/api/nh/repair-dates", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
+            elif self.path in {"/api/nh/check", "/api/nh/update", "/api/nh/repair-dates", "/api/nh/cancel", "/api/nh/preferences", "/api/nh/bind"}:
                 with self.server.catalog_gate:
                     if self.server.maintenance.stopping:
                         raise ValueError("服务正在停止，请重新启动后再操作。")
@@ -1722,13 +1729,24 @@ class Handler(BaseHTTPRequestHandler):
                                     result["notice"] = "已保存绑定。当前目录未收录此编号，暂时仅用于直达。"
                         else:
                             result.setdefault("notice","已保存选择，索引更新后将应用到搜索结果。")
-                    elif payload:
-                        raise ValueError("目录操作不接受额外参数。")
+                    elif self.path == "/api/nh/cancel":
+                        if payload and (set(payload)!={"plan_id"} or not isinstance(payload["plan_id"],str)):
+                            raise ValueError("取消目录操作的参数不正确。")
+                        result = index.stop(payload.get("plan_id"))
                     else:
-                        if self.path != "/api/nh/cancel" and self.server.cross.state["busy"]:
+                        if self.server.maintenance.state.get("busy"):
+                            raise ValueError("已有维护任务正在运行，请等待完成。")
+                        if self.server.cross.state["busy"]:
                             raise ValueError("跨站索引正在更新，请稍后再试或先取消索引任务。")
-                        result = (index.stop() if self.path == "/api/nh/cancel" else
-                                  index.start(dates_only=self.path == "/api/nh/repair-dates"))
+                        if self.path == "/api/nh/update":
+                            if set(payload)!={"plan_id"} or not isinstance(payload["plan_id"],str):
+                                raise ValueError("请先检查历史目录，核对下载量后再确认。")
+                            result = index.start(plan_id=payload["plan_id"])
+                        elif payload:
+                            raise ValueError("目录操作不接受额外参数。")
+                        else:
+                            result = index.start(check_only=self.path == "/api/nh/check",
+                                                 dates_only=self.path == "/api/nh/repair-dates")
             elif self.path == "/api/tags/exclusions":
                 with self.server.catalog_gate:
                     result = self.server.catalog.edit_exclusions(payload)
@@ -1825,6 +1843,13 @@ class Handler(BaseHTTPRequestHandler):
                     if payload:
                         raise ValueError("在线更新使用固定的官方目录，不接受额外参数。")
                     result=manager.start("catalog-online")
+                elif self.path == "/api/maintenance/catalog-local":
+                    if set(payload) - {"sha256","allow_older"}:
+                        raise ValueError("本地更新仅接受校验值和旧版快照选项。")
+                    result=manager.start("catalog-local",expected_sha256=payload.get("sha256",""),
+                                         allow_older=payload.get("allow_older",False))
+                elif self.path == "/api/maintenance/catalog-cancel" and set(payload)=={"id"}:
+                    result=manager.cancel_catalog(payload["id"])
                 elif self.path in {"/api/maintenance/collector-name", "/api/maintenance/collector-identity-create"}:
                     if set(payload) != {"collector_name"}:
                         raise ValueError("请只填写采集者昵称。")

@@ -20,7 +20,7 @@ def inspect_database(path: Path) -> dict:
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         missing = {"gallery", "tag", "gid_tid"} - tables
         if missing:
-            raise ValueError(f"Missing catalog tables: {', '.join(sorted(missing))}")
+            raise ValueError(f"作品目录缺少数据表 {', '.join(sorted(missing))}，请核对下载的文件。")
         result = {
             "tables": sorted(tables),
             "columns": {
@@ -35,11 +35,11 @@ def inspect_database(path: Path) -> dict:
         for table, columns in required.items():
             missing_columns = columns-set(result["columns"][table])
             if missing_columns:
-                raise ValueError(f"Unsupported catalog schema: {table} lacks {', '.join(sorted(missing_columns))}")
+                raise ValueError(f"作品目录格式不支持，{table} 缺少字段 {', '.join(sorted(missing_columns))}。")
         return result
 
 
-def prepare(source: Path, destination: Path, expected_sha256: str | None, progress=None) -> None:
+def prepare(source: Path, destination: Path, expected_sha256: str | None, progress=None, *, cancelled=None) -> None:
     if destination.exists():
         print(f"Existing database: {destination}", flush=True)
         print(inspect_database(destination), flush=True)
@@ -62,8 +62,10 @@ def prepare(source: Path, destination: Path, expected_sha256: str | None, progre
     print(f"Extracting to {temporary}...", flush=True)
     with zstd.open(source, "rb") as archive, temporary.open("xb") as output:
         while block := archive.read(8 * 1024 * 1024):
+            if cancelled and cancelled():
+                raise InterruptedError("目录解压已中断。")
             if shutil.disk_usage(destination.parent).free < 512*1024**2:
-                raise OSError("Not enough free space to continue extraction safely.")
+                raise OSError("剩余空间不足，已停止解压。")
             output.write(block)
             total += len(block)
             now = time.monotonic()

@@ -41,7 +41,7 @@
       });
       result = await r.json();
     } catch {
-      throw Error("连接中断，操作结果暂无法确认，请刷新页面核对。");
+      throw Object.assign(Error("连接中断，操作结果暂无法确认，请刷新页面核对。"),{unconfirmed:true});
     }
     if (!r.ok) throw Error(result.error || "操作失败，请重试。");
     return result;
@@ -49,56 +49,121 @@
 
   function setupMaintenance(status, actionToken) {
     token = actionToken;
-    const update = $("nh-update"), cancel = $("nh-cancel"), progress = $("nh-progress");
-    const summary = $("nh-summary"), result = $("nh-result");
-    let timer, serial = 0;
-    function display(state) {
-      summary.textContent = state.available
-        ? "本地共 " + state.total.toLocaleString("zh-CN") + " 条 · " + (state.last ? "历史文件至 " + state.last : "尚未导入历史文件") + " · 已有收藏数 " + state.known.toLocaleString("zh-CN") + " 条"
-        : "未安装可用目录 · 选择 N 站后点击标题将打开搜索结果";
-      update.disabled = state.busy || state.collecting;
-      update.textContent = state.busy ? "正在处理…" : state.available ? "检查并更新 N 站目录" : "下载 N 站目录";
-      cancel.hidden = !state.busy;
-      cancel.disabled = state.phase === "cancelling";
-      progress.hidden = !state.busy;
-      if (state.months) { progress.max = state.months; progress.value = state.done; }
-      else progress.removeAttribute("value");
-      result.textContent = state.collecting ? "正在采集 N 站数据，暂停后可更新历史目录。" : (state.busy && state.months ? state.done + " / " + state.months + " 个月 · " : "") + state.message;
-      result.classList.toggle("error", state.phase === "failed");
-      if (state.busy || state.collecting) timer = setTimeout(() => run("status"), state.busy ? 900 : 3000);
-    }
-    async function run(action) {
-      const key = ++serial;
-      clearTimeout(timer);
-      if (action !== "status") {
-        update.disabled = cancel.disabled = true;
-        result.classList.remove("error");
-        result.textContent = action === "update" ? "正在启动目录更新…" : "正在请求取消…";
+    const check=$("nh-update"), apply=$("nh-apply"), cancel=$("nh-cancel"), progress=$("nh-progress");
+    const details=$("nh-archive"), source=$("nh-source"), link=$("nh-sync-link"), result=$("nh-result"), error=$("nh-error");
+    const stamp=t=>t?new Date(t*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",hour12:false}):"尚未同步";
+    const fmt=n=>Number(n||0).toLocaleString("zh-CN");
+    const actionNames={rebuild:"重建",import:"导入",update:"更新"};
+    const labels={
+      loading:["正在读取同步状态…",""],
+      publisher:["发布服务器","从 GitHub 补充历史资料，或在 N 站采集中更新作品和收藏数。"],
+      off:["在线同步未启用","可导入 GitHub 历史目录，近期作品和收藏数可通过采集获取。"],
+      unavailable:["订阅暂未提供 N 站数据","已下载的资料仍可使用，也可检查 GitHub 历史目录。"],
+      pending:["待首次同步","已勾选 N 站。首次同步可获取作品目录、收藏数和自动匹配，无需先导入历史目录。"],
+      synced:["✓ 已从服务器同步","新作品和收藏数可通过在线同步更新，无需重复导入历史目录。"]
+    };
+    let timer, seq=0, current=status, sync=null, previousMode="", requestError="", disconnected=false;
+    let unconfirmed=null;
+    function display(s){
+      current=s;
+      sync=s.subscription||sync;
+      const mode=!sync?"loading":sync.publisher?"publisher":!sync.enabled?"off":
+        sync.unavailable?"unavailable":s.catalog_synced_at?"synced":"pending";
+      const enabled=mode==="synced"||mode==="pending";
+      source.textContent=sync?.running?"在线同步中…":labels[mode][0];
+      source.classList.toggle("synced",mode==="synced"&&!sync?.running);
+      $("nh-guidance").textContent=labels[mode][1];
+      link.hidden=mode==="publisher"||mode==="loading";
+      link.textContent=(sync?.running?"查看同步进度":mode==="off"?"设置在线同步":"前往在线同步")+" →";
+      link.classList.toggle("primary",enabled);
+      link.classList.toggle("secondary",!enabled);
+      $("nh-summary").hidden=!s.available;
+      $("nh-total").textContent=fmt(s.total);
+      $("nh-known").textContent=fmt(s.known);
+      $("nh-unknown").textContent=fmt(Math.max(0,(s.total||0)-(s.known||0)));
+      const times=$("nh-sync-times");
+      times.hidden=mode==="publisher"||!s.catalog_synced_at&&!s.counts_synced_at;
+      times.textContent="上次同步 · 目录 "+stamp(s.catalog_synced_at)+" · 收藏数 "+stamp(s.counts_synced_at);
+      $("nh-last-month").textContent=s.last?"本地历史文件截至 "+s.last:"本地尚未导入月度文件";
+      const plan=s.archive_plan;
+      if(mode!==previousMode&&mode!=="loading"){
+        details.open=!!(s.busy||plan||!enabled);
+        previousMode=mode;
       }
-      try {
-        const state = action === "status"
-          ? await fetch("/api/nh/status", {signal:AbortSignal.timeout(8000)}).then(async r => {
-              if (!r.ok) throw Error();
-              return r.json();
-            })
-          : await post(action);
-        if (key === serial) display(state);
-      } catch (error) {
-        if (key !== serial) return;
-        result.classList.add("error");
-        result.textContent = action === "status" ? "暂时无法确认下载结果，正在重新连接…" : error.message;
-        if (action === "status") timer = setTimeout(() => run("status"), 3000);
-        else {
-          update.disabled = false;
-          cancel.disabled = false;
-          if (!cancel.hidden) timer = setTimeout(() => run("status"), 1500);
+      const blocked=s.collecting?"N 站采集中，请暂停后再操作。":s.verifying?"正在验证 N 站访问，请稍候。":
+        s.syncing||sync?.running?"正在同步，完成后可检查历史目录。":s.indexing?"跨站索引更新中，请稍候。":
+        s.maintenance_busy?"资料库维护中，请等待任务完成。":"";
+      $("nh-blocked").hidden=!blocked;
+      $("nh-blocked").textContent=blocked;
+      check.disabled=apply.disabled=!!(s.busy||blocked||disconnected);
+      check.textContent=s.busy&&s.check_only?"正在检查…":"检查历史目录";
+      check.classList.toggle("primary",!enabled&&!plan);
+      check.classList.toggle("secondary",enabled||!!plan);
+      apply.hidden=$("nh-plan").hidden=!plan||s.busy;
+      if(plan){
+        apply.textContent="确认"+actionNames[plan.kind];
+        const rows=[];
+        if(plan.kind==="update"){
+          for(const [key,label] of [["added","新增"],["changed","变更"],["removed","移除"]])
+            if(plan[key].length)rows.push(label+"月份 "+plan[key].join("、"));
         }
+        rows.push("共 "+fmt(plan.total)+" 个月，可复用 "+fmt(plan.total-plan.download_count)+" 个文件");
+        $("nh-months").textContent=rows.join("。")+"。";
+      }
+      cancel.hidden=!s.busy&&!plan;
+      cancel.disabled=disconnected||s.phase==="cancelling";
+      cancel.textContent=plan?"暂不处理":s.check_only?"取消检查":s.dates_only?"取消回填":"取消更新";
+      progress.hidden=!s.busy;
+      if(s.months){progress.max=s.months;progress.value=s.done;}else progress.removeAttribute("value");
+      result.textContent=(s.busy&&s.months?s.done+" / "+s.months+" 个月 · ":"")+(s.message||"");
+      result.classList.toggle("error",s.phase==="failed");
+      result.classList.toggle("running",s.busy);
+      result.classList.toggle("neutral",!s.busy&&!["success","failed"].includes(s.phase));
+      error.textContent=disconnected?"暂时无法读取 N 站状态，正在重新连接。":requestError;
+      error.hidden=!error.textContent;
+    }
+    async function run(action="status",body={}){
+      const id=++seq,reading=action==="status";
+      clearTimeout(timer);
+      if(!reading){
+        check.disabled=apply.disabled=cancel.disabled=true;
+        error.hidden=true;
+        requestError="";
+        unconfirmed=null;
+        result.textContent=action==="check"?"正在读取 GitHub 月份清单…":action==="update"?"正在启动历史目录更新…":"正在请求取消…";
+        result.classList.remove("error","neutral");
+        result.classList.add("running");
+      }
+      try{
+        const s=reading?await fetch("/api/nh/status",{signal:AbortSignal.timeout(8000)}).then(async r=>{
+          if(!r.ok)throw Error();
+          return r.json();
+        }):await post(action,body);
+        if(id!==seq)return;
+        disconnected=false;
+        if(unconfirmed&&(s.operation_id!==unconfirmed.id||s.phase!==unconfirmed.phase)){
+          unconfirmed=null;
+          requestError="";
+        }
+        display(s);
+      }catch(e){
+        if(id!==seq)return;
+        disconnected=reading;
+        if(!reading){
+          if(e.unconfirmed)unconfirmed={id:current.operation_id,phase:current.phase};
+          requestError=e.unconfirmed?"操作结果暂时无法确认，请先核对任务状态，避免重复提交。":e.message;
+        }
+        display(current);
+      }finally{
+        if(id===seq&&!window.catalogStopped)timer=setTimeout(()=>run(),current.busy||disconnected?900:3000);
       }
     }
-    update.onclick = () => run("update");
-    cancel.onclick = () => run("cancel");
+    check.onclick=()=>run("check");
+    apply.onclick=()=>run("update",{plan_id:current.archive_plan.id});
+    cancel.onclick=()=>run("cancel",current.archive_plan?{plan_id:current.archive_plan.id}:{});
     display(status);
-    if (location.hash === "#nh-directory") requestAnimationFrame(() => window.catalogWorkspace?.reveal($("nh-directory"),{scroll:true}));
+    run();
+    if(location.hash==="#nh-directory")requestAnimationFrame(()=>window.catalogWorkspace?.reveal($("nh-directory"),{scroll:true}));
   }
 
   function searchURL(item) {

@@ -13,16 +13,18 @@ RATING_INDEX = """gallery(CAST(rating AS REAL) DESC, gid DESC)
     WHERE removed=0 AND replaced=0 AND expunged=0"""
 
 
-def initialize(path=DEFAULT_DATABASE, progress=None, step=None):
+def initialize(path=DEFAULT_DATABASE, progress=None, step=None, *, cancelled=None, archive_sha256=None):
     inspect_database(path)
     started = time.monotonic()
     with closing(sqlite3.connect(path)) as db:
+        if cancelled:
+            db.set_progress_handler(lambda: int(cancelled()), 20000)
         print("Checking SQLite integrity...", flush=True)
         if step: step(2, "检查 SQLite 完整性")
         if progress: progress("检查 SQLite 完整性")
         check = [row[0] for row in db.execute("PRAGMA quick_check")]
         if check != ["ok"]:
-            raise ValueError(f"SQLite integrity check failed: {check}")
+            raise ValueError("作品目录未通过 SQLite 完整性检查，请核对压缩包。")
         db.execute("PRAGMA cache_size=-65536")
         for index, name, message, definition in (
             (3, "local_tid_gid", "建立标签查询索引", "gid_tid(tid, gid)"),
@@ -53,6 +55,8 @@ def initialize(path=DEFAULT_DATABASE, progress=None, step=None):
             "has_favorites": False,
             "source_url": "https://github.com/URenko/e-hentai-db/releases/tag/nightly",
         }
+    if archive_sha256:
+        report["archive_sha256"] = archive_sha256
     path.with_name("catalog_info.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False), flush=True)
     print(f"Ready in {time.monotonic() - started:.1f}s", flush=True)

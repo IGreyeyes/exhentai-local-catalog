@@ -48,10 +48,14 @@ async function run(){
     await find("#nh-cancel:visible").click();
     await page.waitForFunction(()=>document.getElementById("nh-result").textContent.includes("已取消"));
     await find("#nh-update").click();
+    await find("#nh-apply:visible").waitFor();
+    assert.match(await find("#nh-result").innerText(),/需下载 2 个文件/);
+    assert(await find("#nh-summary").isHidden());
+    await find("#nh-apply").click();
     await page.waitForFunction(()=>document.getElementById("nh-result").textContent.includes("已更新"));
     await page.waitForTimeout(3150);
     assert.match(await find("#nh-result").innerText(),/已更新/);
-    assert.match(await find("#nh-summary").innerText(),/3 条/);
+    assert.equal(await find("#nh-total").innerText(),"3");
     await page.goBack();
     await title(1).waitFor();
   }

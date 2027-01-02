@@ -136,6 +136,124 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.count(),2)
         self.assertFalse(list(self.engine.staging.iterdir()))
 
+    def test_desktop_catalog_update_reuses_verified_file_then_skips_missing_archive(self):
+        archive,content,requests=self.mock_nightly()
+        archive.write_bytes(content)
+        with patch.object(sys,"frozen",True,create=True),redirect_stdout(io.StringIO()):
+            manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+            self.assertTrue(manager.status()["online_catalog"])
+            manager.configure_catalog({"catalog_auto":False})
+            manager.start("catalog-online")
+            first=self.online_finished(manager)
+            self.assertTrue(first["reused"])
+            self.assertEqual(first["result"]["old"]["gallery_count"],2)
+            self.assertEqual(first["result"]["new"]["gallery_count"],3)
+            archive.unlink()
+            manager.start("catalog-online")
+            self.assertTrue(self.online_finished(manager)["result"]["same_archive"])
+            self.assertEqual([path for path,_ in requests],["/latest","/latest"])
+            self.assertFalse(archive.exists())
+
+    def test_local_one_click_checks_hash_age_and_backup_without_network(self):
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        self.archive(posted=50)
+        sha=digest_file(self.root/"e-hentai.db.zstd")
+        with patch("catalog_download.network_urlopen") as network,redirect_stdout(io.StringIO()):
+            manager.start("catalog-local",expected_sha256="0"*64)
+            self.assertIn("SHA-256",self.online_finished(manager,"failed")["message"])
+            manager.start("catalog-local",expected_sha256=sha.upper())
+            self.assertIn("旧",self.online_finished(manager,"failed")["message"])
+            self.assertEqual(self.count(),2)
+            manager.configure_catalog({"catalog_backup":True})
+            manager.start("catalog-local",expected_sha256=sha,allow_older=True)
+            state=self.online_finished(manager)
+            self.assertEqual(self.count(),3)
+            self.assertEqual(self.count(Path(state["backup"]["path"])/"data/catalog.sqlite3"),2)
+            self.assertEqual(state["result"]["old"]["latest_posted"],100)
+            self.assertEqual(state["result"]["new"]["latest_posted"],50)
+            manager.start("catalog-local")
+            self.assertTrue(self.online_finished(manager)["result"]["same_archive"])
+            self.assertEqual(manager.status()["backup_summary"]["full"],1)
+            self.assertIsNone(self.engine.prepared())
+            self.assertFalse(list(self.engine.staging.iterdir()))
+            network.assert_not_called()
+
+    def test_local_bad_archive_and_wrong_sqlite_preserve_live_catalog(self):
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        for content,reason in ((b"broken zstd","压缩包"),(zstd.compress(b"broken sqlite"),"SQLite")):
+            with self.subTest(reason=reason),redirect_stdout(io.StringIO()):
+                (self.root/'e-hentai.db.zstd').write_bytes(content)
+                manager.start("catalog-local")
+                result=self.online_finished(manager,"failed")
+                self.assertIn(reason,result["message"])
+                self.assertEqual(self.count(),2)
+                self.assertFalse(result.get("collector_paused"))
+                self.assertFalse(list(self.engine.staging.iterdir()))
+
+    def test_cancel_at_index_build_and_after_backup_respects_switch_boundary(self):
+        archive,_,_=self.mock_nightly()
+        for boundary in ("index","backup","commit"):
+            with self.subTest(boundary=boundary),redirect_stdout(io.StringIO()):
+                reached,release=threading.Event(),threading.Event()
+                manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+                manager.configure_catalog({"catalog_backup":boundary=="backup"})
+                def hold():
+                    reached.set()
+                    release.wait(10)
+                original_init=initialize
+                def pause_init(*args,**kwargs):
+                    if boundary=="index":hold()
+                    return original_init(*args,**kwargs)
+                backup=self.engine.backup
+                def pause_backup(*args,**kwargs):
+                    saved=backup(*args,**kwargs)
+                    hold()
+                    return saved
+                if boundary=="commit":manager.reload_catalog=hold
+                with patch("maintenance.initialize",pause_init),patch.object(self.engine,"backup",pause_backup):
+                    task=manager.start("catalog-online")
+                    try:
+                        self.assertTrue(reached.wait(5))
+                        with self.assertRaises(ValueError):manager.cancel_catalog("wrong-id")
+                        if boundary=="commit":
+                            with self.assertRaises(ValueError):manager.cancel_catalog(task["requested_id"])
+                        else:
+                            self.assertEqual(manager.cancel_catalog(task["requested_id"])["phase"],"cancelling")
+                    finally:
+                        release.set()
+                        manager.thread.join(10)
+                    done=self.online_finished(manager,"completed" if boundary=="commit" else "cancelled")
+                self.assertFalse(done["can_cancel"])
+                self.assertFalse(list(self.engine.staging.iterdir()))
+                if boundary=="commit":
+                    self.assertEqual(self.count(),3)
+                else:
+                    self.assertEqual(archive.read_bytes(),b"original")
+                    self.assertEqual(self.count(),2)
+                if boundary=="backup":
+                    self.assertTrue(Path(done["backup"]["path"]).is_dir())
+                with self.assertRaises(ValueError):manager.cancel_catalog(task["requested_id"])
+
+    def test_catalog_download_cancellation_uses_task_id_and_cleans_only_its_temp_files(self):
+        archive,_,_=self.mock_nightly()
+        manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
+        reached=threading.Event()
+        def delayed(path,size,digest,network,progress,stopping):
+            path.write_bytes(b"partial")
+            progress("Downloading",downloaded=7,speed=12)
+            reached.set()
+            manager.catalog_cancel.wait(5)
+            if stopping():raise InterruptedError
+        with patch("catalog_download.download",delayed):
+            task=manager.start("catalog-online")
+            self.assertTrue(reached.wait(4))
+            self.assertEqual(manager.status()["speed"],12)
+            manager.cancel_catalog(task["requested_id"])
+            self.assertEqual(self.online_finished(manager,"cancelled")["speed"],0)
+        self.assertEqual(archive.read_bytes(),b"original")
+        self.assertEqual(self.count(),2)
+        self.assertFalse(list(self.engine.staging.iterdir()))
+
     def test_catalog_online_restart_cleans_only_interrupted_stage(self):
         manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
         stage=self.engine.staging/'online-0123456789abcdef'
@@ -191,15 +309,21 @@ class MaintenanceTests(unittest.TestCase):
         manager.sync_running=lambda:True
         manager.check_catalog_schedule(due)
         self.assertIsNone(manager.thread)
+        with patch.object(manager,"sync_running",side_effect=[False,True]):
+            with self.assertRaises(ValueError):manager.check_catalog_schedule(due)
+        self.assertEqual(read_json(manager.settings_path)["catalog_due"],int(due.timestamp()))
         manager.sync_running=lambda:False
         with redirect_stdout(io.StringIO()):
-            manager.check_catalog_schedule(due)
+            # Several missed days still produce a single catch-up, then tomorrow at 14:00.
+            late=due+timedelta(days=3,hours=2)
+            manager.check_catalog_schedule(late)
             status=self.online_finished(manager)
         self.assertTrue(status['automatic'])
+        self.assertEqual(manager.settings["catalog_due"],int((due+timedelta(days=4)).timestamp()))
         self.assertEqual(status['backup_summary']['full'],1)
         self.assertEqual(archive.read_bytes(),content)
         manager=MaintenanceManager(self.engine,nullcontext,lambda:None)
-        manager.check_catalog_schedule(due+timedelta(minutes=1))
+        manager.check_catalog_schedule(late+timedelta(minutes=1))
         self.assertIsNone(manager.thread)
         manager.configure_catalog({'catalog_auto':False})
         manager.check_catalog_schedule(due+timedelta(days=2))

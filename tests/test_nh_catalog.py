@@ -49,7 +49,7 @@ def manifest(files, revision=REV):
     rows = []
     for month, data in files.items():
         blob = hashlib.sha1(f"blob {len(data)}\0".encode()+data, usedforsecurity=False).hexdigest()
-        rows.append({"path":f"by_month/{month}.csv", "type":"blob", "sha":blob})
+        rows.append({"path":f"by_month/{month}.csv", "type":"blob", "sha":blob, "size":len(data)})
     return json.dumps({"tree":rows, "sha":revision}).encode()
 
 
@@ -99,6 +99,97 @@ class NHTests(unittest.TestCase):
             db.execute("INSERT INTO works SELECT 100,title,jp,pages,lang,artist,circle,month FROM works WHERE id=72")
             self.assertNotIn("id",nh.match({**item,"tags":["artist:blue","language:japanese"]},db))
         self.assertEqual(nh.normalize("A&amp;B"),"a&b")
+
+
+    def check_archive(self, fetch=mock_source):
+        with patch.object(self.index,"_fetch",side_effect=fetch) as source:
+            self.index.start(check_only=True)
+            self.index.thread.join(5)
+            result=self.index.status()
+            self.assertEqual(result["phase"],"success",result)
+            self.assertEqual([args.args[0] for args in source.call_args_list],[nh.TREE])
+            return result["archive_plan"]
+
+    def test_manifest_only_then_explicit_confirmation_and_pinned_months(self):
+        self.index.on_change=lambda:self.fail("checking must not schedule an index rebuild")
+        plan=self.check_archive()
+        self.assertEqual((plan["kind"],plan["added"],plan["download_size"]),
+                         ("import",["2026-01","2026-02"],len(JAN)+len(FEB)))
+        self.assertFalse(self.index.path.exists())
+        self.assertFalse(self.index.path.with_suffix(".partial").exists())
+        self.assertEqual(self.index.stop(plan["id"])["phase"],"cancelled")
+        with self.assertRaisesRegex(ValueError,"失效"):self.index.start(plan_id=plan["id"])
+        plan=self.check_archive()
+        self.index.on_change=lambda:None
+        with patch.object(self.index,"_fetch",side_effect=mock_source) as get:
+            self.index.start(plan_id=plan["id"])
+            self.index.thread.join(5)
+        self.assertEqual(self.index.status()["total"],3)
+        self.assertEqual([c.args[0] for c in get.call_args_list],
+                         [f"{nh.RAW}/{REV}/by_month/{m}.csv" for m in plan["added"]])
+        with self.assertRaisesRegex(ValueError,"失效"):self.index.start(plan_id=plan["id"])
+        self.assertIsNone(self.check_archive())
+        self.assertIsNone(self.check_archive(lambda *_:manifest({"2026-01":JAN,"2026-02":FEB},"a"*40)))
+
+    def test_changed_months_resume_from_verified_partial_and_recheck_after_local_change(self):
+        self.update()
+        files={"2026-01":JAN,"2026-02":FEB.replace(b"36,",b"55,"),
+               "2026-03":FEB.replace(b"73,",b"74,")}
+        def latest(url,limit):
+            if url==nh.TREE:return manifest(files,"c"*40)
+            return files[url.rsplit("/",1)[1][:-4]]
+        plan=self.check_archive(latest)
+        self.assertEqual(plan["added"],["2026-03"])
+        self.assertEqual(plan["changed"],["2026-02"])
+        self.assertEqual(plan["download_size"],len(files["2026-02"])+len(files["2026-03"]))
+        self.index.refresh()
+        with self.assertRaisesRegex(ValueError,"变化"):self.index.start(plan_id=plan["id"])
+        plan=self.check_archive(latest)
+        def interrupted(url,limit):
+            if url.endswith("03.csv"):self.index.stop()
+            return latest(url,limit)
+        with patch.object(self.index,"_fetch",side_effect=interrupted) as get:
+            self.index.start(plan_id=plan["id"])
+            self.index.thread.join(6)
+        self.assertEqual(self.index.status()["phase"],"cancelled")
+        self.assertEqual([x.args[0][-11:] for x in get.call_args_list],["2026-02.csv","2026-03.csv"])
+        self.assertEqual(nh.metadata(self.index.path)["revision"],REV)
+        plan=self.check_archive(latest)
+        self.assertEqual(plan["download_count"],1)
+        self.assertEqual(plan["download_size"],len(files["2026-03"]))
+        with patch.object(self.index,"_fetch",side_effect=latest) as get:
+            self.index.start(plan_id=plan["id"])
+            self.index.thread.join(6)
+        self.assertEqual(get.call_count,1)
+        self.assertEqual(self.index.status()["total"],4)
+
+    def test_missing_size_is_not_zero_and_busy_index_prevents_import(self):
+        def unpriced(url,limit):
+            doc=json.loads(mock_source(url,limit))
+            doc["tree"][0].pop("size")
+            return json.dumps(doc).encode()
+        plan=self.check_archive(unpriced)
+        self.assertIsNone(plan["download_size"])
+        self.assertIn("大小暂不可用",self.index.status()["message"])
+        self.index.indexing=True
+        with self.assertRaisesRegex(ValueError,"索引"):self.index.start(plan_id=plan["id"])
+        self.assertFalse(self.index.path.exists())
+        self.index.indexing=False
+        self.index.syncing=True
+        with self.assertRaises(ValueError):self.index.start(plan_id=plan["id"])
+        self.index.syncing=False
+
+    def test_unreadable_local_catalog_is_not_replaced_by_history_check(self):
+        self.index.path.write_bytes(b"not a readable database")
+        self.index.refresh()
+        with patch.object(self.index,"_fetch",side_effect=mock_source) as source:
+            self.index.start(check_only=True)
+            self.index.thread.join(5)
+            self.assertEqual(self.index.status()["phase"],"failed")
+            self.assertIn("保留现有资料",self.index.status()["message"])
+            self.assertIsNone(self.index.status()["archive_plan"])
+            source.assert_not_called()
+        self.assertEqual(self.index.path.read_bytes(),b"not a readable database")
 
     def test_upload_date_is_utc_and_does_not_use_formatted_date_or_local_timezone(self):
         for stamp in ("1456801030", "2016-03-01 02:57:10", "2016-03-01T02:57:10Z",
@@ -317,9 +408,22 @@ class NHTests(unittest.TestCase):
             api("nh/update",{},False)
         self.assertEqual(r.exception.code,403)
         r.exception.close()
-        with patch.object(server.nh_index,"_fetch", side_effect=mock_source):
-            self.assertTrue(api("nh/update",{})["busy"])
+        with patch.object(server.nh_index,"_fetch", side_effect=mock_source) as fetch:
+            with self.assertRaises(HTTPError) as rejected:
+                api("nh/update",{})
+            self.assertEqual(rejected.exception.code,400)
+            rejected.exception.close()
+            fetch.assert_not_called()
+            self.assertTrue(api("nh/check",{})["busy"])
             server.nh_index.thread.join(5)
+            self.assertEqual(fetch.call_count,1)
+            checked=api("nh/status")
+            self.assertFalse(checked["available"])
+            plan=checked["archive_plan"]
+            self.assertEqual(plan["download_count"],2)
+            self.assertTrue(api("nh/update",{"plan_id":plan["id"]})["busy"])
+            server.nh_index.thread.join(5)
+            self.assertEqual(fetch.call_count,3)
         self.assertEqual(api("nh/status")["total"],3)
         self.assertEqual(api("nh/preferences",{"mode":"auto","site":"nhentai.net"}),api("preferences")["title_links"])
         for action, invalid in (("bind",{"gid":1,"id":-55}), ("bind",{"gid":123456,"id":4}),

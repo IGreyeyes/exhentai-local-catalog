@@ -3,6 +3,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 import io
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -49,6 +50,8 @@ class FirstRunTests(unittest.TestCase):
         with patch("first_run.update", side_effect=translations) as download:
             self.prepare()
         self.assertTrue(catalog_prepared(self.database))
+        info=json.loads(self.database.with_name("catalog_info.json").read_text("utf8"))
+        self.assertEqual(info["archive_sha256"],hashlib.sha256((self.root/"e-hentai.db.zstd").read_bytes()).hexdigest())
         self.assertEqual(download.call_count, 1)
         self.assertTrue((self.data / "tag-translations.json").is_file())
 
